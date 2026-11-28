@@ -321,21 +321,82 @@ describe('telegramSender', () => {
     expect(mediaInput.fileName).toBe('img.png')
   })
 
-  it('handles gif media as animation', async () => {
+  it('sends gif bytes as a real TG animation (video + isAnimated, not document)', async () => {
+    // mtcute 0.32.7 没有 InputMediaAnimation：type:'animation' 会掉进 document 兜底分支，
+    // 官方 animation 形态是 { type:'video', isAnimated:true }（factories.js:1）。
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'image', data: { file: 'anim.gif' } }],
     }
     spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('anim.gif')
-    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: bytesFromUtf8('gif'), fileName: 'anim.gif' })
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: bytesFromUtf8('gif'), fileName: 'anim.gif', fileMime: 'image/gif' })
     spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(true)
+    const convertSpy = spyOn((sender as any), 'toAnimationMedia').mockResolvedValue({
+      data: bytesFromUtf8('mp4'),
+      mime: 'video/mp4',
+      width: 256,
+      height: 128,
+      duration: 3,
+    })
 
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
-    expect(mockChat.client.sendMedia).toHaveBeenCalled()
-    const mediaInput = mockChat.client.sendMedia.mock.calls[0][1]
-    expect(mediaInput.type).toBe('animation')
+    expect(convertSpy).toHaveBeenCalledTimes(1)
+    expect(mockChat.client.sendMedia).toHaveBeenCalledTimes(1)
+    expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({
+      type: 'video',
+      isAnimated: true,
+      fileMime: 'video/mp4',
+      fileName: 'anim.mp4',
+      width: 256,
+      height: 128,
+      duration: 3,
+    }))
+  })
+
+  it('sends png/jpeg as photo, not animation', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const pngBytes = Uint8Array.from(atob(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    ), char => char.charCodeAt(0))
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: 'still.png' } }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('still.png')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: pngBytes, fileName: 'still.png', fileMime: 'image/png' })
+    const convertSpy = spyOn((sender as any), 'toAnimationMedia')
+
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    expect(convertSpy).not.toHaveBeenCalled()
+    expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'photo' }))
+    expect(mockChat.client.sendMedia.mock.calls[0][1].isAnimated).toBeUndefined()
+  })
+
+  it('falls back to document and warns only when animation and photo both fail', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: 'anim.gif' } }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('anim.gif')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: bytesFromUtf8('gif'), fileName: 'anim.gif', fileMime: 'image/gif' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(true)
+    spyOn((sender as any), 'toAnimationMedia').mockRejectedValue(new Error('ffmpeg missing'))
+    spyOn((sender as any), 'toStaticFrame').mockRejectedValue(new Error('no keyframe'))
+
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    const marks = mockChat.client.sendMedia.mock.calls.map(call => call[1].type)
+    expect(marks).toEqual(['document'])
+    expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({
+      type: 'document',
+      fileName: 'anim.gif',
+    }))
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('降级为 document'))).toBe(true)
   })
 
   it('handles video source failure', async () => {
@@ -807,8 +868,15 @@ describe('telegramSender', () => {
       expect(warnSpy).toHaveBeenCalled()
     })
 
-    it('keeps animated stickers as animation instead of forcing a webp sticker', async () => {
+    it('keeps animated stickers as animation (video+isAnimated) instead of forcing a webp sticker', async () => {
       const sender = new TelegramSender(mockInstance)
+      spyOn((sender as any), 'toAnimationMedia').mockResolvedValue({
+        data: bytesFromUtf8('mp4'),
+        mime: 'video/mp4',
+        width: 1,
+        height: 1,
+        duration: 1,
+      })
       const msg: any = {
         sender: { id: 'q1', name: 'QQUser' },
         content: [{ type: 'sticker', data: { file: gifBytes } }],
@@ -816,7 +884,12 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
-      expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'animation' }))
+      expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({
+        type: 'video',
+        isAnimated: true,
+        fileMime: 'video/mp4',
+      }))
+      expect(mockChat.client.sendMedia.mock.calls[0][1].type).not.toBe('document')
     })
 
     it('retries as a photo when Telegram rejects the sticker', async () => {

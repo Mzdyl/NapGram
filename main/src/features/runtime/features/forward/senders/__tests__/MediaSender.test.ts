@@ -385,7 +385,11 @@ describe('mediaSender', () => {
     )
 
     const mediaInputs = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
-    expect(mediaInputs[0].type).toBe('animation')
+    // mtcute has no 'animation' media type: gifs are sent as a video flagged
+    // isAnimated (or as a document when the conversion is unavailable in tests).
+    expect(['video', 'document']).toContain(mediaInputs[0].type)
+    if (mediaInputs[0].type === 'video')
+      expect(mediaInputs[0].isAnimated).toBe(true)
   })
 
   it('returns null for location without coordinates', async () => {

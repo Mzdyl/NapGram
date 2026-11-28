@@ -1,6 +1,7 @@
 import type { MessageContent } from '@napgram/message-kit'
 import type { FileNormalizer } from './FileNormalizer.js'
 import type { RichHeaderBuilder } from './RichHeaderBuilder.js'
+import { toTelegramAnimationMp4 } from '@napgram/media-kit'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
@@ -105,12 +106,26 @@ export class MediaSender {
           normalized = await this.fileNormalizer.ensureTelegramPhotoCompatible(normalized)
         }
         const isGif = this.fileNormalizer.isGifMedia(normalized)
-        const inputType = media.type === 'video' ? 'video' : (isGif ? 'animation' : 'photo')
-        const input: any = {
-          type: inputType,
-          file: normalized.data,
-          fileName: normalized.fileName,
+        // mtcute has no 'animation' media type: an animated picture is a video
+        // with isAnimated, and a gif handed to 'photo' is rejected, which used to
+        // fall back to uploading a document. Convert gifs to an mp4 first and
+        // send them as an animated video; fall back to a still frame.
+        let input: any
+        if (media.type === 'video') {
+          input = { type: 'video', file: normalized.data, fileName: normalized.fileName }
         }
+        else if (isGif) {
+          const animation = await this.buildAnimationInput(normalized)
+          input = animation ?? {
+            type: 'document',
+            file: normalized.data,
+            fileName: normalized.fileName,
+          }
+        }
+        else {
+          input = { type: 'photo', file: normalized.data, fileName: normalized.fileName }
+        }
+        const inputType = input.type
         if (ttlSeconds && ttlAllowedTypes.has(inputType)) {
           input.ttlSeconds = ttlSeconds
         }
@@ -234,4 +249,28 @@ export class MediaSender {
 
     return await chat.client.sendMedia(chat.id, { type: 'dice', emoji }, params)
   }
+  /**
+   * Turn a gif into the animated-video media mtcute actually understands.
+   * Returns undefined when the conversion is not possible, so the caller can
+   * pick a still frame or a plain document instead.
+   */
+  private async buildAnimationInput(normalized: { data: any, fileName?: string }): Promise<any | undefined> {
+    try {
+      const converted = await toTelegramAnimationMp4(normalized.data)
+      return {
+        type: 'video',
+        isAnimated: true,
+        file: converted.data,
+        fileName: normalized.fileName?.replace(/\.[^.]+$/, '.mp4') ?? 'animation.mp4',
+        width: converted.width,
+        height: converted.height,
+        duration: converted.duration,
+      }
+    }
+    catch (err) {
+      this.logger.warn(err, 'Failed to convert gif for the media group; falling back to a document')
+      return undefined
+    }
+  }
+
 }

@@ -6,7 +6,7 @@ import type { MediaFeature } from '../../MediaFeature.js'
 import type { NormalizedFile } from './FileNormalizer.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
-import { isAnimatedStickerSource, toTelegramStickerWebp } from '@napgram/media-kit'
+import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegramStickerWebp } from '@napgram/media-kit'
 import { db, schema } from '../../../capabilities/db.js'
 import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
@@ -313,13 +313,13 @@ export class TelegramSender {
       return undefined
 
     if (data.isAnimated === true) {
-      this.logger.debug('[Forward] QQ animated sticker → mtcute 只支持 TGS 动图贴纸，降级成图片')
+      this.logger.debug('[Forward] QQ animated sticker → mtcute 贴纸只认 TGS，改走动图 animation（video+isAnimated）')
       return undefined
     }
 
     try {
       if (await isAnimatedStickerSource(normalized.data)) {
-        this.logger.warn('[Forward] QQ sticker is animated (gif/webp): Telegram 动图贴纸只认 TGS，降级成图片')
+        this.logger.warn('[Forward] QQ sticker is animated (gif/webp): Telegram 动图贴纸只认 TGS，改走 animation（gif→mp4）')
         return undefined
       }
       const webp = await toTelegramStickerWebp(normalized.data)
@@ -337,7 +337,7 @@ export class TelegramSender {
       return sticker
     }
     catch (e) {
-      this.logger.warn(e, '[Forward] QQ sticker → webp failed, degrade to image')
+      this.logger.warn(e, '[Forward] QQ sticker → webp failed, fall back to animation/photo')
       return undefined
     }
   }
@@ -349,6 +349,28 @@ export class TelegramSender {
       return undefined
     const first: string | undefined = Array.from(raw)[0]
     return first && /\p{Extended_Pictographic}/u.test(first) ? first : undefined
+  }
+
+  /**
+   * 动图字节（GIF / 动图 webp）→ Telegram 能内联播放的 MP4。
+   *
+   * mtcute 0.32.7 里根本没有 `InputMediaAnimation`：
+   * - `InputMediaLike` 联合（highlevel/types/media/input-media/types.d.ts:550）只有
+   *   photo/video/audio/voice/document/sticker/…；`type: 'animation'` 不在其中，
+   *   `_normalizeInputMedia` 就会落到最后的兜底分支 → `inputMediaUploadedDocument`
+   *   → 聊天里显示成 document（就是用户看到的「raw300.gif · 下载」）。
+   * - 官方 animation 写法是 `{ type: 'video', isAnimated: true }`
+   *   （同目录 factories.js:1 `animation()` 只做 `ret.type='video'; ret.isAnimated=true`），
+   *   normalize 时补 `documentAttributeAnimated`（normalize-input-media.js:402-404）。
+   * 所以动图必须先转成 MP4（H.264/yuv420p，无音轨）再这么发。
+   */
+  private async toAnimationMedia(normalized: NormalizedFile) {
+    return await toTelegramAnimationMp4(normalized.data)
+  }
+
+  /** 动图转不出 MP4 时取第一帧当静态图（photo 兜底），比直接掉 document 对用户友好 */
+  private async toStaticFrame(normalized: NormalizedFile): Promise<Uint8Array> {
+    return await toStaticPng(normalized.data)
   }
 
   private async sendMediaToTG(chat: any, header: string, content: MessageContent, replyToMsgId?: number, pair?: any, richHeaderUsed?: boolean, richHeaderUrl?: string, qqMsgId?: string) {
@@ -391,43 +413,71 @@ export class TelegramSender {
     }
 
     try {
-      let mediaInput: any
-      // 贴纸发送失败时用它退回图片（现有行为），保证不丢消息
-      let photoFallback: (() => Promise<any>) | undefined
+      // 媒体降级链：从「最接近原意」的形态开始，失败逐级后退，document 只能是最后一档。
+      // 每一档独立 build()：准备失败 / 发送失败都只丢这一档，不丢整条消息。
+      const chain: Array<{ label: string, build: () => Promise<any> | any }> = []
 
       if (content.type === 'image' || content.type === 'sticker') {
-        // QQ 表情包优先发 TG 原生贴纸（Q2TG 行为），转不出来再退回普通图片。
+        // QQ 表情包优先发 TG 原生贴纸（Q2TG 行为），转不出来再退回图片/动图。
         // normalizeInputFile 不做 webp→png：贴纸分支要的是原始字节，图片分支自己再转。
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'image.jpg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'image.jpg')
         if (!normalized)
           return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Image source not available'))
+
         const asGif = this.fileNormalizer.isGifMedia(normalized)
+        // gif 与动图 webp 都是「会动的图」：TG 动图只认 TGS 贴纸，动画表情只能走 animation。
+        const animated = asGif || await isAnimatedStickerSource(normalized.data)
         // R5: QQ 闪照 → mtcute 的 spoiler。
         // mtcute 0.32.7 只有 photo / video 支持 spoiler
         // (highlevel/types/media/input-media/types.d.ts:131-133 / :213-215，
-        //  highlevel/methods/files/normalize-input-media.js:292-313)，animation 上无效，故仅非 gif 时生效。
-        const spoiler = !asGif && (content as any).data.isSpoiler === true
+        //  highlevel/methods/files/normalize-input-media.js:292-313)，动图会丢这个语义。
+        const spoiler = !animated && (content as any).data.isSpoiler === true
+        const base = parsePath(normalized.fileName).name || 'image'
 
-        // 降级链：贴纸 → 图片/动图（现有行为），任何一步失败都不丢消息
-        const buildPhotoMedia = async () => {
-          const photoNormalized = await this.fileNormalizer.ensureTelegramPhotoCompatible(normalized)
+        // ① 动图：GIF / 动图 webp → MP4，再按 mtcute 的 video + isAnimated 发（= Telegram 的 animation）
+        const buildAnimationMedia = async () => {
+          const anim = await this.toAnimationMedia(normalized)
           return {
-            type: asGif ? 'animation' : 'photo',
+            type: 'video',
+            isAnimated: true,
+            file: anim.data,
+            fileName: `${base}.mp4`,
+            fileMime: anim.mime,
+            width: anim.width,
+            height: anim.height,
+            duration: anim.duration,
+            supportsStreaming: false,
+          }
+        }
+
+        // ② 静态图：webp → png；动图转不出来时取第一帧，仍然当 photo 发
+        const buildPhotoMedia = async () => {
+          const photoNormalized = animated
+            ? { fileName: `${base}.png`, data: await this.toStaticFrame(normalized), fileMime: 'image/png' }
+            : await this.fileNormalizer.ensureTelegramPhotoCompatible(normalized)
+          return {
+            type: 'photo',
             file: photoNormalized.data,
             fileName: photoNormalized.fileName,
             ...(spoiler ? { spoiler: true } : {}),
           }
         }
 
+        // ③ 最后一档：原始字节当文件（用户会看到一个「下载」附件），只有上面全挂时才允许
+        const buildDocumentMedia = () => ({
+          type: 'document',
+          file: normalized.data,
+          fileName: normalized.fileName,
+        })
+
         const stickerMedia = await this.buildStickerMedia(normalized, content)
-        if (stickerMedia) {
-          mediaInput = stickerMedia
-          photoFallback = buildPhotoMedia
-        }
-        else {
-          mediaInput = await buildPhotoMedia()
-        }
+        if (stickerMedia)
+          chain.push({ label: 'sticker', build: () => stickerMedia })
+        if (animated)
+          chain.push({ label: 'animation', build: buildAnimationMedia })
+        chain.push({ label: 'photo', build: buildPhotoMedia })
+        chain.push({ label: 'document', build: buildDocumentMedia })
         if (spoiler)
           this.logger.debug(`[Forward] sending spoiler media to TG for QQ msg ${qqMsgId || ''}`)
       }
@@ -436,13 +486,16 @@ export class TelegramSender {
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'video.mp4')
         if (!normalized)
           return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Video source not available'))
-        mediaInput = {
-          type: 'video',
-          file: normalized.data,
-          fileName: normalized.fileName,
-          // R5: 防御性——QQ 侧目前没有带 spoiler 的视频，但 mtcute 的 video 支持该字段
-          ...((content as any).data.isSpoiler === true ? { spoiler: true } : {}),
-        }
+        chain.push({
+          label: 'video',
+          build: () => ({
+            type: 'video',
+            file: normalized.data,
+            fileName: normalized.fileName,
+            // R5: 防御性——QQ 侧目前没有带 spoiler 的视频，但 mtcute 的 video 支持该字段
+            ...((content as any).data.isSpoiler === true ? { spoiler: true } : {}),
+          }),
+        })
       }
       else if (content.type === 'audio') {
         const fileName = (content as any).data.fileName
@@ -450,7 +503,7 @@ export class TelegramSender {
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'audio.ogg')
         if (!normalized)
           return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Audio source not available'))
-        mediaInput = await this.audioConverter.prepareVoiceMedia(normalized)
+        chain.push({ label: 'voice', build: () => this.audioConverter.prepareVoiceMedia(normalized) })
       }
       else if (content.type === 'file') {
         const filename = (content as any).data.filename
@@ -465,16 +518,20 @@ export class TelegramSender {
           }
           return null
         }
-        mediaInput = {
-          type: 'document',
-          file: normalized.data,
-          fileName: normalized.fileName,
-        }
+        chain.push({
+          label: 'document',
+          build: () => ({
+            type: 'document',
+            file: normalized.data,
+            fileName: normalized.fileName,
+          }),
+        })
       }
 
-      if (mediaInput) {
+      if (chain.length > 0) {
         const ttlSeconds = env.TG_MEDIA_TTL_SECONDS && env.TG_MEDIA_TTL_SECONDS > 0 ? env.TG_MEDIA_TTL_SECONDS : undefined
-        const ttlAllowedTypes = new Set(['photo', 'video', 'voice', 'animation'])
+        // mtcute 0.32.7 没有 animation 类型：动图是 video+isAnimated，TTL 走 video
+        const ttlAllowedTypes = new Set(['photo', 'video', 'voice'])
 
         const params: any = {
           ...commonParams,
@@ -501,17 +558,39 @@ export class TelegramSender {
         }
 
         let sentMsg: any
-        try {
-          sentMsg = await sendMediaWithTtlRetry(mediaInput)
+        const failures: Array<{ label: string, error: any }> = []
+        for (const step of chain) {
+          let input: any
+          try {
+            input = await step.build()
+          }
+          catch (e) {
+            failures.push({ label: step.label, error: e })
+            this.logger.warn(e, `[Forward] ${step.label} media preparation failed, trying next form`)
+            continue
+          }
+          try {
+            sentMsg = await sendMediaWithTtlRetry(input)
+          }
+          catch (e) {
+            failures.push({ label: step.label, error: e })
+            this.logger.warn(e, `[Forward] ${step.label} send failed, trying next form`)
+            continue
+          }
+
+          // document 是兜底档：只有在上面每一档都失败时才允许落到这里，并把原因讲清楚
+          if (step.label === 'document' && failures.length > 0) {
+            const reason = failures.map(f => `${f.label}: ${f.error?.message || String(f.error)}`).join(' | ')
+            this.logger.warn(`[Forward] 所有图片/动图通道都失败（${reason}），降级为 document 发送（TG 侧会显示成文件附件而不是图片）`)
+          }
+          break
         }
-        catch (e) {
-          // 贴纸发不出去（服务端拒收 / 尺寸体积不合规）→ 降级成图片，不丢这条消息
-          if (mediaInput?.type !== 'sticker' || !photoFallback)
-            throw e
-          this.logger.warn(e, '[Forward] native sticker send failed, degrade to image')
-          mediaInput = await photoFallback()
-          sentMsg = await sendMediaWithTtlRetry(mediaInput)
+
+        if (!sentMsg) {
+          const first = failures[0]
+          throw first ? first.error : new Error('media chain produced no input')
         }
+
         this.logger.debug(`[Forward] QQ message ${qqMsgId || ''} -> TG ${chat.id} (id: ${sentMsg.id})${captionText ? ' with caption' : ''}`)
         return sentMsg // Return the sent message
       }

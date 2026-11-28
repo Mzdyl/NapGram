@@ -6,4 +6,6 @@ export type { BunSpawnProcess, BunSpawnResult, BunSpawnRuntime } from './encodin
 export { default as tgsToGif } from './encoding/tgsToGif.js'
 export { default as silk } from './encoding/silk.js'
 export { default as convert, isAnimatedStickerSource, toTelegramStickerWebp } from './convert.js'
+export { parseAnimationMeta, toStaticPng, toTelegramAnimationMp4 } from './encoding/animation.js'
+export type { AnimationMeta, TelegramAnimationMedia } from './encoding/animation.js'
 export * as emoji from './emoji.js'
