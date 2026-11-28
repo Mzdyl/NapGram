@@ -7,8 +7,31 @@ import { fileTypeFromBuffer } from 'file-type'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { silk } from '../../../capabilities/media.js'
+import { convert } from '@napgram/media-kit'
 import { runtimeFileIO, spawnFileWithBun } from '@napgram/runtime-kit'
 import { renderContent } from '../utils/render.js'
+
+/** mimeType → 落盘扩展名。拿不到 mime 时退回 .jpg（TG 照片实际就是 jpeg）。 */
+const MEDIA_EXT_BY_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/pjpeg': '.jpg',
+  'image/png': '.png',
+  'image/apng': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/bmp': '.bmp',
+  'image/tiff': '.tiff',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+  'image/avif': '.avif',
+}
+
+function imageExtFromMime(mime?: string): string {
+  if (!mime)
+    return '.jpg'
+  return MEDIA_EXT_BY_MIME[mime.toLowerCase()] || '.jpg'
+}
 
 export class ForwardMediaPreparer {
   private readonly logger = getLogger('ForwardFeature')
@@ -34,17 +57,34 @@ export class ForwardMediaPreparer {
 
     await Promise.all(msg.content.map(async (content) => {
       try {
-        if (content.type === 'image') {
+        // 契约新增的 'animation'（TG 动图）尚未并入 MessageContentType 联合，
+        // 先用 string 承接再判定，避免 TS 对「无重叠字面量比较」报错。
+        const contentType: string = content.type
+        const data = (content.data ?? {}) as Record<string, any>
+
+        if (contentType === 'animation' || (contentType === 'image' && data.isGif === true)) {
+          // mtcute 把 TG 动图解析成 Video（isAnimation=true），而 QQ 认的「动图」
+          // 只有真 .gif 字节 —— 必须转码，只改扩展名 QQ 仍然失败。
+          await this.prepareAnimationForQQ(content)
+        }
+        else if (contentType === 'image') {
           // Skip file conversion for stickers - let toNapCat handle TGS conversion
-          if ((content.data as any).isSticker) {
+          if (data.isSticker) {
             this.logger.debug('Skipping file conversion for sticker, will be handled by toNapCat')
             // Keep the buffer/object as-is for toNapCat to process
             return
           }
-          content.data.file = await this.ensureFilePath(
-            await this.ensureBufferOrPath(content as ImageContent, { prefer: 'url', ext: '.jpg', prefix: 'tg-image' }),
-            '.jpg',
+          // 这里以前一律按 '.jpg' 落盘：gif/webp 被命名成 .jpg 后 NapCat 依扩展名
+          // 解析必失败。改为 mimeType 优先，拿到字节后再用 magic 探测纠正一次。
+          const declaredMime = typeof data.mimeType === 'string' ? data.mimeType : ''
+          const source = await this.ensureBufferOrPath(
+            content as ImageContent,
+            { prefer: 'url', ext: imageExtFromMime(declaredMime), prefix: 'tg-image' },
           )
+          const ext = source instanceof Uint8Array
+            ? await this.detectImageExt(source, declaredMime)
+            : imageExtFromMime(declaredMime)
+          content.data.file = await this.ensureFilePath(source, ext)
         }
         else if (content.type === 'video') {
           content.data.file = await this.ensureFilePath(
@@ -106,6 +146,155 @@ export class ForwardMediaPreparer {
         (content as any).data = { text: this.contentRenderer(content) }
       }
     }))
+  }
+
+  /**
+   * 有字节时按 magic 纠正图片扩展名（mimeType 在 TG 侧常常缺失，靠这个兜底）。
+   */
+  private async detectImageExt(buffer: Uint8Array, declaredMime?: string): Promise<string> {
+    try {
+      const type = await fileTypeFromBuffer(buffer)
+      if (type?.ext)
+        return `.${type.ext}`
+    }
+    catch (err) {
+      this.logger.debug(err, 'file type detection failed for image, falling back to mime')
+    }
+    return imageExtFromMime(declaredMime)
+  }
+
+  /**
+   * 下载动图源字节。下载能力在 instance.tgBot 上，MediaFeature 只是可选快照，
+   * 缺失时不影响；字符串源则走 URL（fetch 兜底）或本地路径。
+   */
+  private async loadAnimationSource(content: MessageContent): Promise<Uint8Array> {
+    const data = (content.data ?? {}) as Record<string, any>
+    const file = data.file ?? data.url
+
+    if (file instanceof Uint8Array)
+      return file
+
+    if (typeof file === 'string') {
+      if (/^https?:\/\//.test(file)) {
+        const buffer = this.media
+          ? await this.media.downloadMedia(file)
+          : new Uint8Array(await (await fetch(file)).arrayBuffer())
+        if (!buffer || buffer.length === 0)
+          throw new Error(`animation source download returned empty buffer: ${file}`)
+        return buffer
+      }
+      const buffer = new Uint8Array(await this.fileIO.readBytes(file))
+      if (buffer.length === 0)
+        throw new Error(`animation source file is empty: ${file}`)
+      return buffer
+    }
+
+    if (file && typeof file === 'object') {
+      const buffer = await this.instance.tgBot.downloadMedia(file as any)
+      if (!buffer || buffer.length === 0)
+        throw new Error('tgBot.downloadMedia returned empty buffer for animation')
+      return buffer
+    }
+
+    throw new Error('animation content has no usable source')
+  }
+
+  /**
+   * TG 动图 → 真 .gif，并写回 content.data.file / isGif。
+   * 任一步失败都不整条丢弃：先退「内联视频」，再退文本提示（契约「失败降级」）。
+   */
+  private async prepareAnimationForQQ(content: MessageContent) {
+    const data = (content.data ?? {}) as Record<string, any>
+    const declaredMime = typeof data.mimeType === 'string' ? data.mimeType : ''
+    const raw = data.file
+    let sourceBuffer: Uint8Array | undefined
+
+    try {
+      sourceBuffer = await this.loadAnimationSource(content)
+
+      let sourceMime = declaredMime
+      try {
+        const probe = await fileTypeFromBuffer(sourceBuffer)
+        if (probe?.mime)
+          sourceMime = probe.mime
+      }
+      catch (err) {
+        this.logger.debug(err, '[gif] source type detection failed, trusting declared mime')
+      }
+
+      let gifBytes: Uint8Array
+      if (sourceMime === 'image/gif') {
+        // 已经是 gif 字节，没必要再过一遍 ffmpeg
+        this.logger.debug('[gif] source is already image/gif, skipping ffmpeg')
+        gifBytes = sourceBuffer
+      }
+      else {
+        // key 用 tg 的稳定 id → 同一条动图重复转发只转码一次；
+        // 拿不到就退化成一次性 key（每次重转，但结果不会错）。
+        const cacheKey = `tg-gif-${raw?.fileId ?? raw?.uniqueFileId ?? raw?.file?.id ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
+        const gifPath = await convert.video2gif(
+          cacheKey,
+          async () => sourceBuffer as Uint8Array,
+          sourceMime === 'video/webm',
+        )
+        gifBytes = new Uint8Array(await this.fileIO.readBytes(gifPath))
+        if (gifBytes.length === 0)
+          throw new Error(`video2gif produced empty output: ${gifPath}`)
+        this.logger.debug(`[gif] video2gif produced ${gifBytes.length} bytes at ${gifPath}`)
+      }
+
+      const gifFile = await this.ensureFilePath(gifBytes, '.gif')
+      if (!gifFile)
+        throw new Error('failed to publish converted gif')
+
+      data.file = gifFile
+      data.mimeType = 'image/gif'
+      data.isGif = true
+      this.logger.info(`[gif] animation -> gif ok (${sourceMime || 'unknown'}): ${String(gifFile)}`)
+    }
+    catch (err) {
+      this.logger.warn(err, `[gif] animation -> gif failed, degrading (mime=${declaredMime || 'unknown'})`)
+      await this.degradeAnimation(content, sourceBuffer)
+    }
+  }
+
+  /** 动图转码失败时的降级链：内联视频 → 文本提示。两者都不许整条丢弃。 */
+  private async degradeAnimation(content: MessageContent, sourceBuffer?: Uint8Array) {
+    const data = (content.data ?? {}) as Record<string, any>
+    const duration = data.duration
+    const isSpoiler = data.isSpoiler
+
+    try {
+      let videoFile: string | undefined
+      if (sourceBuffer && sourceBuffer.length > 0) {
+        // 已经拿到的字节直接当 mp4 发，避免二次下载
+        videoFile = await this.ensureFilePath(sourceBuffer, '.mp4')
+      }
+      else {
+        videoFile = await this.ensureFilePath(
+          await this.ensureBufferOrPath(
+            content as unknown as VideoContent,
+            { prefer: 'url', ext: '.mp4', prefix: 'tg-video' },
+          ),
+          '.mp4',
+          false,
+        )
+      }
+
+      if (!videoFile)
+        throw new Error('no source available for inline video degradation')
+
+      content.type = 'video'
+      content.data = { file: videoFile, duration, isSpoiler }
+      this.logger.warn(`[gif] degraded to inline video: ${String(videoFile)}`)
+      return
+    }
+    catch (err) {
+      this.logger.warn(err, '[gif] degrade to inline video failed, falling back to text hint')
+    }
+
+    content.type = 'text'
+    content.data = { text: '[图片发送失败]' }
   }
 
   async ensureBufferOrPath(

@@ -1,5 +1,5 @@
 import type { Message } from '@mtcute/core'
-import type { MessageContent, UnifiedMessage } from './types.js'
+import type { MessageContent, MessageContentType, UnifiedMessage } from './types.js'
 export type { UnifiedMessage }
 
 import { Transformer } from '@napi-rs/image'
@@ -13,6 +13,27 @@ import { NapCatConverter } from './converters/index.js'
 const joinPath = (...parts: string[]) => parts.filter(Boolean).join('/').replaceAll(/\/+/g, '/')
 
 const logger = getLogger('MessageConverter')
+
+/**
+ * R1 · 契约新增内容类型（`docs/fix-contract.md`「新增内容类型契约」）：
+ * Telegram 动图（GIF）→ `{ type: 'animation', data: { file, mimeType?, duration?, isSticker? } }`。
+ *
+ * 现状说明：`MessageContentType`（`types.ts`）还没有 `'animation'` 字面量，而 `types.ts` 不在本次
+ * 单文件改动范围内，因此这里把断言收敛到**唯一一个**位置（`pushAnimationContent`），
+ * `content` 数组本身仍是 `MessageContent[]`。等 `types.ts` 补上
+ * `'animation'` 与 `AnimationContent` 之后，只需把该函数体改成直接 `content.push({ type: 'animation', data })`，
+ * 所有调用点不用动。
+ */
+interface AnimationContentData {
+  file: any
+  mimeType?: string
+  duration?: number
+  isSticker?: boolean
+}
+
+function pushAnimationContent(content: MessageContent[], data: AnimationContentData): void {
+  content.push({ type: 'animation', data } as unknown as MessageContent)
+}
 
 /**
  * 增强的消息转换器
@@ -66,13 +87,27 @@ export class MessageConverter {
         })
       }
       else if (media.type === 'video') {
-        content.push({
-          type: 'video',
-          data: {
+        // R1: mtcute 里【没有】`animation` 媒体类型 —— parseDocument() 把「documentAttributeImageSize +
+        // image/gif」或带 documentAttributeAnimated 的文档统一解析成 Video
+        // (@mtcute/core 0.32.7 document-utils.js:27-35)，动图判据是 video.js 的 isAnimation / isLegacyGif。
+        // 所以判据必须落在这里，否则 TG 动图会掉进普通 video 分支被当视频处理。
+        const animationMedia = media as any
+        if (animationMedia.isAnimation === true || animationMedia.isLegacyGif === true) {
+          pushAnimationContent(content, {
             file: media,
-            duration: media.duration,
-          },
-        })
+            mimeType: animationMedia.mimeType,
+            duration: animationMedia.duration,
+          })
+        }
+        else {
+          content.push({
+            type: 'video',
+            data: {
+              file: media,
+              duration: media.duration,
+            },
+          })
+        }
       }
       else if (media.type === 'voice') {
         content.push({
@@ -93,12 +128,18 @@ export class MessageConverter {
         })
       }
       else if (media.type === 'document') {
-        // Check if it's a GIF (mime type)
+        // R8: 这个分支在真实 Telegram 动图上是【不可达】的 —— mtcute 的 parseDocument() 只要 document
+        // 带 documentAttributeImageSize + image/gif 就返回 Video (@mtcute/core 0.32.7
+        // document-utils.js:27-35)，media.type 永远不会是 'document'。真正的动图入口在上面的
+        // video 分支（isAnimation 判据，见 R1）。这里保留作为防御性兜底，并补 isGif
+        // 让下游的 sub_type 语义保持一致；删掉它收益为零（反而会让 converter.test.ts 的
+        // ['text','image','reply'] 断言退化成 ['text','file','reply']）。
         if (media.mimeType === 'image/gif') {
           content.push({
             type: 'image',
             data: {
               file: media,
+              isGif: true,
               isSpoiler: false,
             },
           })
@@ -188,6 +229,29 @@ export class MessageConverter {
     const chatId = String(tgMsg.chat.id)
     const timestamp = tgMsg.date.getTime()
 
+    // R7: TG 的「转发自 X」。mtcute 的 Message.forward → MessageForwardInfo
+    // (highlevel/types/messages/message-forward.d.ts:11-40)：
+    //   .sender     → Peer | string（对方开了隐私转发时是纯字符串名字）
+    //   .fromChat() → 频道/群（"保存的消息"场景）
+    //   .signature  → 频道署名
+    // 注意 NapGram 用的是 mtcute 而不是 GramJS，没有 fwdFrom / fromName 这两个字段。
+    const forwardInfo: any = (tgMsg as any).forward
+    let forwardedFrom: string | undefined
+    if (forwardInfo) {
+      const forwardSender = forwardInfo.sender
+      const senderLabel = typeof forwardSender === 'string'
+        ? forwardSender
+        : (forwardSender?.displayName || forwardSender?.title || (forwardSender?.username ? `@${forwardSender.username}` : ''))
+      let chatLabel: string | undefined
+      try {
+        chatLabel = typeof forwardInfo.fromChat === 'function' ? forwardInfo.fromChat()?.displayName : undefined
+      }
+      catch {
+        chatLabel = undefined
+      }
+      forwardedFrom = senderLabel || chatLabel || forwardInfo.signature || '未知来源'
+    }
+
     return {
       id: String(tgMsg.id),
       platform: 'telegram',
@@ -203,6 +267,7 @@ export class MessageConverter {
       timestamp,
       metadata: {
         raw: tgMsg,
+        ...(forwardedFrom ? { forwardedFrom } : {}),
       },
     }
   }
@@ -278,7 +343,9 @@ export class MessageConverter {
     const segments: any[] = []
 
     for (const content of message.content) {
-      switch (content.type) {
+      // R1: 判别字段扩宽一档，好让契约里的 'animation' 能进入 switch；
+      // `types.ts` 的 MessageContentType 补上 'animation' 之后，这里可还原成 content.type。
+      switch (content.type as MessageContentType | 'animation') {
         case 'text':
           segments.push({
             type: 'text',
@@ -413,7 +480,10 @@ export class MessageConverter {
                 type: 'image',
                 data: {
                   file,
-                  sub_type: content.data.isSpoiler ? 7 : 0,
+                  // R9: sub_type 是 QQ picElement.picSubType 的透传值（NapCat 不改语义），
+                  // 7 = 表情/大表情向渲染，即 Q2TG 的 asface 路径。它【与闪照无关】：
+                  // 闪照在 NapCat 里是独立段类型 flash（见 R4/R5），所以触发条件只能是「表情 / 动图」。
+                  sub_type: (content.data.isSticker === true || content.data.isGif === true || content.data.mimeType === 'image/gif') ? 7 : 0,
                 },
               })
           }
@@ -479,11 +549,33 @@ export class MessageConverter {
           })
           break
 
+        case 'animation':
+          {
+            // R1: MediaPreparer 已经把 TG 动图（mp4/webm）用 convert.video2gif 转成 .gif 路径并回填到
+            // content.data.file（`<path>.gif`, isGif=true）。NapCat/OneBot 没有独立的 gif 段类型，
+            // 所以这里发成「表情向图片」：type=image + sub_type=7。
+            let file = content.data.url || content.data.file
+            if (file instanceof Uint8Array)
+              file = await this.saveUint8ArrayToTemp(file, 'image', '.gif')
+
+            segments.push({
+              type: 'image',
+              data: {
+                file,
+                // R9: 动图与表情同样走 QQ 的 picSubType=7（Q2TG 的 asface 路径）
+                sub_type: 7,
+              },
+            })
+          }
+          break
+
         case 'sticker':
           segments.push({
             type: 'image',
             data: {
               file: content.data.url || content.data.file,
+              // R9: sticker 内容语义等同表情，交给 QQ 按表情气泡渲染
+              sub_type: 7,
             },
           })
           break

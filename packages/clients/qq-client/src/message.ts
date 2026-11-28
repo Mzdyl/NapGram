@@ -2,6 +2,7 @@
 export type MessageContentType
   = | 'text'
     | 'image'
+    | 'animation'
     | 'video'
     | 'audio'
     | 'file'

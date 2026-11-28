@@ -390,7 +390,8 @@ describe('messageConverter', () => {
     expect(result).toEqual([
       {
         type: 'image',
-        data: { file: `/app/.config/QQ/NapCat/temp/${expectedName}`, sub_type: 0 },
+        // isSticker = true → QQ picSubType 7（表情向渲染）
+        data: { file: `/app/.config/QQ/NapCat/temp/${expectedName}`, sub_type: 7 },
       },
     ])
   })
@@ -693,7 +694,8 @@ describe('messageConverter', () => {
     expect(result).toEqual([
       {
         type: 'image',
-        data: { file: 'https://example.com/sticker.webp' },
+        // sticker 内容语义等同表情，走 QQ 的 picSubType=7
+        data: { file: 'https://example.com/sticker.webp', sub_type: 7 },
       },
     ])
   })

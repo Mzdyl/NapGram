@@ -8,6 +8,7 @@
 export type MessageContentType
   = | 'text'
     | 'image'
+    | 'animation'
     | 'video'
     | 'audio'
     | 'file'
@@ -42,6 +43,17 @@ export interface ImageContent extends MessageContent {
     height?: number
     isSpoiler?: boolean // 闪照
     isGif?: boolean
+    isSticker?: boolean
+  }
+}
+
+export interface AnimationContent extends MessageContent {
+  type: 'animation'
+  data: {
+    url?: string
+    file?: Uint8Array | string
+    mimeType?: string
+    duration?: number
     isSticker?: boolean
   }
 }
