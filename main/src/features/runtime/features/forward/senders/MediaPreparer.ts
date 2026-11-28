@@ -8,6 +8,7 @@ import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { silk } from '../../../capabilities/media.js'
 import { convert } from '@napgram/media-kit'
+import { runFfmpegGated } from '@napgram/media-kit'
 import { runtimeFileIO, spawnFileWithBun } from '@napgram/runtime-kit'
 import { renderContent } from '../utils/render.js'
 
@@ -578,7 +579,7 @@ export class ForwardMediaPreparer {
     }
 
     const tryConvert = async (inPath: string) => {
-      await spawnFileWithBun('ffmpeg', [
+      await runFfmpegGated([
         '-y',
         '-i',
         inPath,

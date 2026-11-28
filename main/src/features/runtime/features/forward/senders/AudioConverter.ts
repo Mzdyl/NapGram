@@ -1,5 +1,6 @@
 import { bytesToUtf8 } from '../../../../../shared/utils/binary.js'
 import { extname, joinPath, parsePath } from '../../../../../shared/utils/path.js'
+import { runFfmpegGated } from '@napgram/media-kit'
 import { runtimeFileIO, spawnFileWithBun } from '@napgram/runtime-kit'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
@@ -93,7 +94,7 @@ export class AudioConverter {
         }
       }
 
-      await spawnFileWithBun('ffmpeg', [
+      await runFfmpegGated([
         '-y',
         '-i',
         inputPath,
