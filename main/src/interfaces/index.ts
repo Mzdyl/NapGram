@@ -47,7 +47,10 @@ export function registerBaseRoutes(app: App) {
     reply.status(500).send({ message: msg })
   })
 
-  app.get('/', async () => {
+  // Registered under a non-root path on purpose: the web-console plugin serves
+  // the SPA through a `/*` fallback, and an explicit `/` route would shadow it,
+  // leaving the console unreachable (blank page / JSON instead of index.html).
+  app.get('/__hello', async () => {
     return { hello: 'NapGram (Fastify)' }
   })
 }

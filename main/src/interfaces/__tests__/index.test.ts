@@ -87,7 +87,9 @@ describe('web interfaces', () => {
     expect(a).toBe(b)
     expect(fileManagerRoutes).toHaveBeenCalledTimes(1)
 
-    const response = await a.inject({ method: 'GET', url: '/' })
+    // `/` is intentionally left free so the web console's SPA fallback can
+    // serve the admin UI; the health probe lives under /__hello.
+    const response = await a.inject({ method: 'GET', url: '/__hello' })
     expect(response.statusCode).toBe(200)
     expect(response.json()).toEqual({ hello: 'NapGram (Fastify)' })
   })
