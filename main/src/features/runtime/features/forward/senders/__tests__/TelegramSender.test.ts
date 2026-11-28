@@ -2,6 +2,7 @@ import { bytesFromUtf8 } from '../../../../../../shared/utils/binary.js'
 import { db } from '@napgram/db-kit'
 import { env } from '@napgram/env-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { forwardColorEmoji } from '../../utils/emoji.js'
 import { TelegramSender } from '../TelegramSender.js'
 
 mock.module('@napgram/db-kit', () => ({
@@ -160,6 +161,46 @@ describe('telegramSender', () => {
     await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
     expect(db.insert).toHaveBeenCalled()
     expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
+  })
+
+  it('renders a merged-forward brief instead of a bare placeholder', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{
+        type: 'forward',
+        data: {
+          id: 'f1',
+          messages: [
+            { userName: '张三', segments: [{ type: 'text', data: { text: '明天几点集合' } }] },
+            { userName: '李四', segments: [{ type: 'text', data: { text: '我带相机' } }] },
+          ],
+        },
+      }],
+    }
+
+    await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
+
+    expect(mockChat.sendMessage).toHaveBeenCalledWith(
+      '转发的消息记录\n张三: 明天几点集合\n李四: 我带相机\n共 2 条',
+      expect.any(Object),
+    )
+  })
+
+  it('prefixes the nickname with a colour dot and drops the QQ number', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: '123456789', name: '张三' },
+      content: [{ type: 'text', data: { text: 'hi' } }],
+    }
+
+    // flags=1 关掉富头，昵称以纯文本形式出现
+    await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
+
+    const text = String(mockChat.sendMessage.mock.calls[0][0])
+    expect(text).toBe('🔴张三:\nhi')
+    expect(text).not.toContain('123456789')
+    expect(text).not.toContain('(123456789)')
   })
 
   it('sendToTelegram handles location message', async () => {
@@ -827,7 +868,10 @@ describe('telegramSender', () => {
       // 昵称在上、贴纸在下
       expect(order).toEqual(['text', 'media'])
       expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
-      expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('QQUser (q1)')
+      const headerText = String(mockChat.sendMessage.mock.calls[0][0])
+      // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
+      expect(headerText).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(headerText).not.toContain('(q1)')
 
       const [chatId, mediaInput, params] = mockChat.client.sendMedia.mock.calls[0]
       expect(chatId).toBe(100)
@@ -956,6 +1000,8 @@ describe('telegramSender', () => {
       const texts = groupChat.sendMessage.mock.calls.map((c: any) => String(c[0]))
       expect(texts.some(t => t.includes('发来一张图片'))).toBe(false)
       expect(texts.some(t => t.includes('QQUser'))).toBe(false)
+      // 好友配对连色点都不出（头像/身份在私聊里没有信息量）
+      expect(texts.some(t => t.includes(forwardColorEmoji('q1')))).toBe(false)
     })
 
     it('detects a private chat through the TelegramChat wrapper', async () => {
@@ -1037,7 +1083,10 @@ describe('telegramSender', () => {
       await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
 
       expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
-      expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('QQUser (q1)')
+      const albumHeaderText = String(mockChat.sendMessage.mock.calls[0][0])
+      // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
+      expect(albumHeaderText).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(albumHeaderText).not.toContain('(q1)')
       // sendMediaGroup(chat, items, caption, ...) → 昵称不再走 caption，header 也传空
       expect(groupSpy.mock.calls[0][2]).toBe('')
       expect(groupSpy.mock.calls[0][5]).toBe('')
@@ -1058,7 +1107,8 @@ describe('telegramSender', () => {
 
       expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
       const text = String(mockChat.sendMessage.mock.calls[0][0])
-      expect(text).toContain('QQUser (q1)')
+      expect(text).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(text).not.toContain('(q1)')
       expect(text).toContain('hello there')
     })
   })

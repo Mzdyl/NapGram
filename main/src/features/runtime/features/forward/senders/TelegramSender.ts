@@ -16,6 +16,8 @@ import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegra
 import { db, schema } from '../../../capabilities/db.js'
 import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { formatSenderLabel } from '../utils/emoji.js'
+import { formatForwardBrief } from '../utils/forwardBrief.js'
 import { renderContent } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
@@ -51,7 +53,10 @@ export class TelegramSender {
     const isFriendPair = String((pair as any)?.qqChatType ?? '').toLowerCase() === 'private'
     const isPrivateTarget = isFriendPair || this.isPrivateChat(chat)
     const showQQToTGNickname = nicknameMode[0] === '1' && !isPrivateTarget
-    let header = showQQToTGNickname ? `${msg.sender.name} (${msg.sender.id}):\n` : ''
+    // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
+    // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
+    const senderLabel = formatSenderLabel(msg.sender.name, msg.sender.id)
+    let header = showQQToTGNickname && senderLabel ? `${senderLabel}:\n` : ''
     let textParts: string[] = []
 
     let richHeaderUsed = false
@@ -675,7 +680,12 @@ export class TelegramSender {
       const entry = entryArr[0]
 
       const baseUrl = env.WEB_ENDPOINT
-      let messageText = richHeaderUsed ? '[转发消息]' : `${header}[转发消息]`
+      // 老行为只发一行 `[转发消息]`，收件人不知道里面丢了什么；
+      // 有 messages 就摊成简报（标题 + 最多 4 行「昵称: 前 10 字…」+ 共 N 条），
+      // 没有（缺字段 / 老数据）才回退占位。
+      const brief = formatForwardBrief((content.data as any)?.messages)
+      const forwardText = brief ?? '[转发消息]'
+      let messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
 
       if (baseUrl) {
         const webAppUrl = `${baseUrl}/chatRecord?tgWebAppStartParam=${entry.id}&uuid=${entry.id}`
