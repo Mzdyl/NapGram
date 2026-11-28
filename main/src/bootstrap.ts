@@ -41,31 +41,46 @@ export function maskTokenValue(token: string) {
   return `${token.slice(0, 8)}… (length=${token.length})`
 }
 
+function formatWindowErrorRate(rate: number | null): string {
+  if (rate === null || !Number.isFinite(rate))
+    return 'n/a'
+  return `${(rate * 100).toFixed(2)}%`
+}
+
 export function startWindowedPerformanceLog(log: ReturnType<typeof getLogger>) {
   let lastSampleAt = Date.now()
-  let lastTotalMessages = 0
-  let lastEstimatedErrors = 0
+  let lastSuccesses = 0
+  let lastErrors = 0
+  let lastAttempts = 0
 
   setInterval(() => {
     try {
       const stats = performanceMonitor.getStats()
       const now = Date.now()
       const deltaSeconds = (now - lastSampleAt) / 1000
-      const totalMessages = stats.totalMessages
-      const estimatedErrors = Math.max(0, stats.totalMessages * stats.errorRate)
+      const successes = stats.totalMessages
+      const reportedErrorRate = stats.errorRate
+      // 旧版 infra-kit 没有 errorCount/attempts：按旧公式 errorRate = errors/successes 反推次数。
+      const errors = stats.errorCount
+        ?? (typeof reportedErrorRate === 'number' && Number.isFinite(reportedErrorRate)
+          ? Math.max(0, Math.round(reportedErrorRate * successes))
+          : 0)
+      const attempts = stats.attempts ?? (successes + errors)
 
-      const deltaMessages = Math.max(0, totalMessages - lastTotalMessages)
-      const deltaErrors = Math.max(0, estimatedErrors - lastEstimatedErrors)
-      const windowMps = deltaSeconds > 0 ? deltaMessages / deltaSeconds : 0
-      const windowErrorRate = deltaMessages > 0 ? (deltaErrors / deltaMessages) * 100 : 0
+      const deltaSuccesses = Math.max(0, successes - lastSuccesses)
+      const deltaErrors = Math.max(0, errors - lastErrors)
+      const deltaAttempts = Math.max(0, attempts - lastAttempts)
+      const windowMps = deltaSeconds > 0 ? deltaAttempts / deltaSeconds : 0
+      const windowErrorRate = deltaAttempts > 0 ? deltaErrors / deltaAttempts : null
 
       log.debug(
-        `[PerformanceWindow] 1m messages=${deltaMessages}, mps=${windowMps.toFixed(2)}, errorRate=${windowErrorRate.toFixed(2)}%, total=${totalMessages}`,
+        `[PerformanceWindow] 1m messages=${deltaSuccesses}, errors=${deltaErrors}, attempts=${deltaAttempts}, mps=${windowMps.toFixed(2)}, errorRate=${formatWindowErrorRate(windowErrorRate)}, total=${attempts}`,
       )
 
       lastSampleAt = now
-      lastTotalMessages = totalMessages
-      lastEstimatedErrors = estimatedErrors
+      lastSuccesses = successes
+      lastErrors = errors
+      lastAttempts = attempts
     }
     catch (error) {
       log.warn('Failed to print windowed performance stats:', error)
