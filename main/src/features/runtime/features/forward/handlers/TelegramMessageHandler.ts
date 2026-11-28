@@ -88,8 +88,38 @@ export interface ForwardFailureDetail {
 }
 
 /**
- * Handles Telegram->QQ message forwarding
+ * 转换出来的 NapCat 段里，到底有没有「用户真能看到的东西」。
+ *
+ * 判据与 `NapCatAdapter` 的空段守卫一致：空 / 纯空白的 text、只有 reply 段都不算。
+ * 唯一区别是用在**写消息映射之前** —— 映射指向一条不存在的 QQ 消息，
+ * 撤回 / 编辑就会打空，而这条消息在 QQ 上从来没出现过。
  */
+export function hasSendableSegments(segments: any[] | null | undefined): boolean {
+  if (!Array.isArray(segments) || segments.length === 0)
+    return false
+
+  return segments.some((segment: any) => {
+    if (segment === null || segment === undefined)
+      return false
+    if (typeof segment !== 'object')
+      return typeof segment === 'string' ? segment.trim() !== '' : true
+    const type = String(segment.type ?? '')
+    if (type === 'reply')
+      return false
+    if (type === 'text')
+      return String(segment.data?.text ?? '').trim() !== ''
+    return Boolean(segment.data)
+  })
+}
+
+/** 空转换的现场证据：TG 原始媒体类型 + converter 实际产出的内容类型。 */
+function describeConvertedContent(tgMsg: any, unified?: UnifiedMessage): string {
+  const mediaType = String((tgMsg as any)?.media?.type ?? 'none')
+  const contentTypes = (unified?.content ?? []).map(c => String((c as any)?.type ?? 'unknown'))
+  return `media=${mediaType}, content=[${contentTypes.join(',') || 'empty'}]`
+}
+
+/** Handles Telegram->QQ message forwarding */
 export class TelegramMessageHandler {
   constructor(
     private readonly qqClient: IQQClient,
@@ -637,6 +667,10 @@ export class TelegramMessageHandler {
       let receipt
       // 失败出口只走一次：每个分支失败时置 true，末尾兜底就不会再重复回执一遍。
       let failureNotified = false
+      // 真正交给 `sendMessage()` 的那一份段（合并转发 / 分步发送回退时为 null = 不判定）。
+      // 用来在写消息映射之前确认「这条消息里有用户能看到的东西」—— 转换后为空时 NapCatAdapter
+      // 会跳过发送但返回 success:true，映射若照写就会指向一条根本不存在的 QQ 消息。
+      let outboundSegments: any[] | null = null
 
       // R2: video 不再走合并转发 —— Q2TG 把 video 当「不可链式」元素单独发一条，
       // QQ 端可内联播放；NapGram 的相册路径（MediaGroupHandler.ts:99-101）也早就在
@@ -681,6 +715,7 @@ export class TelegramMessageHandler {
             ...replySegment.map(r => ({ type: r.type, data: r.data })),
             { type: 'text', data: { text: `${label}${summary}` } },
           ]
+          outboundSegments = segments
           receipt = await this.qqClient.sendMessage(
             String(pair.qqRoomId),
             this.createQqMessage(unified, pair, segments),
@@ -784,6 +819,7 @@ export class TelegramMessageHandler {
           ...bodySegments,
         ]
 
+        outboundSegments = mergedSegments
         receipt = await this.qqClient.sendMessage(
           String(pair.qqRoomId),
           this.createQqMessage(unified, pair, mergedSegments),
@@ -867,6 +903,7 @@ export class TelegramMessageHandler {
         ]
 
         const qqMsg = this.createQqMessage(unified, pair, segments)
+        outboundSegments = segments
         receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), qqMsg)
 
         // R2 兜底：视频若因内容组合落到这里（例如同时带 file 之外的边界情况），
@@ -895,7 +932,19 @@ export class TelegramMessageHandler {
         const latency = Date.now() - startTime
         performanceMonitor.recordMessage(latency)
 
-        await this.mapper.saveTgToQqMapping(unified, tgMsg, receipt, pair)
+        // 「转换后为空」= 内容没覆盖（service message 在入口就返回了，走不到这里）。
+        // 这种请求在 NapCatAdapter 的空段守卫里会被跳过，但回执仍是 success:true ——
+        // 如果照样写映射，后续撤回 / 编辑就会打到一条**根本没发出去**的 QQ 消息上。
+        // 所以：warn 带出原始媒体类型与内容类型，并且**不写映射**；同时保持「已处理」语义，
+        // 不改成成功:false，免得用户被「消息发送失败」回执刷屏。
+        if (outboundSegments && !hasSendableSegments(outboundSegments)) {
+          logger.warn(
+            `[Forward][TG->QQ] 转换后没有任何可发送内容（${describeConvertedContent(tgMsg, unified)}），跳过消息映射: tg=${tgMsg.id}`,
+          )
+        }
+        else {
+          await this.mapper.saveTgToQqMapping(unified, tgMsg, receipt, pair)
+        }
       }
       else if (receipt?.success === false && !failureNotified) {
         // 兜底：任何分支走到这里都说明用户什么都没收到（文本 / 贴纸 / 未知内容都算）。

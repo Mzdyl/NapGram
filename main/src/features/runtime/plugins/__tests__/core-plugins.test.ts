@@ -81,8 +81,44 @@ describe('core Plugins', () => {
     expect(ForwardFeature).toHaveBeenCalled()
     expect(instanceWithBot.forwardFeature).toBeDefined()
 
+    // 第 4 个参数必须是 getter，不能是构造期快照：core-media 的 attach 与本插件并发，
+    // 快照可能是 undefined（语音/视频取不到字节的根因）。
+    const mediaArg = (ForwardFeature as any).mock.calls[0][3]
+    expect(typeof mediaArg).toBe('function')
+    expect(mediaArg()).toBe(instanceWithBot.mediaFeature)
+
     await binder.detach(instanceWithBot)
     expect(instanceWithBot.forwardFeature).toBeUndefined()
+  })
+
+  it('core-forward 注入的 media getter 跟随 instance.mediaFeature 后置赋值', async () => {
+    mock.clearAllMocks()
+    const ctx = {
+      native: {},
+      on: mock(),
+      logger: {},
+      onUnload: mock(),
+    }
+    await coreForwardPlugin.install(ctx as any)
+    const binder = bindInstanceLifecycle.mock.calls[0][1]
+
+    // 模拟 core-media 还没 attach：attach 时 mediaFeature 仍然是 undefined
+    const lateInstance = {
+      tgBot: {},
+      qqClient: {},
+      mediaFeature: undefined,
+      commandsFeature: undefined,
+      forwardFeature: undefined,
+    } as any
+
+    await binder.attach(lateInstance)
+    const mediaGetter = (ForwardFeature as any).mock.calls[0][3]
+    expect(mediaGetter()).toBeUndefined()
+
+    // core-media 后到
+    const mediaFeature = { downloadMedia: mock() } as any
+    lateInstance.mediaFeature = mediaFeature
+    expect(mediaGetter()).toBe(mediaFeature)
   })
 
   it('core-media handles lifecycle', async () => {

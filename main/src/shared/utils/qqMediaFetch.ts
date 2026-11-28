@@ -15,6 +15,8 @@
  *   3. 放弃 → 发可见占位文本 + `logger.warn`（绝不静默）
  */
 
+import { withTimeout as withBudget } from './promise.js'
+
 /** 直连下载预算：8s（超过就当失败，回退 NapCat）。 */
 export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 8_000
 /** 视频直连预算：体积比图片大一个量级，给 20s（仍远小于原来的 30s × 4）。 */
@@ -129,24 +131,17 @@ export function errorMessage(error: unknown): string {
   return String(error)
 }
 
-/** 给一个 Promise 加超时（不会取消底层调用，只是不再等它）。 */
+/**
+ * 给一个 Promise 加超时（不会取消底层调用，只是不再等它）。
+ *
+ * 实现见 `./promise.js`（唯一实现）。这里保留本文件原有的**错误类型**：
+ * 超时抛 `MediaFetchError`，调用方（`MediaFeature` / `MediaSender` / `TelegramSender`）
+ * 靠它决定发「[图片获取失败]」这类可见占位，不能换成 `Error`。
+ */
 export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
-    return promise
-
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new MediaFetchError(`${label} timed out after ${timeoutMs}ms`)), timeoutMs)
-    ;(timer as any)?.unref?.()
-    promise.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      },
-    )
+  return withBudget(promise, timeoutMs, {
+    label,
+    makeError: message => new MediaFetchError(message),
   })
 }
 

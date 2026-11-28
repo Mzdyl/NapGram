@@ -2,7 +2,7 @@ import type { Message } from '@mtcute/core'
 import type { MessageContent, MessageSegment, UnifiedMessage } from '@napgram/message-kit'
 import type { ForwardMap, ForwardPairRecord, Instance, IQQClient, Telegram } from '../../runtime-types.js'
 import type { CommandsFeature } from '../commands/CommandsFeature.js'
-import type { MediaFeature } from '../MediaFeature.js'
+import type { MediaFeatureSource } from './senders/mediaSource.js'
 import flags from '../../../../domain/constants/flags.js'
 import { recordFailure } from '../../../../shared/utils/failureLog.js'
 import { bunEnv } from '../../../../shared/utils/runtime.js'
@@ -387,7 +387,9 @@ export class ForwardFeature {
     private readonly instance: Instance,
     private readonly tgBot: Telegram,
     private readonly qqClient: IQQClient,
-    private readonly media?: MediaFeature,
+    // 用取值函数而不是实例：core-media 与本插件的 attach 由事件总线并发派发，
+    // 构造期 instance.mediaFeature 可能还没赋值（语音/视频取不到字节的根因）。
+    private readonly mediaSource?: MediaFeatureSource,
     private readonly commands?: CommandsFeature,
   ) {
     const pairs = instance.forwardPairs
@@ -396,7 +398,7 @@ export class ForwardFeature {
       throw new Error('Forward map is not initialized for NapCat pipeline.')
     }
     this.forwardMap = pairs as ForwardMap
-    this.telegramSender = new TelegramSender(instance, media)
+    this.telegramSender = new TelegramSender(instance, mediaSource)
     this.mapper = new ForwardMapper()
     this.replyResolver = new ReplyResolver(this.mapper)
     this.personalPairProvisioner = new PersonalPairProvisioner(instance, this.forwardMap, this.qqClient)
@@ -423,7 +425,7 @@ export class ForwardFeature {
         })
     }
     setTimeout(() => backfillFolder(1), 15_000)
-    this.mediaPreparer = new ForwardMediaPreparer(instance, media)
+    this.mediaPreparer = new ForwardMediaPreparer(instance, mediaSource)
     // 第 4 个参数是「消息所属实例」：贴纸（mtcute Media 对象）只能用收到消息的那个实例的
     // TG 客户端下载，converter 的 setInstance() 全局单例在多实例下会拿错账号（FILE_REFERENCE_EXPIRED）。
     this.mediaGroupHandler = new MediaGroupHandler(

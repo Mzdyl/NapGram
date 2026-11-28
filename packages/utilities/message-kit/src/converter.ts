@@ -139,6 +139,92 @@ function describeTelegramError(error: any): string {
 }
 
 /**
+ * mtcute `MessageMedia` 联合里**QQ 侧没有载体**的媒体类型
+ * （`@mtcute/core` 0.32.7 `highlevel/types/messages/message-media.d.ts`：
+ * `Photo | Dice | Contact | Audio | Voice | Sticker | Document | Video | Location |
+ *  LiveLocation | Game | WebPageMedia | Venue | Poll | Invoice | MediaStory | PaidMedia | TodoList`）。
+ *
+ * 这些类型搬不过去，但**绝不能什么都不产出**：`fromTelegram` 吐出的 `content` 会一路走到
+ * `NapCatAdapter.sendMessage()`，空 content 被空段守卫判成「没东西可发」→ 直接
+ * `success: true` 返回，既不发送也不报错，消息静默消失而且还会写入消息映射。
+ */
+const UNREADABLE_MEDIA_TYPES = ['contact', 'poll', 'paid', 'game', 'invoice', 'story', 'todo'] as const
+
+/**
+ * 安全读一个 mtcute getter。
+ *
+ * `Poll.answers` / `PaidMedia.price` / `Invoice.title` 这类 getter 依赖 peers 或完整的 raw，
+ * 残缺 / 被 mock 的 media 上可能抛。占位文案的目的就是「别让消息消失」，
+ * 不能因为读不到详情再丢一次，所以统一兜底。
+ */
+function readMediaField<T>(pick: () => T, fallback: T): T {
+  try {
+    const value = pick()
+    return value === undefined || value === null ? fallback : value
+  }
+  catch {
+    return fallback
+  }
+}
+
+/**
+ * 「这条媒体搬不过去」时的可读占位文案。
+ *
+ * 文案风格对齐 `NapCatConverter` 的 `[不支持的消息类型: xml]`：方括号标签 + 一行可读信息。
+ * 唯一目的不是「翻译」，而是**保证转换结果非空**，让空段守卫永远看不到未覆盖的类型。
+ */
+export function describeUnreadableMedia(media: any): string {
+  const type = String(media?.type ?? '未知')
+  const asText = (raw: unknown) => String(raw ?? '').trim()
+
+  switch (type) {
+    case 'contact': {
+      const parts = [
+        readMediaField(() => media.firstName, ''),
+        readMediaField(() => media.lastName, ''),
+      ].map(asText).filter(Boolean)
+      // 中文名不加空格（「张」+「三」= 张三），西文名保留空格（John Smith）
+      const name = parts.length > 1 && parts.every(part => /^[\u4E00-\u9FFF]/.test(part))
+        ? parts.join('')
+        : parts.join(' ')
+      return name ? `[名片] ${name}` : '[名片]'
+    }
+    case 'poll': {
+      const question = asText(readMediaField(() => media.question, ''))
+      const count = readMediaField(() => media.answers?.length ?? 0, 0)
+      const label = question ? `[投票] ${question}` : '[投票]'
+      return count > 0 ? `${label}（${count} 个选项）` : label
+    }
+    case 'paid':
+      return '[付费媒体]'
+    case 'game': {
+      const title = asText(readMediaField(() => media.title, ''))
+      return title ? `[游戏] ${title}` : '[游戏]'
+    }
+    case 'invoice': {
+      const title = asText(readMediaField(() => media.title, ''))
+      return title ? `[付费内容] ${title}` : '[付费内容]'
+    }
+    case 'story':
+      return '[故事]'
+    case 'todo': {
+      const title = asText(readMediaField(() => media.title?.text ?? media.title, ''))
+      const count = readMediaField(() => media.items?.length ?? 0, 0)
+      const label = title ? `[待办] ${title}` : '[待办]'
+      return count > 0 ? `${label}（${count} 项）` : label
+    }
+    case 'webpage': {
+      const label = asText(readMediaField(() => media.title, ''))
+        || asText(readMediaField(() => media.displayUrl, ''))
+        || asText(readMediaField(() => media.url, ''))
+      return label ? `[链接] ${label}` : '[链接]'
+    }
+    default:
+      return `[不支持的消息类型: ${type}]`
+  }
+}
+
+/**
  * 增强的消息转换器
  * Phase 2: 完整支持所有消息类型
  */
@@ -295,6 +381,30 @@ export class MessageConverter {
             address: (geo.address || geo.desc) as any,
           },
         })
+      }
+      else if (media.type === 'webpage') {
+        // 链接预览：正文（caption）里本来就有这个 URL，有正文时不再补一行，避免每条带预览的
+        // 消息在 QQ 多出一行噪声；只有正文为空（mtcute 把 preview-only 消息的 text 留空）时
+        // 才补占位 —— 否则 content 会是空数组，消息掉进空段守卫里静默消失。
+        if (!text) {
+          content.push({ type: 'text', data: { text: describeUnreadableMedia(media) } })
+        }
+      }
+      else if ((UNREADABLE_MEDIA_TYPES as readonly string[]).includes(media.type)) {
+        // contact / poll / paid / game / invoice / story / todo：QQ 没有对应元素可搬，
+        // 但**必须留下一条可读占位**。以前这些类型没有分支 → content 为空 →
+        // `NapCatAdapter.sendMessage()` 的空段守卫判成「没东西可发」，返回 success:true：
+        // 消息彻底消失、用户零提示，而且消息映射照样被写进去。
+        content.push({ type: 'text', data: { text: describeUnreadableMedia(media) } })
+      }
+      else {
+        // mtcute 将来新增的 media 类型：宁可多一行 `[不支持的消息类型: xxx]`，
+        // 也不能让整条消息静默消失（这是全链路里唯一「边错边报成功」的入口）。
+        logger.warn('Unhandled Telegram media type, emitting placeholder', {
+          type: (media as any).type,
+          messageId: tgMsg.id,
+        })
+        content.push({ type: 'text', data: { text: describeUnreadableMedia(media) } })
       }
     }
 

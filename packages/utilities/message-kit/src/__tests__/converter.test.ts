@@ -1095,3 +1095,136 @@ describe('messageConverter', () => {
     stringifySpy.mockRestore()
   })
 })
+
+/**
+ * mtcute `MessageMedia` 联合（@mtcute/core 0.32.7 message-media.d.ts）里
+ * **每一种**非 null 类型都必须在 `fromTelegram` 里产出非空 content。
+ *
+ * 背景事故：contact / poll / paid / game 四类没有分支 → content 为空 →
+ * `NapCatAdapter.sendMessage()` 的空段守卫判成「没东西可发」→ 返回 success:true，
+ * 消息彻底消失、用户零提示，还写了消息映射。这里是「全矩阵不得为空」的回归测试。
+ */
+describe('fromTelegram 的媒体存在性（不得产出空 content）', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+    mock.restore()
+  })
+
+  const buildTg = (media: any, extra: Record<string, any> = {}): any => ({
+    id: 21,
+    text: '',
+    media,
+    sender: { id: 1, displayName: 'User' },
+    chat: { id: 2, type: 'group', title: 'Group' },
+    date: new Date('2020-01-01T00:00:00Z'),
+    ...extra,
+  })
+
+  /** 一条媒体消息的占位文本（没有 text 内容就返回 ''）。 */
+  const placeholderText = (converter: MessageConverter, media: any, extra?: Record<string, any>): string => {
+    const content = converter.fromTelegram(buildTg(media, extra)).content
+    return content
+      .filter((item: any) => item.type === 'text')
+      .map((item: any) => String(item.data?.text ?? ''))
+      .join('|')
+  }
+
+  it('contact → [名片] 姓名', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, { type: 'contact', firstName: '张', lastName: '三' })).toBe('[名片] 张三')
+    expect(placeholderText(converter, { type: 'contact', firstName: '', lastName: '' })).toBe('[名片]')
+  })
+
+  it('poll → [投票] 问题（N 个选项）', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, {
+      type: 'poll',
+      question: '今天吃什么',
+      answers: [{ text: '火锅' }, { text: '面条' }, { text: '沙拉' }],
+    })).toBe('[投票] 今天吃什么（3 个选项）')
+  })
+
+  it('paid → [付费媒体]', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, { type: 'paid' })).toBe('[付费媒体]')
+  })
+
+  it('game → [游戏] 名称', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, { type: 'game', title: '王者荣耀' })).toBe('[游戏] 王者荣耀')
+  })
+
+  it('invoice / story / todo 也产出可读占位', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, { type: 'invoice', title: '会员订阅' })).toBe('[付费内容] 会员订阅')
+    expect(placeholderText(converter, { type: 'story' })).toBe('[故事]')
+    expect(placeholderText(converter, {
+      type: 'todo',
+      title: { text: '周末计划' },
+      items: [{ text: '买菜' }, { text: '修灯' }],
+    })).toBe('[待办] 周末计划（2 项）')
+  })
+
+  it('webpage 只在没有正文时补 [链接]，有正文时不额外加行', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, { type: 'webpage', title: '一篇文章' })).toBe('[链接] 一篇文章')
+    // 有正文：URL 本来就在正文里，不再多一行噪声
+    expect(placeholderText(converter, { type: 'webpage', title: '一篇文章' }, { text: '看这个' })).toBe('看这个')
+  })
+
+  it('未覆盖的新类型 → [不支持的消息类型: xxx]（warn 由 handler 侧断言）', () => {
+    const converter = new MessageConverter()
+    expect(placeholderText(converter, { type: 'hologram' })).toBe('[不支持的消息类型: hologram]')
+    expect(placeholderText(converter, { type: undefined })).toBe('[不支持的消息类型: 未知]')
+  })
+
+  it('mtcute 联合里每一种 media 都产出非空 content，且能翻成可发送的段', async () => {
+    const converter = new MessageConverter()
+    // 顺序对齐 message-media.d.ts：Photo | Dice | Contact | Audio | Voice | Sticker | Document |
+    // Video | Location | LiveLocation | Game | WebPageMedia | Venue | Poll | Invoice |
+    // MediaStory | PaidMedia | TodoList
+    const samples: any[] = [
+      { type: 'photo' },
+      { type: 'dice', emoji: '🎲', value: 4 },
+      { type: 'contact', firstName: '张', lastName: '三' },
+      { type: 'audio', duration: 3 },
+      { type: 'voice', duration: 3 },
+      { type: 'sticker', mimeType: 'image/webp' },
+      { type: 'document', fileName: 'a.pdf', fileSize: 1 },
+      { type: 'video', duration: 5 },
+      { type: 'location', lat: 1, lng: 2 },
+      { type: 'live_location', lat: 1, lng: 2 },
+      { type: 'game', title: '王者荣耀' },
+      { type: 'webpage', title: '一篇文章' },
+      { type: 'venue', lat: 1, lng: 2, title: '店' },
+      { type: 'poll', question: '今天吃什么', answers: [{ text: '火锅' }] },
+      { type: 'invoice', title: '会员订阅' },
+      { type: 'story' },
+      { type: 'paid' },
+      { type: 'todo', title: { text: '周末计划' }, items: [{ text: '买菜' }] },
+    ]
+
+    for (const media of samples) {
+      const content = converter.fromTelegram(buildTg(media)).content
+      expect({ type: media.type, empty: content.length === 0 }).toEqual({ type: media.type, empty: false })
+
+      const segments = await converter.toNapCat({
+        id: '1',
+        platform: 'telegram',
+        sender: { id: '1', name: 'User' },
+        chat: { id: '2', type: 'group' },
+        content,
+        timestamp: 1,
+      } as any)
+      // 空段守卫的判据：至少一个非 reply、非空白 text 的段
+      const sendable = segments.some((segment: any) =>
+        segment.type === 'reply'
+          ? false
+          : segment.type === 'text'
+            ? String(segment.data?.text ?? '').trim() !== ''
+            : Boolean(segment.data),
+      )
+      expect({ type: media.type, sendable }).toEqual({ type: media.type, sendable: true })
+    }
+  })
+})

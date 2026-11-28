@@ -219,6 +219,36 @@ describe('telegramMessageHandler', () => {
     expect(performanceMocks.recordMessage).toHaveBeenCalled()
   })
 
+  // 转换后为空 = 内容没覆盖（service message 在入口就返回了，走不到这里）。
+  // NapCatAdapter 的空段守卫会跳过发送但返回 success:true —— 如果照样写映射，
+  // 撤回 / 编辑就会打到一条根本没发出去的 QQ 消息上。判定放在写映射之前。
+  it('skips the message mapping and warns with the original type when the converted message is empty', async () => {
+    await handler.handleTGMessage(makeTgMsg({ media: { type: 'poll' } }), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [{ type: 'text', data: { text: '' } }],
+    } as any)
+
+    // 不写映射：这条 QQ 消息并不存在
+    expect(mapperInstance.saveTgToQqMapping).not.toHaveBeenCalled()
+    // 但也不当成失败：群里不刷 ❌，仍然记一条「已处理」
+    expect(performanceMocks.recordMessage).toHaveBeenCalled()
+    expect(performanceMocks.recordError).not.toHaveBeenCalled()
+
+    const warns = logMocks.warn.mock.calls.map((args: any[]) => String(args[0])).join('\n')
+    expect(warns).toContain('跳过消息映射')
+    expect(warns).toContain('media=poll')
+  })
+
+  it('still writes the mapping when the converted message has real content', async () => {
+    // 反向对照：正常消息的映射不能被上面的判定顺手吃掉
+    await handler.handleTGMessage(makeTgMsg(), makePair())
+
+    expect(mapperInstance.saveTgToQqMapping).toHaveBeenCalled()
+  })
+
   it('prepends a QQ reply segment when the resolver finds the source', async () => {
     deps.replyResolver.resolveTGReply.mockResolvedValue({
       seq: '55',
