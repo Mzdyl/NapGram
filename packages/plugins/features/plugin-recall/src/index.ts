@@ -8,14 +8,17 @@ import { bindInstanceLifecycle } from '@napgram/plugin-kit'
 const CONFIGURED_WORK_MODES = new Set(['personal', 'group', 'public'])
 
 /**
- * 撤回留痕（tombstone）配置。
+ * 双向撤回同步。
  *
- * - `recallTombstone=true`：QQ 侧撤回时，把对应的 TG 消息编辑成 `~~原文~~ 此消息已删除`
- *   （HTML 的 `<del>` 即删除线），聊天记录里保留一条“已删除”的痕迹。
- * - `recallTombstone=false`：恢复旧行为，整条删除 TG 消息。
+ * - QQ 撤回 → TG：`recallTombstone=true` 时把对应的 TG 消息编辑成 `~~原文~~ 此消息已删除`
+ *   （HTML 的 `<del>` 即删除线），聊天记录里保留一条“已删除”的痕迹；false 则整条删除。
+ * - TG 删除 → QQ：NapCat / OneBot11 没有编辑已发送消息的能力（详见 README），
+ *   所以 QQ 侧始终是整条撤回（`delete_msg`），没有留痕开关。
  *
- * QQ 侧（TG 删除 → QQ）没有对应的留痕开关：NapCat / OneBot11 协议没有编辑已发送消息的
- * 能力（详见 README），因此 QQ 侧始终是整条撤回。
+ * TG 删除事件的入口是 mtcute dispatcher 的 `delete_message`，经
+ * `Telegram.addDeletedMessageEventHandler` 转给本插件；事件里 `channelId` 只有频道/超级群
+ * 才有（`updateDeleteChannelMessages`），私聊 / 普通群的 `updateDeleteMessages` 不带 peer，
+ * 需要通过 `tgMsgId` 反查映射补齐。
  */
 export type RecallPluginConfig = {
   /** 是否在 TG 侧留痕（编辑为删除线 + 提示）而不是整条删除，默认 true */
@@ -38,6 +41,8 @@ type RecallQqClient = PluginQqClientLike & {
 }
 
 type RecallTgBot = PluginTgBotLike & {
+  /** mtcute 的自身信息，用来区分 userbot 会话与 bot 会话 */
+  me?: { id?: number, isBot?: boolean }
   addDeletedMessageEventHandler: (handler: (update: any) => void | Promise<void>) => void
   removeDeletedMessageEventHandler: (handler: (update: any) => void | Promise<void>) => void
 }
@@ -118,29 +123,118 @@ function toBigIntValue(value: unknown): bigint | undefined {
   return undefined
 }
 
-function normalizeTelegramDeleteUpdate(update: any): { chatId: bigint, messageIds: bigint[] } | undefined {
-  const chatId = toBigIntValue(
-    update?.channelId
-      ?? update?.chatId
-      ?? update?.peer?.channelId
-      ?? update?.peer?.chatId
-      ?? update?.peerId,
-  )
+/** `123` → `-100123`（mtcute 的 channel 标记形式），已标记的原样返回 */
+function markChannelId(value: bigint): bigint {
+  if (value > 0n) {
+    return BigInt(`-100${value}`)
+  }
+  return value
+}
 
-  const rawMessageIds = update?.messageIds ?? update?.messages ?? update?.deletedIds
-  if (!chatId || !Array.isArray(rawMessageIds)) {
+/**
+ * 解析 TG 删除事件。实际运行期收到的是 mtcute 的 `DeleteMessageUpdate`
+ * （`UpdateContext<DeleteMessageUpdate>`），它的形状是：
+ * - `messageIds`：被删消息 id 列表（getter，取自 `raw.messages`）
+ * - `channelId`：只有 `updateDeleteChannelMessages`（频道/超级群）才有，否则是 `null`
+ *
+ * 关键点：`updateDeleteMessages`（私聊 / 普通群）**不带 peer**，所以 chatId 允许缺失，
+ * 由 {@link lookupTgDeleteMapping} 用 `tgMsgId` 反查兜底。
+ */
+function normalizeTelegramDeleteUpdate(update: any): TgDeleteEvent | undefined {
+  const raw = update?.raw ?? {}
+  const rawChatId = update?.channelId
+    ?? update?.chatId
+    ?? update?.peer?.channelId
+    ?? update?.peer?.chatId
+    ?? update?.peer?.userId
+    ?? update?.peerId
+
+  let chatId = toBigIntValue(rawChatId)
+  if (chatId === undefined) {
+    const rawChannelId = toBigIntValue(raw?.channelId)
+    if (rawChannelId !== undefined) {
+      chatId = markChannelId(rawChannelId)
+    }
+  }
+
+  const rawMessageIds = update?.messageIds
+    ?? update?.messages
+    ?? update?.deletedIds
+    ?? raw?.messages
+  if (!Array.isArray(rawMessageIds)) {
     return undefined
   }
 
   const messageIds = rawMessageIds
     .map(toBigIntValue)
-    .filter((id): id is bigint => id !== undefined)
+    .filter((id): id is bigint => id !== undefined && id > 0n)
 
   if (!messageIds.length) {
     return undefined
   }
 
   return { chatId, messageIds }
+}
+
+type TgDeleteEvent = {
+  /** 频道/超级群删除时有值；私聊、普通群删除时为 undefined（MTProto 该 update 不带 peer） */
+  chatId?: bigint
+  messageIds: bigint[]
+}
+
+type RecallMessageRow = {
+  id?: number
+  tgChatId: bigint
+  tgMsgId: bigint
+  seq?: number | bigint | null
+  ignoreDelete?: boolean | null
+}
+
+/**
+ * TG → QQ 反查：`instanceId + tgChatId + tgMsgId` → `Message` 行（`seq` 即 QQ message_id）。
+ *
+ * - 有 chatId（频道/超级群）：直接精确命中。
+ * - 无 chatId（私聊 / 普通群）：只按 `instanceId + tgMsgId` 查，并要求唯一命中；
+ *   命中多条不同会话时视为歧义，宁可不撤回也不误伤。
+ *
+ * `instanceId` 条件本身就是跨实例去重的第一道闸：三个客户端共用同一个 TG 账号，
+ * 同一条删除事件会被三个实例各收一次，但映射行只属于持有该 pair 的那个实例。
+ */
+async function lookupTgDeleteMapping(
+  instanceId: number,
+  chatId: bigint | undefined,
+  tgMsgId: bigint,
+): Promise<RecallMessageRow | undefined> {
+  if (chatId !== undefined) {
+    const row = await db.query.message.findFirst({
+      where: and(
+        eq(schema.message.instanceId, instanceId),
+        eq(schema.message.tgChatId, chatId),
+        eq(schema.message.tgMsgId, tgMsgId),
+      ),
+    })
+    return row as unknown as RecallMessageRow | undefined
+  }
+
+  const base = and(
+    eq(schema.message.instanceId, instanceId),
+    eq(schema.message.tgMsgId, tgMsgId),
+  )
+
+  const findMany = (db.query.message as any).findMany
+  if (typeof findMany === 'function') {
+    const rows = await findMany({ where: base, limit: 2 }) as RecallMessageRow[] | undefined
+    if (!Array.isArray(rows) || !rows.length) {
+      return undefined
+    }
+    const distinctChats = new Set(rows.map(row => String(row.tgChatId)))
+    if (rows.length > 1 && distinctChats.size > 1) {
+      return undefined
+    }
+    return rows[0]
+  }
+
+  return await db.query.message.findFirst({ where: base }) as unknown as RecallMessageRow | undefined
 }
 
 function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
@@ -412,9 +506,82 @@ function createInstanceRecallBinding(
     }
   }
 
+  /**
+   * TG 删除事件的幂等闸。三个实例共用同一个 TG 账号，同一条删除会被每个客户端各收一次；
+   * 这里按 `instanceId + chatId + tgMsgId` 记忆，跨实例靠 `instanceId` 过滤，
+   * 同实例内的重复投递（重连补发、pts 重放）靠这个集合挡住。
+   */
+  const handledTgDeletes = new Set<string>()
+  const HANDLED_TG_DELETE_LIMIT = 4096
+
+  const rememberTgDelete = (key: string): boolean => {
+    if (handledTgDeletes.has(key)) {
+      return false
+    }
+    handledTgDeletes.add(key)
+    if (handledTgDeletes.size > HANDLED_TG_DELETE_LIMIT) {
+      const oldest = handledTgDeletes.values().next().value
+      if (oldest !== undefined) {
+        handledTgDeletes.delete(oldest)
+      }
+    }
+    return true
+  }
+
+  const recallQqMessage = async (instanceId: number, row: RecallMessageRow, tgMsgId: bigint): Promise<void> => {
+    const seq = row.seq === null || row.seq === undefined ? 0 : Number(row.seq)
+    if (!seq) {
+      ctx.logger.debug({ instanceId, tgMsgId: String(tgMsgId) }, 'No QQ seq mapped for deleted TG message, skipping')
+      return
+    }
+
+    // QQ 侧保持整条撤回：NapCat / OneBot11 没有编辑已发送消息的接口，
+    // 无法像 TG 那样把原文改成删除线留痕。
+    if (typeof qqClient.recallMessage !== 'function') {
+      ctx.logger.debug({ instanceId }, 'QQ client does not expose recallMessage, skipping')
+      return
+    }
+
+    try {
+      await qqClient.recallMessage(String(seq))
+      ctx.logger.info(
+        { instanceId, tgMsgId: String(tgMsgId), seq },
+        `QQ message ${seq} recalled after TG message ${tgMsgId} deleted`,
+      )
+    }
+    catch (error) {
+      // 消息太旧 / 已被撤回 / 无权限：只降级到 debug，不刷屏
+      ctx.logger.debug(
+        { instanceId, tgMsgId: String(tgMsgId), seq, error },
+        `Failed to recall QQ message ${seq}, ignored`,
+      )
+      return
+    }
+
+    // 撤回成功后打标：QQ 侧随后会回吐一条 recall 事件（回显），
+    // 打标后 QQ→TG 分支会跳过，避免对已删除的 TG 消息再留痕/再删除。
+    if (typeof row.id === 'number') {
+      try {
+        await db.update(schema.message)
+          .set({ ignoreDelete: true })
+          .where(eq(schema.message.id, row.id))
+      }
+      catch (error) {
+        ctx.logger.debug({ instanceId, error }, 'Failed to persist ignoreDelete after QQ recall')
+      }
+    }
+  }
+
   const handleTGDelete = async (update: any) => {
     try {
       if (!hasConfiguredWorkMode(instance)) {
+        return
+      }
+
+      // 只处理 userbot 会话：bot 登录的客户端拿不到 Member 视角的删除事件语义，
+      // 也不应该把 bot 自己侧的消息撤回推到 QQ。
+      if (tgBot.me?.isBot === true) {
+        ctx.logger.debug({ instanceId: instance.id }, 'TG delete ignored: bot session')
         return
       }
 
@@ -425,7 +592,10 @@ function createInstanceRecallBinding(
       }
 
       const { chatId, messageIds } = normalized
-      ctx.logger.info(`TG messages deleted in ${chatId}: ${messageIds.join(', ')}`)
+      ctx.logger.debug(
+        { instanceId: instance.id, chatId: chatId === undefined ? null : String(chatId), messageIds: messageIds.map(String) },
+        'TG delete event received',
+      )
 
       if (!env.ENABLE_AUTO_RECALL) {
         ctx.logger.debug('Auto recall disabled, skipping QQ message recall')
@@ -433,45 +603,39 @@ function createInstanceRecallBinding(
       }
 
       for (const tgMsgId of messageIds) {
+        const key = `${instance.id}:${chatId === undefined ? '*' : String(chatId)}:${String(tgMsgId)}`
+        if (!rememberTgDelete(key)) {
+          ctx.logger.debug({ instanceId: instance.id, tgMsgId: String(tgMsgId) }, 'Duplicate TG delete event, skipping')
+          continue
+        }
+
         try {
-          const dbEntry = await db.query.message.findFirst({
-            where: and(
-              eq(schema.message.instanceId, instance.id),
-              eq(schema.message.tgChatId, chatId),
-              eq(schema.message.tgMsgId, tgMsgId),
-            ),
-          })
-
-          if (!dbEntry) {
-            ctx.logger.debug(`No corresponding QQ message found for TG message: ${tgMsgId}`)
+          const row = await lookupTgDeleteMapping(instance.id, chatId, tgMsgId)
+          if (!row) {
+            ctx.logger.debug(
+              { instanceId: instance.id, tgMsgId: String(tgMsgId) },
+              'No mapping for deleted TG message (not this instance or never forwarded), skipping',
+            )
             continue
           }
 
-          if (!dbEntry.seq) {
-            ctx.logger.debug(`No seq found for TG message: ${tgMsgId}`)
+          if (row.ignoreDelete) {
+            ctx.logger.debug({ instanceId: instance.id, tgMsgId: String(tgMsgId) }, 'TG message already handled, skipping')
             continue
           }
 
-          // QQ 侧保持整条撤回：NapCat / OneBot11 没有编辑已发送消息的接口，
-          // 无法像 TG 那样把原文改成删除线留痕。
-          try {
-            if (typeof qqClient.recallMessage !== 'function') {
-              throw new Error('QQ client recallMessage API not available')
-            }
-            await qqClient.recallMessage(String(dbEntry.seq))
-            ctx.logger.info(`QQ message ${dbEntry.seq} recalled after TG message ${tgMsgId} deleted`)
-          }
-          catch (error) {
-            ctx.logger.warn(error, `Failed to recall QQ message ${dbEntry.seq}:`)
-          }
+          await recallQqMessage(instance.id, row, tgMsgId)
         }
         catch (error) {
-          ctx.logger.error(error, `Failed to process deleted TG message ${tgMsgId}:`)
+          ctx.logger.debug(
+            { instanceId: instance.id, tgMsgId: String(tgMsgId), error },
+            'Failed to process deleted TG message, ignored',
+          )
         }
       }
     }
     catch (error) {
-      ctx.logger.error(error, 'Failed to handle TG delete:')
+      ctx.logger.debug({ instanceId: instance.id, error }, 'Failed to handle TG delete, ignored')
     }
   }
 
@@ -495,7 +659,7 @@ function createInstanceRecallBinding(
 const plugin = definePlugin({
   id: 'recall',
   name: 'Recall Plugin',
-  version: '2.1.0',
+  version: '2.2.0',
   author: 'NapGram Team',
   description: 'Synchronizes QQ and Telegram message recalls, leaving a tombstone on the Telegram side',
 

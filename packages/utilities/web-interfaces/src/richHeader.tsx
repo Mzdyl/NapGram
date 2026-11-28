@@ -5,6 +5,8 @@ import Html from '@kitajs/html'
 import { env, getLogger, telemetry } from './web-deps.js'
 import { formatDate } from './web-http.js'
 import { createAdminQueryContext } from './runtime-context.js'
+import { loadRichHeaderView } from './richHeaderProfile.js'
+import type { RichHeaderView } from './richHeaderProfile.js'
 
 const logger = getLogger('Rich Header')
 void Html
@@ -61,20 +63,15 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
       return fallback()
     }
 
-    const groupId = pairRecord.qqRoomId.toString()
     const userId = params.userId
 
-    let memberInfo
-    let strangerInfo
+    let view: RichHeaderView | null
     try {
-      memberInfo = await instance.qqClient.getGroupMemberInfo(groupId, userId)
-      if (!memberInfo) {
-        logger.warn(`[richHeader] Member info is null for userId=${userId} in groupId=${groupId}`)
-        reply.header('content-type', 'text/html; charset=utf-8')
-        return fallback()
-      }
-
-      strangerInfo = await instance.qqClient.getUserInfo(userId)
+      view = await loadRichHeaderView(instance.qqClient, {
+        chatType: pairRecord.qqChatType,
+        roomId: pairRecord.qqRoomId.toString(),
+        userId,
+      })
     }
     catch (e) {
       logger.warn(`[richHeader] Failed to get info: ${e}`)
@@ -82,20 +79,11 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
       return fallback()
     }
 
-    const profile: any = {
-      ...memberInfo,
-      ...(strangerInfo || {}),
-      birthday: strangerInfo ? [strangerInfo.birthday_year, strangerInfo.birthday_month, strangerInfo.birthday_day] : [],
-      email: strangerInfo?.email,
-      QID: strangerInfo?.qid,
-      regTimestamp: strangerInfo?.reg_time || 0,
-      country: strangerInfo?.country || '',
-      province: strangerInfo?.province || '',
-      city: strangerInfo?.city || '',
+    if (!view) {
+      logger.warn(`[richHeader] No profile for userId=${userId} (chatType=${pairRecord.qqChatType ?? 'group'}, roomId=${pairRecord.qqRoomId})`)
+      reply.header('content-type', 'text/html; charset=utf-8')
+      return fallback()
     }
-
-    const location = [profile.country, profile.province, profile.city].join(' ').trim()
-    const birthday = (profile.birthday || []).some((it: any) => it) ? profile.birthday.join('/') : ''
 
     reply.header('content-type', 'text/html; charset=utf-8')
     return (
@@ -108,14 +96,15 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
             content={`${env.WEB_ENDPOINT}/qqAvatar/${params.userId}`}
           />
           {
-            memberInfo.title
-              ? <meta property="og:site_name" content={`${memberInfo.role === 'member' ? '' : memberInfo.role}「${memberInfo.title}」`} />
-              : <meta property="og:site_name" content={memberInfo.role} />
+            view.title
+              ? <meta property="og:site_name" content={`${view.role === 'member' ? '' : view.role}「${view.title}」`} />
+              : <meta property="og:site_name" content={view.isPrivate ? '好友' : view.role} />
           }
-          <meta property="og:title" content={memberInfo.card || memberInfo.nickname} />
+          <meta property="og:title" content={view.displayName} />
           <title>
-            群成员：
-            {memberInfo.card || memberInfo.nickname}
+            {view.identityLabel}
+            ：
+            {view.displayName}
           </title>
           {/* language=CSS */}
           <style>
@@ -202,43 +191,47 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
             <img id="avatar" src={`${env.WEB_ENDPOINT}/qqAvatar/${params.userId}`} alt="头像" />
             <div id="card">
               <div>
-                <span class={`badge badge-${memberInfo.role} ${memberInfo.title && 'badge-hasTitle'}`}>{memberInfo.title || memberInfo.role}</span>
-                {memberInfo.card || memberInfo.nickname}
+                <span class={view.badgeClass}>{view.badgeText}</span>
+                {view.displayName}
               </div>
-              {memberInfo.card && (
+              {view.card && (
                 <div class="secondary">
-                  {memberInfo.nickname}
+                  {view.nickname}
                 </div>
               )}
               <div class="secondary">
                 {params.userId}
-                {profile.QID && (
+                {view.qid && (
                   <span style="padding-left: 1em">
                     QID:
-                    {profile.QID}
+                    {view.qid}
                   </span>
                 )}
-                {profile.email && <span style="padding-left: 1em">{profile.email}</span>}
+                {view.email && <span style="padding-left: 1em">{view.email}</span>}
               </div>
-              {location && <div class="secondary">{location}</div>}
-              {birthday
+              {view.location && <div class="secondary">{view.location}</div>}
+              {view.birthday
                 && (
                   <div class="detailItem">
                     <div class="secondary">生日</div>
-                    {birthday}
+                    {view.birthday}
                   </div>
                 )}
-              <div class="detailItem">
-                <div class="secondary">加入时间</div>
-                {formatDate(memberInfo.join_time * 1000)}
-              </div>
-              <div class="detailItem">
-                <div class="secondary">上次发言时间</div>
-                {formatDate(memberInfo.last_sent_time * 1000)}
-              </div>
+              {!view.isPrivate && view.joinTime !== null && (
+                <div class="detailItem">
+                  <div class="secondary">加入时间</div>
+                  {formatDate(view.joinTime * 1000)}
+                </div>
+              )}
+              {!view.isPrivate && view.lastSentTime !== null && (
+                <div class="detailItem">
+                  <div class="secondary">上次发言时间</div>
+                  {formatDate(view.lastSentTime * 1000)}
+                </div>
+              )}
               <div class="detailItem">
                 <div class="secondary">注册时间</div>
-                {formatDate(profile.regTimestamp * 1000)}
+                {formatDate(view.regTimestamp * 1000)}
               </div>
             </div>
           </div>

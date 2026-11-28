@@ -7,6 +7,7 @@ import { getQQClientDependencies, resolveLoggerFactory } from './deps.js'
 import { napCatForwardMultiple } from './napcatConvert.js'
 import { setupNapCatEvents } from './napcatEvents.js'
 import { buildReceipt, normalizeMediaIds, pickFirstDefined, unwrapApiResult } from './napcatReceipt.js'
+import { callWithRetry, DEFAULT_RETRY_ATTEMPTS } from './retryPolicy.js'
 
 const bunRuntime = (globalThis as typeof globalThis & {
   Bun: { env: Record<string, string | undefined> }
@@ -76,6 +77,10 @@ export class NapCatAdapter extends EventEmitter {
         // NapLink 1.1.x stale-request cleanup uses the global API timeout;
         // keep it above the per-forward timeout override to avoid premature cleanup.
         timeout: MAX_FORWARD_TIMEOUT_MS,
+        // NapLink 内建重试对所有 retcode 一视同仁（默认 3 次），会把永久错误
+        // （retcode 1200 参数错误等）放大成 4 倍无效请求。这里关掉它，重试改由
+        // retryPolicy 按错误类型分流：永久错误立即失败，网络类错误仍重试 3 次。
+        retries: 0,
       },
       logging: {
         level: 'info',
@@ -281,9 +286,21 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
+  /**
+   * 幂等查询走策略化重试：网络类错误最多重试 3 次，
+   * retcode 1200 这类永久错误一次都不重试（详见 retryPolicy）。
+   */
+  private async queryWithRetry<T>(method: string, call: () => Promise<T>): Promise<T> {
+    return callWithRetry(call, {
+      attempts: DEFAULT_RETRY_ATTEMPTS,
+      method,
+      logger: this.logger,
+    })
+  }
+
   async getGroupMemberList(groupId: string): Promise<Sender[]> {
     try {
-      const members = await this.client.getGroupMemberList(groupId)
+      const members = await this.queryWithRetry('get_group_member_list', () => this.client.getGroupMemberList(groupId))
       return members.map((m: any) => ({
         id: String(m.user_id),
         name: m.card || m.nickname,
@@ -297,7 +314,7 @@ export class NapCatAdapter extends EventEmitter {
 
   async getFriendInfo(uin: string): Promise<Sender | null> {
     try {
-      const info = await this.client.getStrangerInfo(uin)
+      const info = await this.queryWithRetry('get_stranger_info', () => this.client.getStrangerInfo(uin))
       return {
         id: String(info.user_id),
         name: info.nickname,
@@ -310,7 +327,7 @@ export class NapCatAdapter extends EventEmitter {
 
   async getGroupInfo(groupId: string): Promise<Chat | null> {
     try {
-      const info = await this.client.getGroupInfo(groupId)
+      const info = await this.queryWithRetry('get_group_info', () => this.client.getGroupInfo(groupId))
       return {
         id: String(info.group_id),
         type: 'group',
@@ -324,7 +341,7 @@ export class NapCatAdapter extends EventEmitter {
 
   async getGroupMemberInfo(groupId: string, userId: string): Promise<any> {
     try {
-      return await this.client.getGroupMemberInfo(groupId, userId)
+      return await this.queryWithRetry('get_group_member_info', () => this.client.getGroupMemberInfo(groupId, userId))
     }
     catch {
       return null
@@ -333,7 +350,7 @@ export class NapCatAdapter extends EventEmitter {
 
   async getUserInfo(userId: string): Promise<any> {
     try {
-      return await this.client.getStrangerInfo(userId)
+      return await this.queryWithRetry('get_stranger_info', () => this.client.getStrangerInfo(userId))
     }
     catch {
       return null

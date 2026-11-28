@@ -251,7 +251,9 @@ describe('napCatAdapter', () => {
       maxAttempts: 3,
       backoff: { initial: 5000, max: 5000, multiplier: 1 },
     })
-    expect(config.api).toEqual({ timeout: 1_800_000 })
+    // NapLink's built-in retry amplifies permanent errors (retcode 1200) into
+    // four useless requests, so the adapter disables it and retries selectively.
+    expect(config.api).toEqual({ timeout: 1_800_000, retries: 0 })
   })
 
   it('should let NapLink finish an initial reconnect without calling connect again', async () => {
