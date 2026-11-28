@@ -20,6 +20,10 @@ const envMock = (() => ({
   LOG_FILE: '/tmp/napgram-plugin-recall.log',
 }))()
 
+const flagsMock = (() => ({
+  DISABLE_DELETE_MESSAGE: 16,
+}))()
+
 const schemaMock = (() => ({
   message: {
     instanceId: 'instanceId',
@@ -43,6 +47,7 @@ mock.module('@napgram/db-kit', () => ({
 
 mock.module('@napgram/env-kit', () => ({
   env: envMock,
+  flags: flagsMock,
 }))
 
 import plugin from '../index.js'
@@ -51,7 +56,7 @@ describe('plugin-recall', () => {
   let recallHandler: ((event: any) => Promise<void>) | undefined
   let deleteHandler: ((update: any) => Promise<void>) | undefined
   let unloadCallback: (() => Promise<void> | void) | undefined
-  let fakeChat: { deleteMessages: ReturnType<typeof mock> }
+  let fakeChat: { deleteMessages: ReturnType<typeof mock>, editMessage?: ReturnType<typeof mock> }
   let fakeQqClient: {
     on: ReturnType<typeof mock>
     off: ReturnType<typeof mock>
@@ -155,6 +160,7 @@ describe('plugin-recall', () => {
     })
 
     expect(fakeTgBot.getChat).toHaveBeenCalledWith(88)
+    // fakeChat 没有 editMessage，留痕不可用 → 回退整条删除
     expect(fakeChat.deleteMessages).toHaveBeenCalledWith([99])
     expect(dbMocks.update).toHaveBeenCalledWith(schemaMock.message)
 
@@ -164,6 +170,124 @@ describe('plugin-recall', () => {
     })
 
     expect(fakeQqClient.recallMessage).toHaveBeenCalledWith('456')
+  })
+
+  it('edits the TG message into a tombstone by default (QQ recall path)', async () => {
+    fakeChat.editMessage = mock().mockResolvedValue({ id: 99 })
+    fakeTgBot.getChat.mockResolvedValue(fakeChat)
+    dbMocks.query.message.findFirst.mockResolvedValueOnce({
+      id: 11,
+      tgChatId: BigInt(-10088),
+      tgMsgId: BigInt(99),
+      seq: 123,
+      tgMessageText: '原始内容 A<B',
+      brief: '原始内容',
+    })
+
+    await plugin.install(ctx)
+    await recallHandler?.({
+      messageId: '123',
+      chatId: '-10088',
+      chatType: 'group',
+    })
+
+    expect(fakeChat.editMessage).toHaveBeenCalledWith({
+      chatId: -10088,
+      message: 99,
+      text: '<del>原始内容 A&lt;B</del> 此消息已删除',
+      parseMode: 'html',
+    })
+    expect(fakeChat.deleteMessages).not.toHaveBeenCalled()
+  })
+
+  it('falls back to brief and then to the bare placeholder when no original text exists', async () => {
+    fakeChat.editMessage = mock().mockResolvedValue({ id: 99 })
+    fakeTgBot.getChat.mockResolvedValue(fakeChat)
+    dbMocks.query.message.findFirst.mockResolvedValueOnce({
+      id: 11,
+      tgChatId: BigInt(88),
+      tgMsgId: BigInt(99),
+      seq: 123,
+      tgMessageText: null,
+      brief: 'brief 摘要',
+    })
+    dbMocks.query.message.findFirst.mockResolvedValueOnce({
+      id: 12,
+      tgChatId: BigInt(88),
+      tgMsgId: BigInt(100),
+      seq: 456,
+      tgMessageText: null,
+      brief: null,
+    })
+
+    await plugin.install(ctx)
+
+    await recallHandler?.({ messageId: '123', chatId: '88', chatType: 'group' })
+    expect(fakeChat.editMessage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      text: '<del>brief 摘要</del> 此消息已删除',
+    }))
+
+    await recallHandler?.({ messageId: '456', chatId: '88', chatType: 'group' })
+    expect(fakeChat.editMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      text: '此消息已删除',
+    }))
+  })
+
+  it('restores whole-message deletion when recallTombstone is false', async () => {
+    fakeChat.editMessage = mock().mockResolvedValue({ id: 99 })
+    fakeTgBot.getChat.mockResolvedValue(fakeChat)
+    dbMocks.query.message.findFirst.mockResolvedValueOnce({
+      id: 11,
+      tgChatId: BigInt(88),
+      tgMsgId: BigInt(99),
+      seq: 123,
+      tgMessageText: '原文',
+      brief: '原文',
+    })
+
+    await plugin.install(ctx, { recallTombstone: false })
+    await recallHandler?.({ messageId: '123', chatId: '88', chatType: 'group' })
+
+    expect(fakeChat.editMessage).not.toHaveBeenCalled()
+    expect(fakeChat.deleteMessages).toHaveBeenCalledWith([99])
+  })
+
+  it('honors the legacy DISABLE_DELETE_MESSAGE flag when no explicit config is given', async () => {
+    fakeChat.editMessage = mock().mockResolvedValue({ id: 99 })
+    fakeTgBot.getChat.mockResolvedValue(fakeChat)
+    fakeInstance.flags = flagsMock.DISABLE_DELETE_MESSAGE
+    dbMocks.query.message.findFirst.mockResolvedValueOnce({
+      id: 11,
+      tgChatId: BigInt(88),
+      tgMsgId: BigInt(99),
+      seq: 123,
+      brief: '原文',
+    })
+
+    await plugin.install(ctx)
+    await recallHandler?.({ messageId: '123', chatId: '88', chatType: 'group' })
+
+    expect(fakeChat.editMessage).toHaveBeenCalledTimes(1)
+    expect(fakeChat.deleteMessages).not.toHaveBeenCalled()
+  })
+
+  it('skips records already handled (ignoreDelete)', async () => {
+    fakeChat.editMessage = mock().mockResolvedValue({ id: 99 })
+    fakeTgBot.getChat.mockResolvedValue(fakeChat)
+    dbMocks.query.message.findFirst.mockResolvedValueOnce({
+      id: 11,
+      tgChatId: BigInt(88),
+      tgMsgId: BigInt(99),
+      seq: 123,
+      brief: '原文',
+      ignoreDelete: true,
+    })
+
+    await plugin.install(ctx)
+    await recallHandler?.({ messageId: '123', chatId: '88', chatType: 'group' })
+
+    expect(fakeChat.editMessage).not.toHaveBeenCalled()
+    expect(fakeChat.deleteMessages).not.toHaveBeenCalled()
   })
 
   it('detaches handlers during unload', async () => {
