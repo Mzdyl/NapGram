@@ -23,9 +23,10 @@ const plugin = definePlugin({
         ctx.command({
             name: 'poke',
             aliases: ['戳一戳'],
-            description: '戳一戳（需要 NapCat API 支持）',
+            description: '戳一戳（群 / 好友均可，需要 NapCat 拍一拍支持）',
             handler: async (event, args) => {
                 ctx.logger.info(`Poke command received from ${event.sender.userName}`);
+                // 群绑定：戳指定/被回复成员；好友绑定：默认戳当前绑定的好友
                 const result = await sendPoke(event, args);
                 if (!result.success) {
                     await event.reply(result.message);

@@ -1,11 +1,23 @@
+import type { MessageEvent } from '@napgram/sdk';
+
 /**
  * QQ 交互 Helper 函数
  * 
  * 提供高级封装，避免插件重复实现逻辑
  */
 
-const bunEnv = (globalThis as typeof globalThis & { Bun: { env: Record<string, string | undefined> } }).Bun.env
-import type { MessageEvent } from '@napgram/sdk';
+/**
+ * 读取运行环境变量：Bun 下用 Bun.env，其它运行时回退 process.env
+ * （避免模块加载期直接解引用 globalThis.Bun 导致非 Bun 环境报错）
+ */
+function getRuntimeEnv(): Record<string, string | undefined> {
+    const bun = (globalThis as typeof globalThis & { Bun?: { env: Record<string, string | undefined> } }).Bun;
+    if (bun?.env) {
+        return bun.env;
+    }
+    const proc = (globalThis as typeof globalThis & { process?: { env: Record<string, string | undefined> } }).process;
+    return proc?.env ?? {};
+}
 
 export interface QQInteractionResult {
     success: boolean;
@@ -69,10 +81,33 @@ export function resolveTargetUser(event: MessageEvent, args: string[]): string |
     return targetUin;
 }
 
+export type BoundQQChatType = 'group' | 'private' | 'channel';
+
+export interface BoundQQChat {
+    /** 绑定的 QQ 会话 ID：群号、好友 QQ 号或频道 ID */
+    qqRoomId?: string;
+    /** 绑定的 QQ 会话类型，缺省视为群 */
+    qqChatType?: BoundQQChatType;
+    apiKey?: string;
+    error?: string;
+}
+
+function normalizeChatType(pair: any): BoundQQChatType {
+    const raw = pair?.qqChatType;
+    if (raw === 'private' || raw === 'channel' || raw === 'group') {
+        return raw;
+    }
+    return 'group';
+}
+
+function chatTypeLabel(chatType: BoundQQChatType): string {
+    return chatType === 'private' ? 'QQ 好友' : chatType === 'channel' ? 'QQ 频道' : 'QQ 群';
+}
+
 /**
- * 查找当前聊天绑定的 QQ 群
+ * 查找当前聊天绑定的 QQ 会话（群 / 好友 / 频道都返回，由调用方决定是否支持）
  */
-export function findBoundQQGroup(event: MessageEvent): { qqGroupId?: string; apiKey?: string; error?: string } {
+export function findBoundQQChat(event: MessageEvent): BoundQQChat {
     // 只在 Telegram 端处理
     if (event.platform !== 'tg') {
         return { error: '此命令仅在 Telegram 端使用' };
@@ -90,38 +125,130 @@ export function findBoundQQGroup(event: MessageEvent): { qqGroupId?: string; api
     if (!pair) {
         const allPairs = forwardMap.getAll?.() || [];
         const pairInfo = allPairs.slice(0, 5).map((p: any) => `[TG:${p.tgChatId}:${p.tgThreadId}]`).join(', ');
-        return { error: `❌ 当前聊天未绑定任何 QQ 群 (ID: ${event.channelId}, Topic: ${event.threadId ?? 'none'})\n已加载 ${allPairs.length} 个绑定: ${pairInfo}` };
+        return { error: `❌ 当前聊天未绑定任何 QQ 会话 (ID: ${event.channelId}, Topic: ${event.threadId ?? 'none'})\n已加载 ${allPairs.length} 个绑定: ${pairInfo}` };
     }
 
-    if (pair.qqChatType && pair.qqChatType !== 'group') {
-        return { error: '❌ 当前聊天绑定的是 QQ 好友，QQ 群交互指令不可用' };
-    }
-
-    return { qqGroupId: pair.qqRoomId.toString(), apiKey: pair.apiKey };
+    return {
+        qqRoomId: pair.qqRoomId.toString(),
+        qqChatType: normalizeChatType(pair),
+        apiKey: pair.apiKey,
+    };
 }
 
+/**
+ * 查找当前聊天绑定的 QQ 群（仅群会话可用；好友/频道给出准确原因）
+ */
+export function findBoundQQGroup(
+    event: MessageEvent,
+    options: { commandLabel?: string } = {}
+): { qqGroupId?: string; apiKey?: string; error?: string } {
+    const bound = findBoundQQChat(event);
+    if (bound.error) {
+        return { error: bound.error };
+    }
 
+    const chatType = bound.qqChatType ?? 'group';
+    if (chatType !== 'group') {
+        const label = options.commandLabel ? `/${options.commandLabel}` : '该指令';
+        return { error: `❌ ${label} 仅支持 QQ 群绑定，当前绑定是 ${chatTypeLabel(chatType)}` };
+    }
+
+    return { qqGroupId: bound.qqRoomId, apiKey: bound.apiKey };
+}
+
+/**
+ * 私聊拍一拍
+ *
+ * NapCat / OneBot 语义（NapCat 4.x `send_poke` 实现）：
+ * - `send_poke` 带 group_id → 群戳一戳（GroupPoke(group_id, user_id)）
+ * - `send_poke` 不带 group_id → 好友戳一戳（FriendPoke(user_id)）
+ * - `friend_poke` 只有 user_id → 好友戳一戳，与上面等价
+ */
+async function pokeFriend(
+    event: MessageEvent,
+    targetUin: string
+): Promise<QQInteractionResult> {
+    const qq = event.qq;
+    const userId = Number(targetUin);
+
+    if (typeof qq.sendFriendPoke === 'function') {
+        await qq.sendFriendPoke(targetUin);
+        return { success: true, message: `👉 已戳一戳 QQ 好友 ${targetUin}` };
+    }
+
+    if (typeof qq.sendPoke === 'function') {
+        // 不传 groupId，适配器会发 { user_id }
+        await qq.sendPoke(targetUin);
+        return { success: true, message: `👉 已戳一戳 QQ 好友 ${targetUin}` };
+    }
+
+    if (typeof qq.callApi === 'function') {
+        let lastError: unknown;
+        for (const [method, params] of [
+            ['friend_poke', { user_id: userId }],
+            ['send_poke', { user_id: userId }],
+        ] as const) {
+            try {
+                await qq.callApi(method, params);
+                return { success: true, message: `👉 已戳一戳 QQ 好友 ${targetUin}` };
+            } catch (error) {
+                lastError = error;
+            }
+        }
+        throw lastError;
+    }
+
+    return {
+        success: false,
+        message: '❌ 当前 QQ 客户端不支持私聊拍一拍（缺少 friend_poke / send_poke）'
+    };
+}
+
+async function pokeGroup(
+    event: MessageEvent,
+    groupId: string,
+    targetUin: string
+): Promise<QQInteractionResult> {
+    const qq = event.qq;
+
+    if (typeof qq.sendGroupPoke === 'function') {
+        await qq.sendGroupPoke(groupId, targetUin);
+        return { success: true, message: `👉 已戳一戳 ${targetUin}` };
+    }
+
+    if (typeof qq.callApi === 'function') {
+        const gid = Number(groupId);
+        const userId = Number(targetUin);
+
+        let lastError: unknown;
+        for (const method of ['send_group_poke', 'group_poke']) {
+            try {
+                await qq.callApi(method, { group_id: gid, user_id: userId });
+                return { success: true, message: `👉 已戳一戳 ${targetUin}` };
+            } catch (error) {
+                lastError = error;
+            }
+        }
+        throw lastError;
+    }
+
+    return { success: false, message: '❌ 当前 QQ 客户端不支持群戳一戳' };
+}
 
 /**
  * 戳一戳
+ *
+ * - 群绑定：需要目标用户（回复消息或显式 QQ 号）
+ * - 好友绑定：默认戳当前绑定的好友，也可回复/显式指定好友
  */
 export async function sendPoke(
     event: MessageEvent,
     args: string[]
 ): Promise<QQInteractionResult> {
-    // 查找绑定的 QQ 群
-    const { qqGroupId, error } = findBoundQQGroup(event);
-    if (error) {
-        return { success: false, message: error };
-    }
-
-    // 解析目标用户
-    const targetUin = resolveTargetUser(event, args);
-    if (!targetUin) {
-        return {
-            success: false,
-            message: `❌ 无法识别目标用户\n\n使用方式：\n• 回复目标用户消息：/poke\n• 直接指定：/poke 123456789`
-        };
+    // 查找绑定（群 / 好友都允许）
+    const bound = findBoundQQChat(event);
+    if (bound.error) {
+        return { success: false, message: bound.error };
     }
 
     // 检查 QQ API
@@ -129,40 +256,41 @@ export async function sendPoke(
         return { success: false, message: '❌ QQ Client API 不可用' };
     }
 
-    // 执行戳一戳
-    try {
-        if (event.qq.sendGroupPoke) {
-            await event.qq.sendGroupPoke(qqGroupId!, targetUin);
-        } else if (event.qq.callApi) {
-            const groupId = Number(qqGroupId);
-            const userId = Number(targetUin);
+    const chatType = bound.qqChatType ?? 'group';
 
-            let lastError: unknown;
-            for (const method of ['send_group_poke', 'group_poke']) {
-                try {
-                    await event.qq.callApi(method, { group_id: groupId, user_id: userId });
-                    lastError = undefined;
-                    break;
-                } catch (error) {
-                    lastError = error;
-                }
-            }
+    // 解析目标用户（显式 QQ 号或回复消息里的 QQ 号）
+    const explicitTarget = resolveTargetUser(event, args);
 
-            if (lastError) {
-                throw lastError;
-            }
-        } else {
-            return { success: false, message: '❌ 当前QQ客户端不支持戳一戳功能' };
+    if (chatType === 'private') {
+        // 好友会话：默认戳当前绑定的好友
+        const targetUin = explicitTarget || bound.qqRoomId!;
+        try {
+            return await pokeFriend(event, targetUin);
+        } catch (error: any) {
+            return {
+                success: false,
+                message: `❌ 好友拍一拍失败：${error?.message || error}`
+            };
         }
+    }
 
+    if (chatType === 'channel') {
+        return { success: false, message: '❌ QQ 频道暂不支持拍一拍' };
+    }
+
+    if (!explicitTarget) {
         return {
-            success: true,
-            message: `👉 已戳一戳 ${targetUin}`
+            success: false,
+            message: `❌ 无法识别目标用户\n\n使用方式：\n• 回复目标用户消息：/poke\n• 直接指定：/poke 123456789`
         };
+    }
+
+    try {
+        return await pokeGroup(event, bound.qqRoomId!, explicitTarget);
     } catch (error: any) {
         return {
             success: false,
-            message: '❌ 发送戳一戳失败'
+            message: `❌ 群戳一戳失败：${error?.message || error}`
         };
     }
 }
@@ -175,7 +303,7 @@ export async function handleNick(
     args: string[]
 ): Promise<QQInteractionResult> {
     // 查找绑定的 QQ 群
-    const { qqGroupId, error } = findBoundQQGroup(event);
+    const { qqGroupId, error } = findBoundQQGroup(event, { commandLabel: 'nick 群名片' });
     if (error) {
         return { success: false, message: error };
     }
@@ -296,7 +424,7 @@ export async function getGroupHonor(
     args: string[]
 ): Promise<QQInteractionResult> {
     // 查找绑定的 QQ 群
-    const { qqGroupId, apiKey, error } = findBoundQQGroup(event);
+    const { qqGroupId, apiKey, error } = findBoundQQGroup(event, { commandLabel: 'honor 群荣誉' });
     if (error) {
         return { success: false, message: error };
     }
@@ -327,7 +455,7 @@ export async function getGroupHonor(
             return { success: true, message: `🏆 群荣誉榜单\n\n暂无数据` };
         }
 
-        const baseUrl = bunEnv.WEB_ENDPOINT || 'https://posts.link';
+        const baseUrl = getRuntimeEnv().WEB_ENDPOINT || 'https://posts.link';
         // 调试 key
         if (!apiKey) {
             event.logger?.warn(`[Honor] No apiKey found for pair. Links will fallback to /richHeader/qq/...`);
