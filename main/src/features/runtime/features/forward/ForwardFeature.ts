@@ -22,7 +22,10 @@ import { TelegramSender } from './senders/TelegramSender.js'
 import { ForwardMapper } from './services/MessageMapper.js'
 import { PersonalPairProvisioner } from './services/PersonalPairProvisioner.js'
 import { PersonalSyncService } from './services/PersonalSyncService.js'
+import { PairLifecycleService } from './services/PairLifecycleService.js'
+import { getTgFolderService } from './services/TgFolderService.js'
 import { ReplyResolver } from './services/ReplyResolver.js'
+import { resolveQQFlashPlaceholder } from './utils/flashPlaceholder.js'
 import { MessageUtils } from './utils/MessageUtils.js'
 
 const logger = getLogger('ForwardFeature')
@@ -47,6 +50,7 @@ export class ForwardFeature {
   private mediaPreparer: ForwardMediaPreparer
   private personalPairProvisioner: PersonalPairProvisioner
   private personalSyncService: PersonalSyncService
+  private pairLifecycle?: PairLifecycleService
   private processedMsgIds = new Set<string>()
   private telegramSendQueue: TelegramSendQueueState = {
     chain: Promise.resolve(),
@@ -164,6 +168,12 @@ export class ForwardFeature {
     this.personalPairProvisioner = new PersonalPairProvisioner(instance, this.forwardMap, this.qqClient)
     this.personalSyncService = new PersonalSyncService(instance, this.forwardMap, this.qqClient)
     this.personalSyncService.start()
+    this.pairLifecycle = PairLifecycleService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
+    // Backfill the Telegram folder for pairs that already exist; provisioning
+    // only covers chats created from now on.
+    void getTgFolderService(instance).backfill().catch((err) => {
+      logger.warn({ err }, 'Failed to backfill Telegram folder')
+    })
     this.mediaPreparer = new ForwardMediaPreparer(instance, media)
     this.mediaGroupHandler = new MediaGroupHandler(
       this.qqClient,
@@ -550,11 +560,6 @@ export class ForwardFeature {
     }
 
     const startTime = Date.now() // 📊 开始计时
-    const text = (msg.content || [])
-      .filter(c => c.type === 'text')
-      .map(c => (c.data as any).text || '')
-      .join('')
-      .trim()
 
     if (this.isSelfQQMessage(msg)) {
       logger.debug(`[Forward] Ignored self QQ message: ${msg.id}`)
@@ -572,6 +577,22 @@ export class ForwardFeature {
     setTimeout(() => {
       this.processedMsgIds.delete(processedMsgKey)
     }, 30 * 1000)
+
+    // QQ 闪照：NapCat 只下发「[闪照]请使用新版手机QQ查看闪照。」这句文本占位。
+    // 先做一次 get_msg 运行时探测（幂等 + 超时），拿到图就转成普通图片，
+    // 拿不到就把文案收敛成 `[闪照]`。探测在 publishMessage 之前，插件也能看到解析结果。
+    try {
+      await resolveQQFlashPlaceholder(msg, this.qqClient)
+    }
+    catch (e) {
+      logger.debug(e, '[Forward] flash placeholder probe failed')
+    }
+
+    const text = (msg.content || [])
+      .filter(c => c.type === 'text')
+      .map(c => (c.data as any).text || '')
+      .join('')
+      .trim()
 
     const isCommand = text.startsWith('/')
 
@@ -1022,6 +1043,7 @@ export class ForwardFeature {
 
   destroy() {
     this.personalSyncService?.stop()
+    this.pairLifecycle?.stop()
     this.mediaGroupHandler.destroy()
     this.qqClient.off('message', this.handleQQMessage)
     this.qqClient.off('poke', this.handlePokeEvent)

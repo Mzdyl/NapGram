@@ -1,0 +1,605 @@
+import type { ForwardMap, Instance, IQQClient, Telegram } from '../../../runtime-types.js'
+import flags from '../../../../../domain/constants/flags.js'
+import { telegramSend } from '../../../../../shared/utils/index.js'
+import { and, db, eq, or, schema, sql } from '../../../capabilities/db.js'
+import { getEventPublisher } from '../../../capabilities/events.js'
+import { getLogger } from '../../../capabilities/logging.js'
+
+const logger = getLogger('PairLifecycle')
+
+/**
+ * Bit stored in `ForwardPair.flags` that marks a pair whose target no longer
+ * exists (TG chat gone / QQ group gone).
+ *
+ * It lives here instead of `src/domain/constants/flags.ts` on purpose: this
+ * service must be able to land without editing a shared constants file that
+ * other work also touches. Moving it into the enum is a pure additive follow-up
+ * (it only affects `/flag` display output).
+ */
+export const PAIR_INACTIVE_FLAG = 1 << 21
+
+/** Default extra bits written together with the inactive marker. */
+const DEFAULT_MARK_FLAGS = flags.DISABLE_FORWARD | flags.DISABLE_TG2Q
+
+export type PairUnavailableCause =
+  | 'tg-bot-removed'
+  | 'tg-chat-unavailable'
+  | 'tg-chat-deleted'
+  | 'tg-send-failed'
+  | 'qq-bot-removed'
+  | 'qq-group-unavailable'
+  | 'qq-group-dissolved'
+  | 'qq-friend-removed'
+  | 'qq-send-failed'
+
+export type PairCleanupSide = 'tg' | 'qq'
+
+export interface PairCleanupResult {
+  pairId: number
+  side: PairCleanupSide
+  cause: PairUnavailableCause
+  action: 'marked' | 'deleted' | 'skipped'
+}
+
+export interface PairLifecycleOptions {
+  /**
+   * Physically delete the pair row instead of marking it.
+   * Off by default: `Message` history must survive, and a mistaken event must
+   * stay recoverable. Requires an explicit opt-in.
+   */
+  hardDelete?: boolean
+  /** Append `[已失效]` to the TG group title (best effort, needs admin rights). */
+  retitleTgChat?: boolean
+  /** Suffix used when `retitleTgChat` is on. */
+  inactiveTitleSuffix?: string
+  /** Notify the instance owner in Telegram. */
+  notifyAdmin?: boolean
+  /** Extra `flags` bits written together with `PAIR_INACTIVE_FLAG`. */
+  markFlags?: number
+  /** How long to suppress repeated error-driven marks for the same chat. */
+  errorThrottleMs?: number
+}
+
+interface PairRow {
+  id: number
+  tgChatId: bigint
+  tgThreadId: bigint | null
+  qqRoomId: bigint
+  qqChatType: string | null
+  flags: number | null
+  qqDisplayName: string | null
+}
+
+const PAIR_COLUMNS = {
+  id: schema.forwardPair.id,
+  tgChatId: schema.forwardPair.tgChatId,
+  tgThreadId: schema.forwardPair.tgThreadId,
+  qqRoomId: schema.forwardPair.qqRoomId,
+  qqChatType: schema.forwardPair.qqChatType,
+  flags: schema.forwardPair.flags,
+  qqDisplayName: schema.forwardPair.qqDisplayName,
+}
+
+/**
+ * Errors that mean "this chat will not come back by retrying".
+ * Anything else (FLOOD_WAIT, network, 5xx) is transient and ignored here.
+ */
+const TG_PERMANENT_ERRORS = [
+  /CHAT_WRITE_FORBIDDEN/i,
+  /CHAT_ADMIN_REQUIRED/i,
+  /CHAT_ID_INVALID/i,
+  /CHANNEL_INVALID/i,
+  /CHANNEL_PRIVATE/i,
+  /PEER_ID_INVALID/i,
+  /USER_BANNED_IN_CHANNEL/i,
+  /CHAT_NOT_FOUND/i,
+  /chat not found/i,
+  /bot (?:was|is) (?:kicked|banned)/i,
+  /(?:kicked|banned) from (?:the )?(?:group|channel|chat)/i,
+  /group chat (?:was )?(?:deleted|deactivated)/i,
+]
+
+const QQ_PERMANENT_ERRORS = [
+  /group[_ ]?not[_ ]?(?:found|exist)/i,
+  /GROUP_NOT_EXIST/i,
+  /NOT_IN_GROUP/i,
+  /群(?:不存在|已解散|已被解散)/,
+  /不在(?:该|这个)?群/,
+  /(?:kicked|removed) from group/i,
+]
+
+function toBigIntId(value: string | number | bigint | null | undefined): bigint | undefined {
+  if (value === null || value === undefined || value === '')
+    return undefined
+  try {
+    return BigInt(typeof value === 'string' ? value.trim() : value)
+  }
+  catch {
+    return undefined
+  }
+}
+
+function affectedRows(result: unknown): unknown[] {
+  if (Array.isArray(result))
+    return result
+  const rows = (result as any)?.rows
+  return Array.isArray(rows) ? rows : []
+}
+
+function errorText(error: unknown): string {
+  if (!error)
+    return ''
+  if (typeof error === 'string')
+    return error
+  const parts = [(error as any)?.message, (error as any)?.description, (error as any)?.cause?.message]
+  return parts.filter(part => typeof part === 'string').join(' ')
+}
+
+/** True when the pair is already flagged as dead. */
+export function isPairInactive(pair: { flags?: number | null } | null | undefined): boolean {
+  if (!pair)
+    return false
+  return (Number(pair.flags ?? 0) & PAIR_INACTIVE_FLAG) !== 0
+}
+
+/** True when the error means the target chat is permanently gone. */
+export function isPermanentTgChatError(error: unknown): boolean {
+  const text = errorText(error)
+  return Boolean(text) && TG_PERMANENT_ERRORS.some(pattern => pattern.test(text))
+}
+
+/** True when the error means the QQ group/friend is permanently gone. */
+export function isPermanentQqChatError(error: unknown): boolean {
+  const text = errorText(error)
+  return Boolean(text) && QQ_PERMANENT_ERRORS.some(pattern => pattern.test(text))
+}
+
+/**
+ * 配对的被动失效处理（对照 Q2TG `ConfigController.ts:155-180`）。
+ *
+ * NapGram 的解绑只 `DELETE FROM "ForwardPair"` 一行，被动场景（bot 被踢、群解散/删除）
+ * 完全没有处理，配对会一直留在库里往死目标发消息。本服务补上这一半：
+ *
+ *  - 默认**只标记**：`ForwardPair.flags |= PAIR_INACTIVE_FLAG | DISABLE_FORWARD | DISABLE_TG2Q`
+ *  - `Message` 一律不动，`AvatarCache` 也不动
+ *  - 物理删除只在 `options.hardDelete === true` 时发生
+ *  - 幂等：DB 侧 `flags & PAIR_INACTIVE_FLAG = 0` 条件保证重复事件只处理一次，
+ *    进程内再叠一层 in-flight 合并，避免同一次事件并发重复跑收尾动作
+ */
+export class PairLifecycleService {
+  private readonly options: Required<Omit<PairLifecycleOptions, 'markFlags'>> & { markFlags: number }
+  private readonly inflight = new Map<string, Promise<PairCleanupResult[]>>()
+  private readonly errorThrottle = new Map<string, number>()
+  private started = false
+
+  constructor(
+    private readonly instance: Instance,
+    private readonly forwardMap: ForwardMap,
+    private readonly qqClient?: IQQClient,
+    private readonly tgBot?: Telegram,
+    options: PairLifecycleOptions = {},
+  ) {
+    this.options = {
+      hardDelete: options.hardDelete ?? false,
+      retitleTgChat: options.retitleTgChat ?? false,
+      inactiveTitleSuffix: options.inactiveTitleSuffix ?? ' [已失效]',
+      notifyAdmin: options.notifyAdmin ?? true,
+      markFlags: options.markFlags ?? DEFAULT_MARK_FLAGS,
+      errorThrottleMs: options.errorThrottleMs ?? 60_000,
+    }
+  }
+
+  /** One-liner wiring for the owner feature: build + subscribe in a single call. */
+  static attach(
+    instance: Instance,
+    forwardMap: ForwardMap,
+    qqClient?: IQQClient,
+    tgBot?: Telegram,
+    options?: PairLifecycleOptions,
+  ): PairLifecycleService {
+    const service = new PairLifecycleService(instance, forwardMap, qqClient, tgBot, options)
+    service.start()
+    return service
+  }
+
+  // ---------------------------------------------------------------- handlers
+
+  /**
+   * TG 群不可用：bot 被踢、群被删除、群不可达。
+   * 会清理该 TG chat 下的**所有** thread 配对。
+   */
+  async handleTgChatUnavailable(
+    tgChatId: string | number | bigint,
+    cause: PairUnavailableCause = 'tg-chat-unavailable',
+  ): Promise<PairCleanupResult[]> {
+    const id = toBigIntId(tgChatId)
+    if (id === undefined) {
+      logger.debug({ tgChatId }, '[PairLifecycle] ignore TG chat unavailable: unusable id')
+      return []
+    }
+
+    return this.coalesce(`tg:${id}`, async () => {
+      const rows = await this.selectPairsByTg(id)
+      if (!rows.length) {
+        logger.debug({ tgChatId: id.toString(), cause }, '[PairLifecycle] no pair for unavailable TG chat')
+        return []
+      }
+      return await this.cleanup(rows, 'tg', cause)
+    })
+  }
+
+  /**
+   * QQ 群/好友不可用：群解散、bot 被移出群、群被删除。
+   * 会清理该 QQ chat 下的所有配对（群号正负两种落库形式都匹配）。
+   */
+  async handleQqChatUnavailable(
+    qqRoomId: string | number | bigint,
+    instanceId?: number,
+    cause: PairUnavailableCause = 'qq-group-unavailable',
+  ): Promise<PairCleanupResult[]> {
+    if (instanceId !== undefined && instanceId !== null && Number(instanceId) !== Number(this.instance.id)) {
+      logger.debug(
+        { qqRoomId: String(qqRoomId), instanceId, selfInstanceId: this.instance.id },
+        '[PairLifecycle] ignore QQ chat unavailable from another instance',
+      )
+      return []
+    }
+
+    const raw = toBigIntId(qqRoomId)
+    if (raw === undefined) {
+      logger.debug({ qqRoomId }, '[PairLifecycle] ignore QQ chat unavailable: unusable id')
+      return []
+    }
+    const abs = raw < BigInt(0) ? -raw : raw
+
+    return this.coalesce(`qq:${abs}`, async () => {
+      const rows = await this.selectPairsByQq(abs)
+      if (!rows.length) {
+        logger.debug({ qqRoomId: abs.toString(), cause }, '[PairLifecycle] no pair for unavailable QQ chat')
+        return []
+      }
+      return await this.cleanup(rows, 'qq', cause)
+    })
+  }
+
+  /**
+   * 发送失败侧信号（可选接线）。只对“永久性”错误下手，FLOOD_WAIT / 网络抖动一律忽略。
+   */
+  noteTgChatError(tgChatId: string | number | bigint, error: unknown): void {
+    if (!isPermanentTgChatError(error))
+      return
+    const id = toBigIntId(tgChatId)
+    if (id === undefined || this.throttled(`tg:${id}`))
+      return
+    void this.handleTgChatUnavailable(id, 'tg-send-failed')
+      .catch(err => logger.warn({ err, tgChatId: id.toString() }, '[PairLifecycle] TG error-driven cleanup failed'))
+  }
+
+  /** QQ 发送失败侧信号（可选接线），语义同上。 */
+  noteQqChatError(qqRoomId: string | number | bigint, error: unknown): void {
+    if (!isPermanentQqChatError(error))
+      return
+    const id = toBigIntId(qqRoomId)
+    if (id === undefined || this.throttled(`qq:${id}`))
+      return
+    void this.handleQqChatUnavailable(id, this.instance.id, 'qq-send-failed')
+      .catch(err => logger.warn({ err, qqRoomId: id.toString() }, '[PairLifecycle] QQ error-driven cleanup failed'))
+  }
+
+  // ------------------------------------------------------------- subscription
+
+  /**
+   * 订阅现有的被动事件。不改别人的监听器，只追加自己的。
+   * 需要的能力缺失时静默降级到“错误驱动 + 显式调用”路径。
+   */
+  start(): void {
+    if (this.started)
+      return
+    this.started = true
+    this.attachQqListeners()
+    this.attachTgListeners()
+  }
+
+  stop(): void {
+    if (!this.started)
+      return
+    this.started = false
+    try {
+      this.qqClient?.off?.('group.decrease', this.onQqGroupDecrease as any)
+      this.qqClient?.off?.('friend.decrease', this.onQqFriendDecrease as any)
+    }
+    catch (error) {
+      logger.debug({ error }, '[PairLifecycle] failed to detach QQ listeners')
+    }
+    try {
+      const dispatcher: any = (this.tgBot as any)?.dispatcher
+      dispatcher?.offChatMemberUpdate?.(this.onTgChatMemberUpdate)
+    }
+    catch (error) {
+      logger.debug({ error }, '[PairLifecycle] failed to detach TG listeners')
+    }
+  }
+
+  // ------------------------------------------------------------------ internals
+
+  private attachQqListeners(): void {
+    if (!this.qqClient || typeof (this.qqClient as any).on !== 'function')
+      return
+    try {
+      this.qqClient.on('group.decrease', this.onQqGroupDecrease as any)
+      this.qqClient.on('friend.decrease', this.onQqFriendDecrease as any)
+    }
+    catch (error) {
+      logger.debug({ error }, '[PairLifecycle] failed to attach QQ listeners')
+    }
+  }
+
+  private attachTgListeners(): void {
+    const dispatcher: any = (this.tgBot as any)?.dispatcher
+    if (!dispatcher || typeof dispatcher.onChatMemberUpdate !== 'function') {
+      logger.debug('[PairLifecycle] TG dispatcher has no onChatMemberUpdate(); use error-driven or explicit calls')
+      return
+    }
+    try {
+      dispatcher.onChatMemberUpdate(this.onTgChatMemberUpdate)
+    }
+    catch (error) {
+      logger.debug({ error }, '[PairLifecycle] failed to attach TG chat-member listener')
+    }
+  }
+
+  /**
+   * NapCat `notice.group_decrease` 归一化后只带 (groupId, uin)，没有 sub_type。
+   * - uin 是别人：普通成员退群，忽略
+   * - uin 是自己：bot 被踢
+   * - uin 缺失/'0'：群解散这类系统事件，按群不可用处理
+   */
+  private onQqGroupDecrease = (groupId: string, uin?: string): void => {
+    try {
+      const left = String(uin ?? '').trim()
+      const selfUin = String((this.qqClient as any)?.uin ?? '').trim()
+
+      if (left && left !== '0' && selfUin && left !== selfUin)
+        return
+
+      const cause: PairUnavailableCause = (!left || left === '0')
+        ? 'qq-group-dissolved'
+        : 'qq-bot-removed'
+
+      void this.handleQqChatUnavailable(groupId, this.instance.id, cause)
+        .catch(error => logger.warn({ error, groupId }, '[PairLifecycle] group decrease cleanup failed'))
+    }
+    catch (error) {
+      logger.warn({ error }, '[PairLifecycle] failed to handle group decrease')
+    }
+  }
+
+  private onQqFriendDecrease = (uin: string): void => {
+    try {
+      void this.handleQqChatUnavailable(uin, this.instance.id, 'qq-friend-removed')
+        .catch(error => logger.warn({ error, uin }, '[PairLifecycle] friend decrease cleanup failed'))
+    }
+    catch (error) {
+      logger.warn({ error }, '[PairLifecycle] failed to handle friend decrease')
+    }
+  }
+
+  private onTgChatMemberUpdate = (update: any): void => {
+    try {
+      if (!update || update.isSelf !== true)
+        return
+      const type = String(update.type ?? '')
+      if (type !== 'kicked' && type !== 'left' && type !== 'demoted_kicked')
+        return
+      const chatId = update.chat?.id ?? update.raw?.channelId ?? update.raw?.chatId
+      if (chatId === undefined || chatId === null)
+        return
+      void this.handleTgChatUnavailable(chatId, 'tg-bot-removed')
+        .catch(error => logger.warn({ error, chatId }, '[PairLifecycle] chat member cleanup failed'))
+    }
+    catch (error) {
+      logger.warn({ error }, '[PairLifecycle] failed to handle TG chat member update')
+    }
+  }
+
+  private coalesce(key: string, task: () => Promise<PairCleanupResult[]>): Promise<PairCleanupResult[]> {
+    const pending = this.inflight.get(key)
+    if (pending)
+      return pending
+    const run = task().finally(() => this.inflight.delete(key))
+    this.inflight.set(key, run)
+    return run
+  }
+
+  private throttled(key: string): boolean {
+    const now = Date.now()
+    const last = this.errorThrottle.get(key)
+    if (last !== undefined && now - last < this.options.errorThrottleMs)
+      return true
+    this.errorThrottle.set(key, now)
+    return false
+  }
+
+  private async selectPairsByTg(tgChatId: bigint): Promise<PairRow[]> {
+    const rows = await db.select(PAIR_COLUMNS)
+      .from(schema.forwardPair)
+      .where(and(
+        eq(schema.forwardPair.instanceId, Number(this.instance.id)),
+        eq(schema.forwardPair.tgChatId, tgChatId),
+      ))
+    return rows as PairRow[]
+  }
+
+  private async selectPairsByQq(qqRoomId: bigint): Promise<PairRow[]> {
+    const roomId = qqRoomId === BigInt(0) ? [BigInt(0)] : [qqRoomId, -qqRoomId]
+    const roomFilter = roomId.length === 1
+      ? eq(schema.forwardPair.qqRoomId, roomId[0])
+      : or(
+          eq(schema.forwardPair.qqRoomId, roomId[0]),
+          eq(schema.forwardPair.qqRoomId, roomId[1]),
+        )
+
+    const rows = await db.select(PAIR_COLUMNS)
+      .from(schema.forwardPair)
+      .where(and(
+        eq(schema.forwardPair.instanceId, Number(this.instance.id)),
+        roomFilter,
+      ))
+    return rows as PairRow[]
+  }
+
+  private async cleanup(rows: PairRow[], side: PairCleanupSide, cause: PairUnavailableCause): Promise<PairCleanupResult[]> {
+    const results: PairCleanupResult[] = []
+    let changed = false
+
+    for (const row of rows) {
+      if (!this.options.hardDelete && isPairInactive(row)) {
+        results.push({ pairId: row.id, side, cause, action: 'skipped' })
+        continue
+      }
+
+      const action: PairCleanupResult['action'] = this.options.hardDelete ? 'deleted' : 'marked'
+      const firstTime = this.options.hardDelete
+        ? await this.deletePair(row)
+        : await this.markPair(row)
+
+      results.push({ pairId: row.id, side, cause, action: firstTime ? action : 'skipped' })
+      if (!firstTime)
+        continue
+
+      changed = true
+      await this.afterCleanup(row, side, cause)
+    }
+
+    if (changed)
+      await this.reloadForwardMap()
+
+    return results
+  }
+
+  /** Moves the pair into the "dead, keep the history" state. Returns false when it was already marked. */
+  private async markPair(row: PairRow): Promise<boolean> {
+    const mask = PAIR_INACTIVE_FLAG | Number(this.options.markFlags ?? 0)
+    // `flags & PAIR_INACTIVE_FLAG = 0` makes the write itself the idempotency guard:
+    // a duplicate event updates zero rows and therefore re-runs no side effects.
+    const result = await db.execute(sql`
+      UPDATE "ForwardPair"
+      SET "flags" = ("flags" | ${mask}::int)
+      WHERE "id" = ${row.id}
+        AND (COALESCE("flags", 0) & ${PAIR_INACTIVE_FLAG}::int) = 0
+      RETURNING "id"
+    `)
+    return affectedRows(result).length > 0
+  }
+
+  /** Explicit opt-in only: `options.hardDelete`. `Message` rows are never touched. */
+  private async deletePair(row: PairRow): Promise<boolean> {
+    logger.warn({ pairId: row.id }, '[PairLifecycle] hardDelete enabled: removing ForwardPair row (Message history kept)')
+    const result = await db.execute(sql`
+      DELETE FROM "ForwardPair"
+      WHERE "id" = ${row.id}
+      RETURNING "id"
+    `)
+    return affectedRows(result).length > 0
+  }
+
+  private async afterCleanup(row: PairRow, side: PairCleanupSide, cause: PairUnavailableCause): Promise<void> {
+    const action = this.options.hardDelete ? 'deleted' : 'marked inactive'
+    logger.warn(
+      {
+        pairId: row.id,
+        side,
+        cause,
+        tgChatId: row.tgChatId?.toString?.() ?? String(row.tgChatId),
+        qqRoomId: row.qqRoomId?.toString?.() ?? String(row.qqRoomId),
+        action,
+      },
+      `[PairLifecycle] pair ${row.id} ${action} (${cause})`,
+    )
+
+    // TG 群还活着、只是 QQ 目标没了：尽力把标题标记出来。
+    if (side === 'qq')
+      await this.retitleTgChat(row)
+
+    await this.notifyAdmin(row, side, cause)
+    this.publishNotice(row, side, cause)
+  }
+
+  private async retitleTgChat(row: PairRow): Promise<void> {
+    if (!this.options.retitleTgChat || !this.tgBot)
+      return
+    try {
+      const chat: any = await this.tgBot.getChat(telegramSend.normalizeTelegramChatId(row.tgChatId) as any)
+      const title = String(chat?.chat?.title ?? chat?.title ?? '')
+      const editTitle = chat?.editTitle
+      if (!title || typeof editTitle !== 'function')
+        return
+      if (title.includes(this.options.inactiveTitleSuffix))
+        return
+      await editTitle.call(chat, `${title}${this.options.inactiveTitleSuffix}`)
+      logger.info({ pairId: row.id }, '[PairLifecycle] TG chat title marked as inactive')
+    }
+    catch (error) {
+      logger.debug({ error, pairId: row.id }, '[PairLifecycle] failed to retitle TG chat (best effort)')
+    }
+  }
+
+  private async notifyAdmin(row: PairRow, side: PairCleanupSide, cause: PairUnavailableCause): Promise<void> {
+    if (!this.options.notifyAdmin)
+      return
+    try {
+      const ownerId = Number((this.instance as any).owner ?? 0)
+      if (!ownerId || !this.tgBot)
+        return
+      if (Number((this.instance as any).flags ?? 0) & flags.DISABLE_ERROR_NOTIFY)
+        return
+
+      const text = side === 'tg'
+        ? `⚠️ 【配对失效】Telegram 会话 ${row.tgChatId.toString()} 已不可用（${cause}），配对 #${row.id} 已停用（QQ：${row.qqRoomId.toString()}）。历史消息保留，重新绑定即可恢复。`
+        : `⚠️ 【配对失效】QQ 会话 ${row.qqRoomId.toString()} 已不可用（${cause}），配对 #${row.id} 已停用（TG：${row.tgChatId.toString()}）。历史消息保留，重新绑定即可恢复。`
+
+      await this.tgBot.sendText(telegramSend.normalizeTelegramChatId(ownerId) as any, text, {
+        linkPreview: { disable: true },
+      } as any)
+    }
+    catch (error) {
+      logger.debug({ error, pairId: row.id }, '[PairLifecycle] failed to notify owner (best effort)')
+    }
+  }
+
+  private publishNotice(row: PairRow, side: PairCleanupSide, cause: PairUnavailableCause): void {
+    try {
+      const publisher: any = getEventPublisher?.()
+      if (!publisher || typeof publisher.publishNotice !== 'function')
+        return
+      void Promise.resolve(publisher.publishNotice({
+        instanceId: this.instance.id,
+        platform: side,
+        noticeType: 'pair-unavailable',
+        groupId: (side === 'qq' ? row.qqRoomId : row.tgChatId).toString(),
+        timestamp: Date.now(),
+        raw: {
+          pairId: row.id,
+          cause,
+          action: this.options.hardDelete ? 'deleted' : 'marked-inactive',
+          tgChatId: row.tgChatId.toString(),
+          qqRoomId: row.qqRoomId.toString(),
+        },
+      })).catch((error: unknown) => logger.debug({ error }, '[PairLifecycle] publishNotice failed'))
+    }
+    catch (error) {
+      logger.debug({ error }, '[PairLifecycle] publishNotice threw (ignored)')
+    }
+  }
+
+  private async reloadForwardMap(): Promise<void> {
+    try {
+      await (this.forwardMap as any)?.reload?.()
+    }
+    catch (error) {
+      logger.warn({ error }, '[PairLifecycle] failed to reload forward map after cleanup')
+    }
+  }
+}
+
+export default PairLifecycleService

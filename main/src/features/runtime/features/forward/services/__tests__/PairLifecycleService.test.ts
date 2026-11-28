@@ -1,0 +1,503 @@
+import { beforeEach, describe, expect, it, mock } from 'bun:test'
+
+/* ---------- hoisted mocks ---------- */
+const loggerMocks = (() => ({
+  debug: mock(),
+  info: mock(),
+  warn: mock(),
+  error: mock(),
+}))()
+
+const eventPublisherMocks = (() => ({
+  publishNotice: mock().mockResolvedValue(undefined),
+}))()
+
+const dbMocks = (() => ({
+  rows: [] as any[],
+  executed: [] as any[],
+  lastWhere: undefined as any,
+  // number of rows the next UPDATE/DELETE returns
+  affected: 1,
+  execute: mock(),
+  select: mock(),
+}))()
+
+mock.module('@napgram/db-kit', () => ({
+  db: {
+    execute: (...args: any[]) => dbMocks.execute(...args),
+    select: (...args: any[]) => dbMocks.select(...args),
+  },
+  // capabilities/db.ts re-exports the whole helper surface, so every name it
+  // imports must exist on this mock even though this suite uses a subset.
+  count: () => ({}),
+  desc: (value: any) => value,
+  gt: (a: any, b: any) => ({ op: 'gt', a, b }),
+  gte: (a: any, b: any) => ({ op: 'gte', a, b }),
+  inArray: (a: any, b: any) => ({ op: 'inArray', a, b }),
+  isNotNull: (value: any) => ({ op: 'isNotNull', value }),
+  isNull: (value: any) => ({ op: 'isNull', value }),
+  like: (a: any, b: any) => ({ op: 'like', a, b }),
+  lt: (a: any, b: any) => ({ op: 'lt', a, b }),
+  lte: (a: any, b: any) => ({ op: 'lte', a, b }),
+  ForwardMap: class ForwardMapMock {},
+  sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({ __sql: [...strings].join('?'), values }),
+  eq: (a: any, b: any) => ({ op: 'eq', a, b }),
+  and: (...conditions: any[]) => ({ op: 'and', conditions }),
+  or: (...conditions: any[]) => ({ op: 'or', conditions }),
+  schema: {
+    forwardPair: {
+      id: 'ForwardPair.id',
+      instanceId: 'ForwardPair.instanceId',
+      tgChatId: 'ForwardPair.tgChatId',
+      tgThreadId: 'ForwardPair.tgThreadId',
+      qqRoomId: 'ForwardPair.qqRoomId',
+      qqChatType: 'ForwardPair.qqChatType',
+      flags: 'ForwardPair.flags',
+      qqDisplayName: 'ForwardPair.qqDisplayName',
+    },
+  },
+}))
+
+mock.module('@napgram/logger-kit', () => ({
+  getLogger: () => loggerMocks,
+}))
+
+mock.module('@napgram/plugin-kit', () => ({
+  getEventPublisher: () => eventPublisherMocks,
+}))
+
+mock.module('../../../../../shared/utils/index.js', () => ({
+  telegramSend: {
+    normalizeTelegramChatId: (id: any) => Number(id),
+  },
+}))
+
+const {
+  PairLifecycleService,
+  PAIR_INACTIVE_FLAG,
+  isPairInactive,
+  isPermanentQqChatError,
+  isPermanentTgChatError,
+} = await import('../PairLifecycleService.js')
+
+/* ---------- fixtures ---------- */
+
+function createQQClient(uin = 10001) {
+  const listeners = new Map<string, Set<(...args: any[]) => void>>()
+  return {
+    uin,
+    on(event: string, handler: (...args: any[]) => void) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(handler)
+      listeners.set(event, set)
+      return this
+    },
+    off(event: string, handler: (...args: any[]) => void) {
+      listeners.get(event)?.delete(handler)
+      return this
+    },
+    emit(event: string, ...args: any[]) {
+      for (const handler of listeners.get(event) ?? [])
+        handler(...args)
+      return true
+    },
+    listenerCount(event: string) {
+      return listeners.get(event)?.size ?? 0
+    },
+  }
+}
+
+function createTgBot(overrides: Record<string, any> = {}) {
+  return {
+    dispatcher: {
+      onChatMemberUpdate: mock(),
+      offChatMemberUpdate: mock(),
+    },
+    sendText: mock().mockResolvedValue(undefined),
+    getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群' }, editTitle: mock().mockResolvedValue(undefined) }),
+    ...overrides,
+  } as any
+}
+
+function createInstance(overrides: Record<string, any> = {}) {
+  return {
+    id: 7,
+    owner: 900,
+    flags: 0,
+    ...overrides,
+  } as any
+}
+
+function createForwardMap() {
+  return { reload: mock().mockResolvedValue(undefined) } as any
+}
+
+function pairRow(overrides: Record<string, any> = {}) {
+  const base = {
+    id: 11,
+    tgChatId: BigInt(-1002002),
+    tgThreadId: null,
+    qqRoomId: BigInt(30003),
+    qqChatType: 'group',
+    flags: 0,
+    qqDisplayName: 'nope',
+    ...overrides,
+  }
+  // deliberately keep flags a plain number so isPairInactive() stays simple
+  return base
+}
+
+function sqlStatements() {
+  return dbMocks.executed.map((query: any) => String(query?.__sql ?? ''))
+}
+
+const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+
+beforeEach(() => {
+  dbMocks.rows = []
+  dbMocks.executed = []
+  dbMocks.affected = 1
+  dbMocks.execute = mock(async (query: any) => {
+    dbMocks.executed.push(query)
+    return Array.from({ length: dbMocks.affected }, (_, index) => ({ id: index + 1 }))
+  })
+  dbMocks.lastWhere = undefined
+  dbMocks.select = mock(() => ({
+    from: () => ({
+      where: (condition: any) => {
+        dbMocks.lastWhere = condition
+        return Promise.resolve(dbMocks.rows)
+      },
+    }),
+  }))
+  loggerMocks.warn.mockClear()
+  loggerMocks.debug.mockClear()
+  eventPublisherMocks.publishNotice.mockClear()
+})
+
+/* ---------- tests ---------- */
+
+describe('PairLifecycleService — TG side', () => {
+  it('marks the pair instead of deleting it, and never touches Message', async () => {
+    dbMocks.rows = [pairRow()]
+    const forwardMap = createForwardMap()
+    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot())
+
+    const results = await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
+
+    expect(results).toEqual([{ pairId: 11, side: 'tg', cause: 'tg-bot-removed', action: 'marked' }])
+    expect(sqlStatements()).toHaveLength(1)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+    expect(sqlStatements()[0]).toContain('"flags"')
+    expect(sqlStatements().some(s => s.includes('DELETE'))).toBe(false)
+    expect(sqlStatements().some(s => s.includes('Message'))).toBe(false)
+    expect(forwardMap.reload).toHaveBeenCalledTimes(1)
+    expect(eventPublisherMocks.publishNotice).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes PAIR_INACTIVE plus the "both directions off" bits', async () => {
+    dbMocks.rows = [pairRow()]
+    const forwardMap = createForwardMap()
+    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot())
+
+    await service.handleTgChatUnavailable('-1002002')
+
+    const values = dbMocks.executed[0].values as number[]
+    expect(values[0] & PAIR_INACTIVE_FLAG).toBe(PAIR_INACTIVE_FLAG)
+    expect(values[0] & 1).toBe(1) // DISABLE_FORWARD
+    expect(values[0] & 2).toBe(2) // DISABLE_TG2Q
+  })
+
+  it('is idempotent: an already marked pair is skipped and no side effect runs', async () => {
+    dbMocks.rows = [pairRow({ flags: PAIR_INACTIVE_FLAG })]
+    const tgBot = createTgBot()
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+
+    const results = await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
+
+    expect(results).toEqual([{ pairId: 11, side: 'tg', cause: 'tg-bot-removed', action: 'skipped' }])
+    expect(dbMocks.executed).toHaveLength(0)
+    expect(tgBot.sendText).not.toHaveBeenCalled()
+    expect(eventPublisherMocks.publishNotice).not.toHaveBeenCalled()
+  })
+
+  it('is idempotent at the SQL level when the row was flagged concurrently', async () => {
+    dbMocks.rows = [pairRow()]
+    dbMocks.affected = 0 // UPDATE ... AND flags & mask = 0 matched nothing
+    const tgBot = createTgBot()
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot)
+
+    const results = await service.handleTgChatUnavailable(-1002002)
+
+    expect(results[0].action).toBe('skipped')
+    expect(tgBot.sendText).not.toHaveBeenCalled()
+  })
+
+  it('coalesces concurrent duplicate events into a single cleanup', async () => {
+    dbMocks.rows = [pairRow()]
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+
+    const [a, b] = await Promise.all([
+      service.handleTgChatUnavailable(-1002002),
+      service.handleTgChatUnavailable(-1002002),
+    ])
+
+    expect(a).toEqual(b)
+    expect(dbMocks.executed).toHaveLength(1)
+  })
+
+  it('does nothing when no pair is bound to that chat', async () => {
+    dbMocks.rows = []
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+
+    const results = await service.handleTgChatUnavailable(-1009999)
+
+    expect(results).toEqual([])
+    expect(dbMocks.executed).toHaveLength(0)
+  })
+})
+
+describe('PairLifecycleService — QQ side', () => {
+  it('marks every pair of the QQ group, both signs of qqRoomId', async () => {
+    dbMocks.rows = [pairRow({ id: 1 }), pairRow({ id: 2, qqRoomId: BigInt(-30003) })]
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+
+    const results = await service.handleQqChatUnavailable('30003', 7, 'qq-group-dissolved')
+
+    expect(results.map(r => r.pairId)).toEqual([1, 2])
+    expect(sqlStatements()).toHaveLength(2)
+
+    // the lookup has to cover both +30003 and -30003, whichever sign was stored
+    const roomFilter = dbMocks.lastWhere.conditions.find((condition: any) => condition.op === 'or')
+    expect(roomFilter.conditions.map((condition: any) => condition.b)).toEqual([BigInt(30003), BigInt(-30003)])
+  })
+
+  it('ignores events addressed to another instance', async () => {
+    dbMocks.rows = [pairRow()]
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+
+    const results = await service.handleQqChatUnavailable('30003', 99)
+
+    expect(results).toEqual([])
+    expect(dbMocks.executed).toHaveLength(0)
+  })
+
+  it('retitles the still-alive TG chat when the QQ target is gone', async () => {
+    dbMocks.rows = [pairRow()]
+    const editTitle = mock().mockResolvedValue(undefined)
+    const tgBot = createTgBot({
+      getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群' }, editTitle }),
+    })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+
+    await service.handleQqChatUnavailable('30003', 7, 'qq-bot-removed')
+
+    expect(editTitle).toHaveBeenCalledWith('NapGram 群 [已失效]')
+  })
+
+  it('does not retitle twice', async () => {
+    dbMocks.rows = [pairRow()]
+    const editTitle = mock().mockResolvedValue(undefined)
+    const tgBot = createTgBot({
+      getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群 [已失效]' }, editTitle }),
+    })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+
+    await service.handleQqChatUnavailable('30003', 7, 'qq-bot-removed')
+
+    expect(editTitle).not.toHaveBeenCalled()
+  })
+
+  it('never retitles for a TG-side outage (the chat itself is gone)', async () => {
+    dbMocks.rows = [pairRow()]
+    const editTitle = mock().mockResolvedValue(undefined)
+    const tgBot = createTgBot({
+      getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群' }, editTitle }),
+    })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+
+    await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
+
+    expect(tgBot.getChat).not.toHaveBeenCalled()
+    expect(editTitle).not.toHaveBeenCalled()
+  })
+})
+
+describe('PairLifecycleService — notifications', () => {
+  it('notifies the instance owner in Telegram', async () => {
+    dbMocks.rows = [pairRow()]
+    const tgBot = createTgBot()
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot)
+
+    await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
+
+    expect(tgBot.sendText).toHaveBeenCalledTimes(1)
+    const [chatId, text] = tgBot.sendText.mock.calls[0]
+    expect(chatId).toBe(900)
+    expect(String(text)).toContain('配对失效')
+  })
+
+  it('honours DISABLE_ERROR_NOTIFY and notifyAdmin: false', async () => {
+    dbMocks.rows = [pairRow()]
+    const mutedBot = createTgBot()
+    await new PairLifecycleService(createInstance({ flags: 1048576 }), createForwardMap(), undefined, mutedBot)
+      .handleTgChatUnavailable(-1002002)
+    expect(mutedBot.sendText).not.toHaveBeenCalled()
+
+    dbMocks.executed = []
+    const quietBot = createTgBot()
+    await new PairLifecycleService(createInstance(), createForwardMap(), undefined, quietBot, { notifyAdmin: false })
+      .handleTgChatUnavailable(-1002002)
+    expect(quietBot.sendText).not.toHaveBeenCalled()
+  })
+
+  it('survives a failing notification / publisher', async () => {
+    dbMocks.rows = [pairRow()]
+    const tgBot = createTgBot({ sendText: mock().mockRejectedValue(new Error('blocked')) })
+    eventPublisherMocks.publishNotice.mockRejectedValueOnce(new Error('nope'))
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot)
+
+    const results = await service.handleTgChatUnavailable(-1002002)
+
+    expect(results[0].action).toBe('marked')
+    await flush()
+  })
+})
+
+describe('PairLifecycleService — hard delete is opt-in only', () => {
+  it('deletes the pair row but still leaves Message untouched', async () => {
+    dbMocks.rows = [pairRow()]
+    const forwardMap = createForwardMap()
+    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot(), { hardDelete: true })
+
+    const results = await service.handleTgChatUnavailable(-1002002, 'tg-chat-deleted')
+
+    expect(results[0].action).toBe('deleted')
+    expect(sqlStatements()[0]).toContain('DELETE FROM "ForwardPair"')
+    expect(sqlStatements().some(s => s.includes('Message'))).toBe(false)
+    expect(forwardMap.reload).toHaveBeenCalledTimes(1)
+  })
+
+  it('default options keep the row', async () => {
+    dbMocks.rows = [pairRow()]
+    await new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+      .handleTgChatUnavailable(-1002002)
+
+    expect(sqlStatements().some(s => s.includes('DELETE'))).toBe(false)
+  })
+})
+
+describe('PairLifecycleService — passive wiring', () => {
+  it('marks the group when the bot itself is removed (uin === self)', async () => {
+    const qqClient = createQQClient(10001)
+    dbMocks.rows = [pairRow()]
+    const service = PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, createTgBot())
+
+    qqClient.emit('group.decrease', '30003', '10001')
+    await flush()
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(1)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+
+    service.stop()
+    expect(qqClient.listenerCount('group.decrease')).toBe(0)
+  })
+
+  it('ignores another member leaving', async () => {
+    const qqClient = createQQClient(10001)
+    dbMocks.rows = [pairRow()]
+    PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, createTgBot())
+
+    qqClient.emit('group.decrease', '30003', '88888')
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(0)
+  })
+
+  it('treats a group.decrease without uin as a dissolved group', async () => {
+    const qqClient = createQQClient(10001)
+    dbMocks.rows = [pairRow()]
+    PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, createTgBot())
+
+    qqClient.emit('group.decrease', '30003', '0')
+    await flush()
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(1)
+  })
+
+  it('subscribes to TG chat-member updates and reacts only to self kick/leave', async () => {
+    const tgBot = createTgBot()
+    dbMocks.rows = [pairRow()]
+    const service = PairLifecycleService.attach(createInstance(), createForwardMap(), createQQClient() as any, tgBot)
+
+    const handler = tgBot.dispatcher.onChatMemberUpdate.mock.calls[0][0]
+
+    handler({ isSelf: false, type: 'kicked', chat: { id: -1002002 } })
+    await flush()
+    expect(dbMocks.executed).toHaveLength(0)
+
+    handler({ isSelf: true, type: 'promoted', chat: { id: -1002002 } })
+    await flush()
+    expect(dbMocks.executed).toHaveLength(0)
+
+    handler({ isSelf: true, type: 'kicked', chat: { id: -1002002 } })
+    await flush()
+    await flush()
+    expect(dbMocks.executed).toHaveLength(1)
+
+    service.stop()
+    expect(tgBot.dispatcher.offChatMemberUpdate).toHaveBeenCalledWith(handler)
+  })
+
+  it('does not blow up when the TG dispatcher has no chat-member API', () => {
+    const tgBot = createTgBot({ dispatcher: {} })
+    expect(() => PairLifecycleService.attach(createInstance(), createForwardMap(), createQQClient() as any, tgBot)).not.toThrow()
+  })
+})
+
+describe('PairLifecycleService — error classification', () => {
+  it('recognises permanent TG failures', () => {
+    expect(isPermanentTgChatError(new Error('CHAT_WRITE_FORBIDDEN'))).toBe(true)
+    expect(isPermanentTgChatError({ description: 'CHANNEL_INVALID' })).toBe(true)
+    expect(isPermanentTgChatError(new Error('A wait of 30 seconds is required (FLOOD_WAIT_30)'))).toBe(false)
+    expect(isPermanentTgChatError(null)).toBe(false)
+  })
+
+  it('recognises permanent QQ failures', () => {
+    expect(isPermanentQqChatError(new Error('GROUP_NOT_EXIST'))).toBe(true)
+    expect(isPermanentQqChatError(new Error('群不存在'))).toBe(true)
+    expect(isPermanentQqChatError(new Error('timeout'))).toBe(false)
+  })
+
+  it('marks from a send failure, throttles repeats, and ignores transient errors', async () => {
+    dbMocks.rows = [pairRow()]
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+
+    service.noteTgChatError(-1002002, new Error('FLOOD_WAIT_30'))
+    await flush()
+    expect(dbMocks.executed).toHaveLength(0)
+
+    service.noteTgChatError(-1002002, new Error('CHAT_WRITE_FORBIDDEN'))
+    await flush()
+    await flush()
+    expect(dbMocks.executed).toHaveLength(1)
+
+    // second permanent failure within the throttle window is ignored
+    service.noteTgChatError(-1002002, new Error('CHAT_WRITE_FORBIDDEN'))
+    await flush()
+    expect(dbMocks.executed).toHaveLength(1)
+  })
+})
+
+describe('isPairInactive', () => {
+  it('reads the marker bit', () => {
+    expect(isPairInactive({ flags: 0 })).toBe(false)
+    expect(isPairInactive({ flags: 1 })).toBe(false)
+    expect(isPairInactive({ flags: PAIR_INACTIVE_FLAG })).toBe(true)
+    expect(isPairInactive({ flags: PAIR_INACTIVE_FLAG | 3 })).toBe(true)
+    expect(isPairInactive(null)).toBe(false)
+    expect(isPairInactive(undefined)).toBe(false)
+  })
+})

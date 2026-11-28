@@ -570,15 +570,21 @@ export class CommandsFeature {
     }
 
     const label = formatQqChatTypeLabel(qqChatType)
+    // 只传前两个参数 = 显式路径：ensurePairForQQTarget 默认按「用户显式请求」处理，
+    // 不会被 AUTO_PROVISION_CHAT_TYPES / AUTO_PROVISION_WHITELIST / AUTO_PROVISION_BLACKLIST 拦截。
     const pair = await provisioner.ensurePairForQQTarget(qqRoomId, qqChatType)
     if (!pair) {
-      await this.replyWorkModeMessage(msg, `无法为 ${label} ${qqRoomId} 创建 Telegram 群，请检查个人模式 UserBot 状态`)
+      await this.replyWorkModeMessage(
+        msg,
+        `无法为 ${label} ${qqRoomId} 创建 Telegram 群：个人模式建群未就绪（检查 UserBot/Bot 是否在线、实例转发表是否初始化；具体原因见 PersonalPairProvisioner 日志）`,
+      )
       return
     }
 
+    const inviteLink = provisioner.consumeInviteLink?.(qqChatType, qqRoomId)
     await this.replyWorkModeMessage(
       msg,
-      `已创建 Telegram 群并绑定 ${label} ${qqRoomId}。\nTG: ${pair.tgChatId}`,
+      `已创建 Telegram 群并绑定 ${label} ${qqRoomId}。\nTG: ${pair.tgChatId}${inviteLink ? `\n邀请链接: ${inviteLink}` : ''}`,
     )
   }
 

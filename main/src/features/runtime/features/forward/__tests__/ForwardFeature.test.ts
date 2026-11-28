@@ -60,6 +60,9 @@ mock.module('@napgram/db-kit', async () => ({
   sql: mock((strings: TemplateStringsArray, ...values: unknown[]) => ({ strings: [...strings], values })),
   eq: mock((a: any, b: any) => ({ a, b })),
   and: mock((...conditions: any[]) => ({ and: conditions })),
+  // PairLifecycleService (wired into ForwardFeature) imports `or` from db-kit;
+  // the mock has to mirror the real surface or the module fails to link.
+  or: mock((...conditions: any[]) => ({ or: conditions })),
   schema: {
     forwardPair: { id: 'forwardPair.id' },
     message: {
@@ -413,6 +416,59 @@ describe('forwardFeature', () => {
         // findPairByQQWithChatType should be called only once (second is dedup)
         expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('Duplicate'))
       })
+    })
+
+    it('resolves a QQ flash placeholder via get_msg before publishing and forwarding', async () => {
+      // 没有 pair → 走到 publish 之后就返回，只验证「解析后」的内容
+      findPairByQQWithChatType.mockResolvedValue(undefined)
+      const qqClient = createQqClient({
+        getMessage: mock().mockResolvedValue({
+          id: 'flash-qq-1',
+          content: [{ type: 'image', data: { url: 'https://gchat.qpic.cn/forwarded-flash.jpg' } }],
+        }),
+      })
+      buildFeature(createInstance(), createTgBot(), qqClient)
+
+      qqClient.emit('message', createQqMessage({
+        id: 'flash-qq-1',
+        content: [{ type: 'text', data: { text: '[闪照]请使用新版手机QQ查看闪照。' } }],
+      }))
+
+      await waitFor(() => {
+        expect(qqClient.getMessage).toHaveBeenCalledWith('flash-qq-1')
+      })
+      await waitFor(() => {
+        expect(eventPublisherMocks.publishMessage).toHaveBeenCalled()
+      })
+
+      const published = eventPublisherMocks.publishMessage.mock.calls[0][0]
+      expect(published.message.segments).toHaveLength(1)
+      expect(published.message.segments[0].type).toBe('image')
+      expect(published.message.segments[0].data.url).toBe('https://gchat.qpic.cn/forwarded-flash.jpg')
+    })
+
+    it('falls back to a clean [闪照] caption when get_msg yields no image', async () => {
+      findPairByQQWithChatType.mockResolvedValue(undefined)
+      const qqClient = createQqClient({
+        getMessage: mock().mockResolvedValue({
+          id: 'flash-qq-2',
+          content: [{ type: 'text', data: { text: '[闪照]请使用新版手机QQ查看闪照。' } }],
+        }),
+      })
+      buildFeature(createInstance(), createTgBot(), qqClient)
+
+      qqClient.emit('message', createQqMessage({
+        id: 'flash-qq-2',
+        content: [{ type: 'text', data: { text: '[闪照]请使用新版手机QQ查看闪照。' } }],
+      }))
+
+      await waitFor(() => {
+        expect(eventPublisherMocks.publishMessage).toHaveBeenCalled()
+      })
+
+      const published = eventPublisherMocks.publishMessage.mock.calls[0][0]
+      expect(published.message.segments[0].type).toBe('text')
+      expect(published.message.segments[0].data.text).toBe('[闪照]')
     })
 
     it('does not deduplicate same QQ message id from different chats', async () => {

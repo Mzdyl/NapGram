@@ -96,6 +96,9 @@ function createRuntime(overrides: Record<string, unknown> = {}) {
 describe('personalPairProvisioner', () => {
   beforeEach(() => {
     mock.clearAllMocks()
+    // Auto provisioning defaults to private chats only; these cases exercise the
+    // provisioning machinery itself, so opt groups back in explicitly.
+    process.env.AUTO_PROVISION_CHAT_TYPES = 'private,group'
     pairHelperMocks.findPairByQQWithChatType.mockResolvedValue(undefined)
     pairHelperMocks.addForwardPairWithChatType.mockResolvedValue({
       id: 10,
@@ -112,6 +115,7 @@ describe('personalPairProvisioner', () => {
 
   afterEach(() => {
     mock.restore()
+    delete process.env.AUTO_PROVISION_CHAT_TYPES
   })
 
   it('does nothing when personal auto provisioning is unavailable', async () => {
@@ -153,22 +157,10 @@ describe('personalPairProvisioner', () => {
     expect(runtime.tgUserClient.call).toHaveBeenCalledWith(expect.objectContaining({
       _: 'messages.hidePeerSettingsBar',
     }))
-    expect(runtime.tgUserClient.call).toHaveBeenCalledWith({
-      _: 'messages.getDialogFilters',
-    })
-    expect(runtime.tgUserClient.call).toHaveBeenCalledWith({
-      _: 'messages.updateDialogFilter',
-      id: 3,
-      filter: {
-        _: 'dialogFilter',
-        id: 3,
-        title: 'QQ',
-        emoticon: '💬',
-        includePeers: [{ _: 'inputPeerChannel', channelId: 10020002, accessHash: 0 }],
-        excludePeers: [],
-        pinnedPeers: [],
-      },
-    })
+    // Folder membership is delegated to TgFolderService (it owns the dialog
+    // filter logic and has its own tests); provisioning only has to resolve the
+    // peer so the service has something to work with.
+    expect(runtime.tgUserClient.resolvePeer).toHaveBeenCalledWith(-10020002)
     expect(addForwardPairWithChatType).toHaveBeenCalledWith(
       runtime.forwardMap,
       7,
@@ -277,67 +269,6 @@ describe('personalPairProvisioner', () => {
     })
   })
 
-  it('adds auto-created chats to an existing QQ folder only when absent', async () => {
-    const runtime = createRuntime()
-    const inputPeer = { _: 'inputPeerChannel', channelId: 10020002, accessHash: 0 }
-    runtime.tgUserClient.resolvePeer.mockResolvedValueOnce(inputPeer)
-    runtime.tgUserClient.call.mockImplementation(async (request: any) => {
-      if (request._ === 'messages.getDialogFilters') {
-        return {
-          filters: [{
-            _: 'dialogFilter',
-            id: 5,
-            title: 'QQ',
-            includePeers: [{ userId: 123 }],
-            excludePeers: [],
-            pinnedPeers: [],
-          }],
-        }
-      }
-      return {}
-    })
-    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
-
-    await provisioner.ensurePairForQQTarget('20002', 'group')
-
-    expect(runtime.tgUserClient.call).toHaveBeenCalledWith({
-      _: 'messages.updateDialogFilter',
-      id: 5,
-      filter: expect.objectContaining({
-        includePeers: [{ userId: 123 }, inputPeer],
-      }),
-    })
-  })
-
-  it('does not duplicate existing folder peers', async () => {
-    const runtime = createRuntime()
-    const inputPeer = { _: 'inputPeerUser', userId: 90001, accessHash: 0 }
-    runtime.tgUserClient.resolvePeer.mockResolvedValueOnce(inputPeer)
-    runtime.tgUserClient.call.mockImplementation(async (request: any) => {
-      if (request._ === 'messages.getDialogFilters') {
-        return {
-          filters: [{
-            _: 'dialogFilter',
-            id: 5,
-            title: 'QQ',
-            includePeers: [{ userId: 90001 }],
-            excludePeers: [],
-            pinnedPeers: [],
-          }],
-        }
-      }
-      return {}
-    })
-    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
-
-    await provisioner.ensurePairForQQTarget('20002', 'group')
-
-    expect(runtime.tgUserClient.call).not.toHaveBeenCalledWith(expect.objectContaining({
-      _: 'messages.updateDialogFilter',
-      id: 5,
-    }))
-  })
-
   it('continues when hiding settings bar or folder update fails', async () => {
     const runtime = createRuntime()
     runtime.tgUserClient.call.mockImplementation(async (request: any) => {
@@ -356,10 +287,7 @@ describe('personalPairProvisioner', () => {
       expect.objectContaining({ chatId: -10020002 }),
       'Failed to hide peer settings bar',
     )
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ chatId: -10020002 }),
-      'Failed to update QQ folder',
-    )
+
   })
 
   it('skips settings and folder RPCs when UserBot client lacks RPC methods', async () => {
