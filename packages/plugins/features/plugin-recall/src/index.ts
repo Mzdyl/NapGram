@@ -10,10 +10,21 @@ const CONFIGURED_WORK_MODES = new Set(['personal', 'group', 'public'])
 /**
  * 双向撤回同步。
  *
- * - QQ 撤回 → TG：`recallTombstone=true` 时把对应的 TG 消息编辑成 `~~原文~~ 此消息已删除`
- *   （HTML 的 `<del>` 即删除线），聊天记录里保留一条“已删除”的痕迹；false 则整条删除。
- * - TG 删除 → QQ：NapCat / OneBot11 没有编辑已发送消息的能力（详见 README），
- *   所以 QQ 侧始终是整条撤回（`delete_msg`），没有留痕开关。
+ * QQ 撤回 → TG 的取舍（验收标准：**被撤回的内容必须还看得见**）：
+ *
+ * 1. 原消息是**文字**：把 TG 消息编辑成「~~原文~~ 此消息已删除」。
+ *    划线用 mtcute 的 `messageEntityStrike` 实体实现（`InputText = string | { text, entities }`，
+ *    mtcute 的 `editMessage` **没有** `parseMode` 参数，传了会被忽略，
+ *    `<del>` 会原样显示成字面量）。
+ * 2. 原消息是**媒体**（图片 / 视频 / 文件 / 语音 / 贴纸 / 动图 …）：不能编辑成纯文本
+ *    （TG 只允许改媒体消息的 caption，去掉媒体是不行的），所以**只改 caption**：
+ *    `原 caption\n\n🗑️ 对方已撤回`；原 caption 为空则 caption 直接变成标记。
+ * 3. 编辑失败（太旧 / 不是我们发的 / 权限不足 / 消息已被删）→ **不删除、不静默**，
+ *    改成**回复原消息**发一条 `🗑️ 此消息已被撤回`（媒体用 `🗑️ 对方已撤回`），
+ *    原文 / 原媒体一律保留。
+ *
+ * 任何情况下都不会「删掉内容只留一句提示」——只有显式配置 `recallTombstone: false`
+ * 才会恢复旧的整条删除行为。
  *
  * TG 删除事件的入口是 mtcute dispatcher 的 `delete_message`，经
  * `Telegram.addDeletedMessageEventHandler` 转给本插件；事件里 `channelId` 只有频道/超级群
@@ -21,17 +32,26 @@ const CONFIGURED_WORK_MODES = new Set(['personal', 'group', 'public'])
  * 需要通过 `tgMsgId` 反查映射补齐。
  */
 export type RecallPluginConfig = {
-  /** 是否在 TG 侧留痕（编辑为删除线 + 提示）而不是整条删除，默认 true */
+  /** 是否在 TG 侧留痕（编辑 / 补提示）而不是整条删除，默认 true */
   recallTombstone?: boolean
-  /** 留痕提示文案，默认 `此消息已删除` */
+  /** 文字消息留痕提示文案，默认 `此消息已删除` */
   recallTombstonePlaceholder?: string
-  /** 引用原文的最大字符数，0 表示不引用原文，默认 200 */
+  /** 媒体消息撤回标记，默认 `🗑️ 对方已撤回`；含 `{type}` 时替换成媒体类型（图片/视频/文件…） */
+  recallMediaMarker?: string
+  /** 编辑失败或拿不到原文时补发的新消息文案，默认 `🗑️ 此消息已被撤回` */
+  recallFallbackNotice?: string
+  /**
+   * @deprecated 编辑留痕现在整段划线，不再截断原文（截断等于删掉内容）。
+   * 保留该字段只为兼容旧配置，取值不再影响行为。
+   */
   recallTombstoneQuoteLimit?: number
 }
 
 const DEFAULT_RECALL_CONFIG: Required<RecallPluginConfig> = {
   recallTombstone: true,
   recallTombstonePlaceholder: '此消息已删除',
+  recallMediaMarker: '🗑️ 对方已撤回',
+  recallFallbackNotice: '🗑️ 此消息已被撤回',
   recallTombstoneQuoteLimit: 200,
 }
 
@@ -41,17 +61,22 @@ type RecallQqClient = PluginQqClientLike & {
 }
 
 type RecallTgBot = PluginTgBotLike & {
-  /** mtcute 的自身信息，用来区分 userbot 会话与 bot 会话 */
+  /** mtcute 的自身信息，用来区分 userbot 会话与 bot 会话，并校验原消息是不是我们发的 */
   me?: { id?: number, isBot?: boolean }
   addDeletedMessageEventHandler: (handler: (update: any) => void | Promise<void>) => void
   removeDeletedMessageEventHandler: (handler: (update: any) => void | Promise<void>) => void
 }
 
+/** mtcute 的实体形状（划线用 `messageEntityStrike`），offset/length 是 UTF-16 码元 */
+type RecallTgEntity = { _: string, offset: number, length: number }
+
+/** `InputText = string | TextWithEntities`，`editMessage` / `sendText` 都接受它 */
+type RecallTgInputText = string | { text: string, entities: RecallTgEntity[] }
+
 type RecallTgEditPayload = {
   chatId: number
   message: number
-  text: string
-  parseMode: 'html'
+  text: RecallTgInputText
 }
 
 type RecallTgEditFn = (payload: RecallTgEditPayload) => Promise<unknown>
@@ -59,15 +84,22 @@ type RecallTgEditFn = (payload: RecallTgEditPayload) => Promise<unknown>
 /**
  * 运行时能拿到的 TG chat 实际是 `TelegramChat`（包装类），它公开 `parent`（Telegram 客户端）
  * 而客户端内部持有 mtcute 的 `TelegramClient`。插件边界上只声明了 send/delete，
- * 所以编辑能力按“存在即用”的方式探测，见 {@link collectTgEditCandidates}。
+ * 所以编辑 / 读消息 / 补发能力按“存在即用”的方式探测，见 {@link collectTgEditCandidates}。
  */
 type RecallTgChat = PluginTgChatLike & {
   editMessage?: RecallTgEditFn
   parent?: {
     editMessage?: RecallTgEditFn
-    client?: { editMessage?: RecallTgEditFn }
+    client?: RecallTgClientLike
   }
-  client?: { editMessage?: RecallTgEditFn }
+  client?: RecallTgClientLike
+}
+
+/** mtcute 客户端上插件会用到的三个方法 */
+type RecallTgClientLike = {
+  editMessage?: RecallTgEditFn
+  sendText?: (chatId: any, text: RecallTgInputText, params?: { replyTo?: number }) => Promise<unknown>
+  getMessages?: (chatId: any, messageIds: any, fromReply?: boolean) => Promise<any>
 }
 
 type RecallNativeInstance = PluginRuntimeInstance & {
@@ -84,7 +116,22 @@ type RecallInstanceBinding = {
 type RecallTombstoneOptions = {
   enabled: boolean
   placeholder: string
-  quoteLimit: number
+  mediaMarker: string
+  fallbackNotice: string
+}
+
+/** 最终对 TG 采取的动作，用于日志与测试断言 */
+type RecallAction = 'tombstoned' | 'media-marked' | 'notice' | 'deleted' | 'untouched'
+
+/** 动作 + 原因：全链路日志需要「最终动作」和「失败原因」同时可查 */
+type RecallOutcome = {
+  action: RecallAction
+  /** 编辑成功走的哪条通道；失败时是最后一次尝试的通道 */
+  via?: string
+  /** 失败原因归类，便于线上按字段检索 */
+  reason?: 'edit-failed' | 'no-content' | 'foreign-sender' | 'chat-unavailable' | 'notice-failed' | 'disabled'
+  /** 原始错误对象 */
+  error?: unknown
 }
 
 function hasConfiguredWorkMode(instance: PluginRuntimeInstance): boolean {
@@ -240,9 +287,9 @@ async function lookupTgDeleteMapping(
 function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
   const input = (raw && typeof raw === 'object') ? raw as RecallPluginConfig : {}
 
-  const placeholder = typeof input.recallTombstonePlaceholder === 'string' && input.recallTombstonePlaceholder.trim()
-    ? input.recallTombstonePlaceholder.trim()
-    : DEFAULT_RECALL_CONFIG.recallTombstonePlaceholder
+  const text = (value: unknown, fallback: string): string => (
+    typeof value === 'string' && value.trim() ? value.trim() : fallback
+  )
 
   const quoteLimitRaw = Number(input.recallTombstoneQuoteLimit)
   const quoteLimit = Number.isFinite(quoteLimitRaw) && quoteLimitRaw >= 0
@@ -253,7 +300,9 @@ function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
     recallTombstone: typeof input.recallTombstone === 'boolean'
       ? input.recallTombstone
       : DEFAULT_RECALL_CONFIG.recallTombstone,
-    recallTombstonePlaceholder: placeholder,
+    recallTombstonePlaceholder: text(input.recallTombstonePlaceholder, DEFAULT_RECALL_CONFIG.recallTombstonePlaceholder),
+    recallMediaMarker: text(input.recallMediaMarker, DEFAULT_RECALL_CONFIG.recallMediaMarker),
+    recallFallbackNotice: text(input.recallFallbackNotice, DEFAULT_RECALL_CONFIG.recallFallbackNotice),
     recallTombstoneQuoteLimit: quoteLimit,
   }
 }
@@ -279,54 +328,94 @@ function resolveRecallTombstone(raw: unknown, instance: RecallNativeInstance): R
   return {
     enabled,
     placeholder: config.recallTombstonePlaceholder,
-    quoteLimit: config.recallTombstoneQuoteLimit,
+    mediaMarker: config.recallMediaMarker,
+    fallbackNotice: config.recallFallbackNotice,
   }
 }
 
-function escapeTgHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
-function sanitizeTombstoneSource(value: unknown): string {
+function sanitizeSourceText(value: unknown): string {
   if (typeof value !== 'string') {
     return ''
   }
-  return value.replace(/\s+/g, ' ').trim()
-}
-
-function truncateTombstoneSource(text: string, limit: number): string {
-  if (!text || limit <= 0) {
-    return ''
-  }
-
-  const chars = Array.from(text)
-  if (chars.length <= limit) {
-    return text
-  }
-  return `${chars.slice(0, limit).join('').trimEnd()}…`
+  return value.trim()
 }
 
 /**
- * 原文优先级：`tgMessageText`（正是当初发到 TG 的那段文本）→ `brief`（QQ 侧摘要，最多 50 字）。
- * 两者都取不到时只输出提示语，即 `此消息已删除`。
+ * 文字消息留痕：`原文 此消息已删除`，原文部分用 `messageEntityStrike` 划线。
+ *
+ * 不能截断原文——编辑是**替换**操作，截断等于把用户的内容删掉。
+ * 也不能传 `parseMode`：mtcute 的 `editMessage` 只认 `text: InputText`，
+ * HTML 标签会被当成普通字符发出去。
  */
-function pickTombstoneSource(record: { tgMessageText?: unknown, brief?: unknown } | null | undefined): string {
-  const fromTg = sanitizeTombstoneSource(record?.tgMessageText)
-  if (fromTg) {
-    return fromTg
+function buildStrikeText(source: string, placeholder: string): RecallTgInputText {
+  const text = `${source} ${placeholder}`
+  return {
+    text,
+    entities: [{ _: 'messageEntityStrike', offset: 0, length: source.length }],
   }
-  return sanitizeTombstoneSource(record?.brief)
 }
 
-/** `~~原文~~ 此消息已删除`，TG 用 HTML 的 `<del>` 表示删除线 */
-function buildTombstoneHtml(source: string, options: RecallTombstoneOptions): string {
-  const quoted = truncateTombstoneSource(source, options.quoteLimit)
-  const placeholder = escapeTgHtml(options.placeholder)
-  return quoted ? `<del>${escapeTgHtml(quoted)}</del> ${placeholder}` : placeholder
+const MEDIA_KIND_LABELS: Record<string, string> = {
+  photo: '图片',
+  video: '视频',
+  audio: '音频',
+  voice: '语音',
+  sticker: '贴纸',
+  document: '文件',
+  location: '位置',
+  contact: '联系人',
+  game: '游戏',
+}
+
+/**
+ * 判断 TG 消息是否带「必须保留」的媒体。
+ *
+ * 链接预览（mtcute 的判别式是 `type: 'webpage'`）只是文字消息的附属，可以安全地改文字，
+ * 不算媒体。其余（photo / video / audio / voice / sticker / document …）一旦用纯文本编辑，
+ * 媒体就没了，所以只能改 caption 或补消息。
+ */
+function describeTgMedia(media: any): { isMedia: boolean, label: string } {
+  if (!media || typeof media !== 'object') {
+    return { isMedia: false, label: '' }
+  }
+
+  const type = String((media as any).type || '')
+  if (!type || type === 'webpage') {
+    return { isMedia: false, label: '' }
+  }
+
+  if (type === 'video' && (media as any).isAnimation === true) {
+    return { isMedia: true, label: '动图' }
+  }
+
+  return { isMedia: true, label: MEDIA_KIND_LABELS[type] ?? '媒体' }
+}
+
+/** 媒体撤回标记：模板里写 `{type}` 才会带上类型，默认文案保持短句 */
+function buildMediaMarker(template: string, label: string): string {
+  if (!template.includes('{type}')) {
+    return template
+  }
+  return template.replace(/\{type\}/g, label || '媒体')
+}
+
+function tgClientCandidates(chat: RecallTgChat): Array<{ label: string, client: RecallTgClientLike }> {
+  const seen = new Set<object>()
+  const candidates: Array<{ label: string, client: RecallTgClientLike }> = []
+
+  const push = (label: string, client: unknown) => {
+    if (!client || typeof client !== 'object' || seen.has(client as object)) {
+      return
+    }
+    seen.add(client as object)
+    candidates.push({ label, client: client as RecallTgClientLike })
+  }
+
+  // TelegramChat 的 `client` 字段在 TS 里是 private，运行期是同一个 mtcute 客户端
+  push('chat.client', chat.client)
+  push('chat.parent.client', chat.parent?.client)
+
+  return candidates
 }
 
 function collectTgEditCandidates(chat: RecallTgChat): Array<{ label: string, owner: object, fn: RecallTgEditFn }> {
@@ -334,45 +423,218 @@ function collectTgEditCandidates(chat: RecallTgChat): Array<{ label: string, own
 
   const push = (label: string, owner: any) => {
     const fn = owner?.editMessage
-    if (typeof fn === 'function') {
+    if (typeof fn === 'function' && !candidates.some(candidate => candidate.owner === owner)) {
       candidates.push({ label, owner, fn })
     }
   }
 
   push('chat.editMessage', chat)
   push('chat.parent.editMessage', chat.parent)
-  push('chat.parent.client.editMessage', chat.parent?.client)
-  push('chat.client.editMessage', chat.client)
+  for (const { label, client } of tgClientCandidates(chat)) {
+    push(`${label}.editMessage`, client)
+  }
 
   return candidates
 }
 
+type RecallTgEditResult = {
+  ok: boolean
+  via?: string
+  error?: unknown
+}
+
 /**
  * 把 TG 消息原地编辑成留痕。插件契约里没有编辑 API，因此按运行时对象图依次探测
- * （TelegramChat → Telegram 客户端 → mtcute TelegramClient），第一个存在的方法生效。
+ * （TelegramChat → Telegram 客户端 → mtcute TelegramClient），第一个成功的方法生效。
+ *
+ * 失败原因必须回传：旧实现只打 debug，失败后静默改成删除，线上就表现为「消息凭空消失」。
  */
-async function editTgMessageToTombstone(
+async function editTgMessage(
   ctx: PluginContext,
   chat: RecallTgChat,
   payload: RecallTgEditPayload,
-): Promise<boolean> {
+): Promise<RecallTgEditResult> {
   const candidates = collectTgEditCandidates(chat)
   if (!candidates.length) {
-    ctx.logger.debug('No TG edit API available on chat object, tombstone will fall back to deletion')
-    return false
+    ctx.logger.warn('No TG edit API available on chat object, cannot tombstone in place')
+    return { ok: false }
   }
+
+  let lastError: unknown
+  let lastVia: string | undefined
 
   for (const candidate of candidates) {
     try {
       await candidate.fn.call(candidate.owner, payload)
-      ctx.logger.info(`TG message ${payload.message} tombstoned via ${candidate.label}`)
-      return true
+      return { ok: true, via: candidate.label }
     }
     catch (error) {
-      ctx.logger.debug({ error, via: candidate.label }, 'TG tombstone edit attempt failed')
+      lastError = error
+      lastVia = candidate.label
+      ctx.logger.warn(
+        { error, via: candidate.label, messageId: payload.message },
+        'TG tombstone edit attempt failed',
+      )
     }
   }
 
+  return { ok: false, via: lastVia, error: lastError }
+}
+
+type RecallTgSnapshot = {
+  /** 消息是否还在（`getMessages` 返回 null 表示已被删除） */
+  exists: boolean
+  /** 是否带必须保留的媒体 */
+  isMedia: boolean
+  /** 媒体类型中文名（图片 / 视频 / 文件 …） */
+  mediaLabel: string
+  /** 原文字（媒体消息里就是 caption），来自 TG 而不是数据库里的 50 字摘要 */
+  text: string
+  senderId?: string
+}
+
+/**
+ * 读取 TG 侧真实消息，作为「文本还是媒体」「原文是什么」的唯一权威来源。
+ *
+ * 不能靠数据库：`MessageMapper.insertMessage` 的 INSERT 列里根本没有 `tgMessageText`
+ * （main/src/features/runtime/features/forward/services/MessageMapper.ts:51-82），
+ * QQ→TG 的映射行里这一列永远是 NULL，只能拿到 50 字截断的 `brief`
+ * （图片消息的 brief 是 `[图片]`，见 forward/utils/render.ts）。
+ *
+ * 返回 `undefined` 表示「探测不到」（没有可用的读取 API），调用方按降级路径处理。
+ */
+async function fetchTgSnapshot(
+  ctx: PluginContext,
+  chat: RecallTgChat,
+  tgChatId: bigint,
+  tgMsgId: bigint,
+): Promise<RecallTgSnapshot | undefined> {
+  const clients = tgClientCandidates(chat).filter(({ client }) => typeof client.getMessages === 'function')
+  if (!clients.length) {
+    return undefined
+  }
+
+  const chatIdNumber = Number(tgChatId)
+  const msgIdNumber = Number(tgMsgId)
+
+  for (const { label, client } of clients) {
+    try {
+      const result = await client.getMessages!(chatIdNumber, msgIdNumber)
+      const list = Array.isArray(result) ? result : [result]
+      const message = list.find((item: any) => item && Number(item.id) === msgIdNumber)
+
+      if (!message) {
+        ctx.logger.warn(
+          { via: label, tgChatId: String(tgChatId), tgMsgId: String(tgMsgId) },
+          'TG message not found while reading recall snapshot (may already be deleted)',
+        )
+        return { exists: false, isMedia: false, mediaLabel: '', text: '' }
+      }
+
+      const media = describeTgMedia((message as any).media)
+      const text = typeof (message as any).text === 'string' ? (message as any).text : ''
+      const senderId = (message as any).sender?.id
+
+      return {
+        exists: true,
+        isMedia: media.isMedia,
+        mediaLabel: media.label,
+        text,
+        senderId: senderId === undefined || senderId === null ? undefined : String(senderId),
+      }
+    }
+    catch (error) {
+      ctx.logger.warn({ error, via: label }, 'Failed to read TG message for recall snapshot')
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * TG 只允许编辑自己发的消息。这里能拿到自身 id 就校验一次，
+ * 不匹配时不必浪费一次必然失败的编辑请求，直接走补消息路径。
+ */
+function isForeignTgMessage(tgBot: RecallTgBot, snapshot: RecallTgSnapshot | undefined): boolean {
+  const meId = tgBot.me?.id
+  if (meId === undefined || meId === null || !snapshot?.senderId) {
+    return false
+  }
+  return String(meId) !== snapshot.senderId
+}
+
+/**
+ * 兜底留痕：回复原消息补一条提示。
+ *
+ * 编辑失败（消息太旧、不是我们发的、权限不足）或者拿不到原文时，**绝不删除**——
+ * 删掉就回到了「用户什么都没看到」的老问题。回复失败再退化成一条普通消息。
+ */
+async function sendTgNotice(
+  ctx: PluginContext,
+  chat: RecallTgChat,
+  tgChatId: bigint,
+  tgMsgId: bigint,
+  text: string,
+): Promise<boolean> {
+  const chatIdNumber = Number(tgChatId)
+  const msgIdNumber = Number(tgMsgId)
+
+  const attempts: Array<{ label: string, run: () => Promise<unknown> }> = []
+
+  if (typeof chat.sendMessage === 'function') {
+    attempts.push({
+      label: 'chat.sendMessage(replyTo)',
+      run: async () => await chat.sendMessage!(text, { replyTo: msgIdNumber }),
+    })
+    attempts.push({
+      label: 'chat.sendMessage',
+      run: async () => await chat.sendMessage!(text),
+    })
+  }
+
+  for (const { label, client } of tgClientCandidates(chat)) {
+    if (typeof client.sendText !== 'function') {
+      continue
+    }
+    attempts.push({
+      label: `${label}.sendText(replyTo)`,
+      run: async () => await client.sendText!(chatIdNumber, text, { replyTo: msgIdNumber }),
+    })
+    attempts.push({
+      label: `${label}.sendText`,
+      run: async () => await client.sendText!(chatIdNumber, text),
+    })
+  }
+
+  if (!attempts.length) {
+    ctx.logger.error(
+      { tgChatId: String(tgChatId), tgMsgId: String(tgMsgId) },
+      'No TG send API available, recall notice could not be delivered',
+    )
+    return false
+  }
+
+  for (const attempt of attempts) {
+    try {
+      await attempt.run()
+      ctx.logger.info(
+        { via: attempt.label, tgChatId: String(tgChatId), tgMsgId: String(tgMsgId) },
+        'Recall notice posted to TG',
+      )
+      return true
+    }
+    catch (error) {
+      ctx.logger.warn(
+        { error, via: attempt.label, tgChatId: String(tgChatId), tgMsgId: String(tgMsgId) },
+        'Failed to post recall notice, trying next transport',
+      )
+    }
+  }
+
+  ctx.logger.error(
+    { tgChatId: String(tgChatId), tgMsgId: String(tgMsgId) },
+    'Recall notice could not be delivered through any transport',
+  )
   return false
 }
 
@@ -406,34 +668,123 @@ type RecallMessageRecord = {
   brief?: string | null
 }
 
+/**
+ * QQ 撤回 → TG 留痕主流程。
+ *
+ * 优先级（任何一步都保证用户「看得见」）：
+ * 1. 媒体消息 → 改 caption（保留媒体 + 追加标记），失败则回复补提示；
+ * 2. 文字消息 → 整段划线编辑，失败则回复补提示；
+ * 3. 拿不到原文（读取失败、只有 50 字截断的 brief）→ 只补提示，**不动原消息**。
+ *
+ * 只有显式 `recallTombstone: false` 才走整条删除。
+ */
 async function handleQqRecallToTg(
   ctx: PluginContext,
   tgBot: RecallTgBot,
   record: RecallMessageRecord,
   tombstone: RecallTombstoneOptions,
-): Promise<void> {
-  if (tombstone.enabled) {
-    const chat = await tgBot.getChat?.(Number(record.tgChatId)) as RecallTgChat | undefined
-    if (chat) {
-      const html = buildTombstoneHtml(pickTombstoneSource(record), tombstone)
-      const tombstoned = await editTgMessageToTombstone(ctx, chat, {
-        chatId: Number(record.tgChatId),
-        message: Number(record.tgMsgId),
-        text: html,
-        parseMode: 'html',
-      })
-
-      if (tombstoned) {
-        return
-      }
-      ctx.logger.warn(`TG message ${record.tgMsgId} could not be edited, falling back to deletion`)
-      await deleteTgMessage(ctx, tgBot, record.tgChatId, record.tgMsgId, chat)
-      return
-    }
-    ctx.logger.warn(`Telegram chat ${record.tgChatId} unavailable, falling back to deletion`)
+): Promise<RecallOutcome> {
+  const logContext = {
+    tgChatId: String(record.tgChatId),
+    tgMsgId: String(record.tgMsgId),
+    instanceMessageId: record.id,
   }
 
-  await deleteTgMessage(ctx, tgBot, record.tgChatId, record.tgMsgId)
+  if (!tombstone.enabled) {
+    ctx.logger.info({ ...logContext, action: 'deleted' }, 'recallTombstone disabled, deleting the TG message')
+    const deleted = await deleteTgMessage(ctx, tgBot, record.tgChatId, record.tgMsgId)
+    return deleted
+      ? { action: 'deleted', reason: 'disabled' }
+      : { action: 'untouched', reason: 'disabled' }
+  }
+
+  const chat = await tgBot.getChat?.(Number(record.tgChatId)) as RecallTgChat | undefined
+  if (!chat) {
+    // 拿不到 chat 就什么也做不了；此时删除等于把内容抹掉，所以保持原样。
+    ctx.logger.warn({ ...logContext }, 'TG chat unavailable, leaving the recalled message untouched')
+    return { action: 'untouched', reason: 'chat-unavailable' }
+  }
+
+  const snapshot = await fetchTgSnapshot(ctx, chat, record.tgChatId, record.tgMsgId)
+  const foreign = isForeignTgMessage(tgBot, snapshot)
+
+  if (snapshot?.isMedia) {
+    const marker = buildMediaMarker(tombstone.mediaMarker, snapshot.mediaLabel)
+    const caption = sanitizeSourceText(snapshot.text)
+    const nextCaption = caption ? `${caption}\n\n${marker}` : marker
+
+    ctx.logger.info(
+      { ...logContext, media: snapshot.mediaLabel, hasCaption: Boolean(caption), foreignSender: foreign },
+      'Recalled TG message is a media message, editing caption only',
+    )
+
+    if (!foreign) {
+      const result = await editTgMessage(ctx, chat, {
+        chatId: Number(record.tgChatId),
+        message: Number(record.tgMsgId),
+        text: nextCaption,
+      })
+      if (result.ok) {
+        ctx.logger.info({ ...logContext, action: 'media-caption', via: result.via }, 'Media recall marked on caption')
+        return { action: 'media-marked', via: result.via }
+      }
+      ctx.logger.warn(
+        { ...logContext, via: result.via, error: result.error },
+        'Caption edit failed, falling back to a notice message (media is kept)',
+      )
+    }
+
+    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, marker)
+    if (posted) {
+      ctx.logger.info({ ...logContext, action: 'media-notice' }, 'Media recall reported through a notice message')
+      return { action: 'notice', reason: foreign ? 'foreign-sender' : 'edit-failed' }
+    }
+    return { action: 'untouched', reason: 'notice-failed' }
+  }
+
+  // 文字消息：优先用 TG 上读到的完整原文；读不到时退回映射行里的 `tgMessageText`
+  // （QQ→TG 的写入路径目前不写这一列，所以线上通常只能读到 TG 上的原文）。
+  const source = sanitizeSourceText(snapshot?.text) || sanitizeSourceText(record.tgMessageText)
+
+  if (source && !foreign) {
+    const result = await editTgMessage(ctx, chat, {
+      chatId: Number(record.tgChatId),
+      message: Number(record.tgMsgId),
+      text: buildStrikeText(source, tombstone.placeholder),
+    })
+    if (result.ok) {
+      ctx.logger.info({ ...logContext, action: 'tombstone', via: result.via }, 'Text recall tombstoned with strikethrough')
+      return { action: 'tombstoned', via: result.via }
+    }
+    ctx.logger.warn(
+      { ...logContext, via: result.via, error: result.error },
+      'Tombstone edit failed, falling back to a notice message',
+    )
+
+    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice)
+    if (posted) {
+      ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
+      return { action: 'notice', via: result.via, reason: 'edit-failed', error: result.error }
+    }
+    return { action: 'untouched', via: result.via, reason: 'notice-failed', error: result.error }
+  }
+
+  if (!source) {
+    ctx.logger.warn(
+      { ...logContext, hasSnapshotText: Boolean(snapshot?.text), hasStoredText: Boolean(record.tgMessageText) },
+      'No full original text available, keeping the message intact and posting a notice',
+    )
+  }
+  else {
+    ctx.logger.warn({ ...logContext }, 'Recalled TG message was not sent by us, skipping edit')
+  }
+
+  const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice)
+  if (posted) {
+    ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
+    return { action: 'notice', reason: source ? 'foreign-sender' : 'no-content' }
+  }
+  return { action: 'untouched', reason: 'notice-failed' }
 }
 
 function createInstanceRecallBinding(
@@ -461,20 +812,52 @@ function createInstanceRecallBinding(
 
   const tombstone = resolveRecallTombstone(rawConfig, instance)
 
+  /**
+   * QQ→TG 的幂等闸：同一条 QQ 消息的重复 recall（客户端重连补发、QQ 侧重试）
+   * 只处理一次；DB 上的 `ignoreDelete` 是第二道闸（跨进程重启后仍然有效）。
+   * 处理抛异常时把 key 放回去，允许后续重复事件重试。
+   */
+  const handledQqRecalls = new Set<string>()
+  const HANDLED_QQ_RECALL_LIMIT = 4096
+
+  const rememberQqRecall = (key: string): boolean => {
+    if (handledQqRecalls.has(key)) {
+      return false
+    }
+    handledQqRecalls.add(key)
+    if (handledQqRecalls.size > HANDLED_QQ_RECALL_LIMIT) {
+      const oldest = handledQqRecalls.values().next().value
+      if (oldest !== undefined) {
+        handledQqRecalls.delete(oldest)
+      }
+    }
+    return true
+  }
+
   const handleQQRecall = async (event: RecallEvent) => {
+    const qqChatType = recallEventChatType(event)
+    const dedupeKey = `${instance.id}:${qqChatType}:${String(event.chatId)}:${String(event.messageId)}`
+
     try {
       if (!hasConfiguredWorkMode(instance)) {
         return
       }
 
-      ctx.logger.info(`QQ message recalled: ${event.messageId}`)
+      ctx.logger.info(
+        { instanceId: instance.id, qqMessageId: String(event.messageId), qqChatId: String(event.chatId), qqChatType },
+        'QQ recall received',
+      )
 
       if (!env.ENABLE_AUTO_RECALL) {
-        ctx.logger.debug('Auto recall is disabled, skipping TG message deletion')
+        ctx.logger.info({ instanceId: instance.id }, 'Auto recall is disabled, recall event ignored')
         return
       }
 
-      const qqChatType = recallEventChatType(event)
+      if (!rememberQqRecall(dedupeKey)) {
+        ctx.logger.info({ instanceId: instance.id, qqMessageId: String(event.messageId) }, 'Duplicate QQ recall event, skipping')
+        return
+      }
+
       const dbEntry = await db.query.message.findFirst({
         where: and(
           eq(schema.message.instanceId, instance.id),
@@ -485,24 +868,52 @@ function createInstanceRecallBinding(
       })
 
       if (!dbEntry) {
-        ctx.logger.debug(`No corresponding TG message found for QQ message: ${event.messageId}`)
+        ctx.logger.info(
+          { instanceId: instance.id, qqMessageId: String(event.messageId), qqChatId: String(event.chatId), qqChatType },
+          'QQ recall has no TG mapping, nothing to mark',
+        )
         return
       }
+
+      ctx.logger.info(
+        {
+          instanceId: instance.id,
+          instanceMessageId: dbEntry.id,
+          tgChatId: String(dbEntry.tgChatId),
+          tgMsgId: String(dbEntry.tgMsgId),
+        },
+        'QQ recall mapping resolved',
+      )
 
       // 已经处理过一次（例如 TG 删除 → QQ 撤回 → QQ 撤回回执），避免重复留痕/重复删除
       if ((dbEntry as any).ignoreDelete) {
-        ctx.logger.debug(`TG message ${dbEntry.tgMsgId} already handled, skipping`)
+        ctx.logger.info({ instanceId: instance.id, tgMsgId: String(dbEntry.tgMsgId) }, 'TG message already handled, skipping')
         return
       }
 
-      await handleQqRecallToTg(ctx, tgBot, dbEntry as unknown as RecallMessageRecord, tombstone)
+      const outcome = await handleQqRecallToTg(ctx, tgBot, dbEntry as unknown as RecallMessageRecord, tombstone)
+
+      ctx.logger.info(
+        {
+          instanceId: instance.id,
+          instanceMessageId: dbEntry.id,
+          tgChatId: String(dbEntry.tgChatId),
+          tgMsgId: String(dbEntry.tgMsgId),
+          action: outcome.action,
+          via: outcome.via,
+          reason: outcome.reason,
+          error: outcome.error,
+        },
+        'QQ recall handled',
+      )
 
       await db.update(schema.message)
         .set({ ignoreDelete: true })
         .where(eq(schema.message.id, dbEntry.id))
     }
     catch (error) {
-      ctx.logger.error(error, 'Failed to handle QQ recall:')
+      handledQqRecalls.delete(dedupeKey)
+      ctx.logger.error({ instanceId: instance.id, error }, 'Failed to handle QQ recall:')
     }
   }
 
@@ -643,7 +1054,12 @@ function createInstanceRecallBinding(
   tgBot.addDeletedMessageEventHandler(handleTGDelete)
 
   ctx.logger.info(
-    { instanceId: instance.id, recallTombstone: tombstone.enabled },
+    {
+      instanceId: instance.id,
+      recallTombstone: tombstone.enabled,
+      mediaMarker: tombstone.mediaMarker,
+      fallbackNotice: tombstone.fallbackNotice,
+    },
     'Recall plugin attached',
   )
 
@@ -659,9 +1075,9 @@ function createInstanceRecallBinding(
 const plugin = definePlugin({
   id: 'recall',
   name: 'Recall Plugin',
-  version: '2.2.0',
+  version: '2.3.0',
   author: 'NapGram Team',
-  description: 'Synchronizes QQ and Telegram message recalls, leaving a tombstone on the Telegram side',
+  description: 'Synchronizes QQ and Telegram message recalls, leaving a visible mark on the Telegram side',
 
   defaultConfig: DEFAULT_RECALL_CONFIG,
 
