@@ -780,6 +780,45 @@ export class CommandsFeature {
     // QQ 交互命令由交互插件提供
 
     logger.debug(`Registered ${this.registry.getUniqueCommandCount()} commands (${this.registry.getAll().size} including aliases)`)
+
+    void this.syncBotCommands()
+  }
+
+  /**
+   * Publish the command list to Telegram so the client menu shows the commands.
+   * Telegram never discovers them on its own, which left the menu empty or stale
+   * after every restart.
+   */
+  private async syncBotCommands(): Promise<void> {
+    try {
+      const client = (this.tgBot as any)?.client
+      if (!client || typeof client.setMyCommands !== 'function')
+        return
+      if ((this.tgBot as any)?.me?.isBot !== true)
+        return
+
+      const seen = new Set<string>()
+      const commands: any[] = []
+      for (const command of new Set(this.registry.getAll().values())) {
+        const name = String(command.name || '').toLowerCase().replace(/[^a-z0-9_]/g, '')
+        if (!name || name.length > 32 || seen.has(name))
+          continue
+        seen.add(name)
+        commands.push({
+          _: 'botCommand',
+          command: name,
+          description: String(command.description || command.name).slice(0, 256) || name,
+        })
+      }
+      if (commands.length === 0)
+        return
+
+      await client.setMyCommands({ commands })
+      logger.info({ count: commands.length }, 'Published bot commands to Telegram')
+    }
+    catch (error) {
+      logger.warn({ error }, 'Failed to publish bot commands to Telegram')
+    }
   }
 
   /**
