@@ -1,5 +1,6 @@
 import type { ForwardMap, Instance, IQQClient } from '../../../runtime-types.js'
 import type { TypedForwardPair } from '../../commands/utils/ForwardPairChatType.js'
+import { db, sql } from '@napgram/db-kit'
 import { hashWithRuntime } from '@napgram/runtime-kit'
 import { getLogger } from '../../../capabilities/logging.js'
 
@@ -151,15 +152,51 @@ export class PersonalSyncService {
       if (avatarBuffer.length) {
         const hash = hashWithRuntime('md5', avatarBuffer, 'hex') as string
         const cacheKey = String(pair.id)
-        if (this.avatarHashCache.get(cacheKey) !== hash) {
+        // The hash lives in AvatarCache so a restart does not re-upload every
+        // avatar: an in-memory map alone loses the state on every boot.
+        let prevHash = this.avatarHashCache.get(cacheKey)
+        if (prevHash === undefined)
+          prevHash = (await this.readAvatarHash(pair.id)) ?? undefined
+        if (prevHash !== hash) {
           await tgChat.setProfilePhoto(avatarBuffer)
           this.avatarHashCache.set(cacheKey, hash)
+          await this.writeAvatarHash(pair.id, hash)
           logger.info(`Updated TG photo from QQ avatar for pair ${pair.id}`)
         }
       }
     }
     catch (err) {
       logger.debug({ err, pairId: pair.id }, 'Failed to sync avatar photo')
+    }
+  }
+
+  private async readAvatarHash(pairId: number): Promise<string | null> {
+    try {
+      const res = await db.execute(sql`
+        SELECT encode("hash", 'escape') AS hash
+        FROM "AvatarCache"
+        WHERE "forwardPairId" = ${pairId}
+        LIMIT 1
+      `)
+      const rows = (Array.isArray(res) ? res : ((res as any)?.rows ?? [])) as Array<{ hash?: string }>
+      return rows[0]?.hash ?? null
+    }
+    catch (err) {
+      logger.debug({ err, pairId }, 'Failed to read cached avatar hash')
+      return null
+    }
+  }
+
+  private async writeAvatarHash(pairId: number, hash: string): Promise<void> {
+    try {
+      await db.execute(sql`
+        INSERT INTO "AvatarCache" ("forwardPairId", "hash")
+        VALUES (${pairId}, convert_to(${hash}, 'UTF8'))
+        ON CONFLICT ("forwardPairId") DO UPDATE SET "hash" = EXCLUDED."hash"
+      `)
+    }
+    catch (err) {
+      logger.warn({ err, pairId }, 'Failed to persist avatar hash')
     }
   }
 }
