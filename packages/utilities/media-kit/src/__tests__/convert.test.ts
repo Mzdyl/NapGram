@@ -1,5 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 
+// 与 src/convert.ts 的 GIF_MAX_FILTER 保持一致（ffmpeg filter 里的逗号需要转义）
+const GIF_MAX_FILTER = 'fps=12,scale=min(320\\,iw):-2:flags=lanczos'
+
 const bytes = (value: string) => new TextEncoder().encode(value)
 
 let convert: typeof import('../convert.js').default
@@ -176,7 +179,7 @@ describe('convert', () => {
 
     expect(result).toBe('/cache/video.gif')
     expect(fileIOMocks.write).toHaveBeenCalledWith('/tmp/video', expect.any(Uint8Array))
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video', '/cache/video.gif', 'gif', 'libvpx-vp9')
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video', '/cache/video.gif', 'gif', 'libvpx-vp9', GIF_MAX_FILTER)
     expect(cleanup).toHaveBeenCalled()
   })
 
@@ -187,8 +190,51 @@ describe('convert', () => {
     const result = await convert.video2gif('video-default', async () => bytes('webm'), false)
 
     expect(result).toBe('/cache/video-default.gif')
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video-default', '/cache/video-default.gif', 'gif', undefined)
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video-default', '/cache/video-default.gif', 'gif', undefined, GIF_MAX_FILTER)
     expect(cleanup).toHaveBeenCalled()
+  })
+
+  it('retries with a smaller filter when the gif exceeds the byte budget', async () => {
+    const cleanup = mock().mockResolvedValue(undefined)
+    tempMocks.file.mockResolvedValue({ path: '/tmp/video-budget', cleanup })
+    // 第一档产出 9 MB（超过 1.5 MB 预算），第二档落到 700 KB
+    fileIOMocks.stat
+      .mockResolvedValueOnce({ size: 9_000_000 } as any)
+      .mockResolvedValueOnce({ size: 700_000 } as any)
+
+    const result = await convert.video2gif('video-budget', async () => bytes('webm'), false)
+
+    expect(result).toBe('/cache/video-budget.gif')
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledTimes(2)
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenNthCalledWith(1, '/tmp/video-budget', '/cache/video-budget.gif', 'gif', undefined, GIF_MAX_FILTER)
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenNthCalledWith(2, '/tmp/video-budget', '/cache/video-budget.gif', 'gif', undefined, 'fps=10,scale=min(240\\,iw):-2:flags=lanczos')
+
+    fileIOMocks.stat.mockResolvedValue({ size: 10 } as any)
+  })
+
+  it('reports an already converted gif without running ffmpeg', async () => {
+    fileIOMocks.exists.mockResolvedValueOnce(true)
+
+    await expect(convert.cachedGifPath('hit')).resolves.toBe('/cache/hit.gif')
+    expect(ffmpegMocks.convertWithFfmpeg).not.toHaveBeenCalled()
+  })
+
+  it('returns undefined when the gif is not cached yet', async () => {
+    await expect(convert.cachedGifPath('miss')).resolves.toBeUndefined()
+  })
+
+  it('runs one ffmpeg for concurrent conversions of the same key', async () => {    const cleanup = mock().mockResolvedValue(undefined)
+    tempMocks.file.mockResolvedValue({ path: '/tmp/video-dup', cleanup })
+
+    const source = async () => bytes('webm')
+    const [first, second] = await Promise.all([
+      convert.video2gif('video-dup', source, false),
+      convert.video2gif('video-dup', source, false),
+    ])
+
+    expect(first).toBe('/cache/video-dup.gif')
+    expect(second).toBe('/cache/video-dup.gif')
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledTimes(1)
   })
   it('converts TGS buffer to gif and cleans up temp file', async () => {
     spyOn(Date, 'now').mockReturnValue(1700000000000)

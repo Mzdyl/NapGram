@@ -200,6 +200,25 @@ export class ForwardMediaPreparer {
   }
 
   /**
+   * 动图缓存的 key：用 TG 侧的稳定 fileId / uniqueFileId，重复转发只转一次。
+   * 拿不到稳定 id 就退化成一次性 key —— 每次重转，但结果不会错。
+   * mtcute 的 Video 上这些是 getter（算错会抛），别让「取 id」把动图整条送进降级链。
+   */
+  private gifCacheKey(raw: any): string | undefined {
+    let stableId: unknown
+    try {
+      stableId = raw?.fileId ?? raw?.uniqueFileId ?? raw?.fileUniqueId ?? raw?.id ?? raw?.file?.id
+    }
+    catch (err) {
+      this.logger.debug(err, '[gif] failed to read a stable file id, falling back to a one-shot cache key')
+      return undefined
+    }
+    return stableId !== undefined && stableId !== null && String(stableId).length > 0
+      ? `tg-gif-${String(stableId)}`
+      : undefined
+  }
+
+  /**
    * TG 动图 → 真 .gif，并写回 content.data.file / isGif。
    * 任一步失败都不整条丢弃：先退「内联视频」，再退文本提示（契约「失败降级」）。
    */
@@ -208,40 +227,78 @@ export class ForwardMediaPreparer {
     const declaredMime = typeof data.mimeType === 'string' ? data.mimeType : ''
     const raw = data.file
     let sourceBuffer: Uint8Array | undefined
+    // 分段计时：TG 下载 / ffmpeg / 之后的 QQ 上传是三段独立耗时，日志里没有分界就只能靠猜。
+    const startedAt = Date.now()
+    let downloadMs = 0
+    let convertMs = 0
 
     try {
-      sourceBuffer = await this.loadAnimationSource(content)
-
       let sourceMime = declaredMime
-      try {
-        const probe = await fileTypeFromBuffer(sourceBuffer)
-        if (probe?.mime)
-          sourceMime = probe.mime
-      }
-      catch (err) {
-        this.logger.debug(err, '[gif] source type detection failed, trusting declared mime')
+      let gifBytes: Uint8Array | undefined
+      let gifPath: string | undefined
+      let gifSize = 0
+
+      // 缓存优先：原实现在「下载完源之后」才查缓存，命中缓存也照样要把整个 mp4 拉一遍。
+      // 同一条动图第二次转发这里应该 0 下载、0 转码，只等一次 send_msg 的上传。
+      const cacheKey = raw instanceof Uint8Array ? undefined : this.gifCacheKey(raw)
+      if (cacheKey)
+        gifPath = await convert.cachedGifPath(cacheKey)
+
+      if (gifPath) {
+        try {
+          gifSize = (await this.fileIO.stat(gifPath)).size
+        }
+        catch (err) {
+          this.logger.debug(err, `[gif] cache hit but stat failed: ${gifPath}`)
+          gifPath = undefined
+        }
+        if (gifPath)
+          this.logger.info(`[gif] cache hit (${gifSize} bytes, 0 download / 0 ffmpeg): ${gifPath}`)
       }
 
-      let gifBytes: Uint8Array
-      let gifPath: string | undefined
-      if (sourceMime === 'image/gif') {
-        // 已经是 gif 字节，没必要再过一遍 ffmpeg
-        this.logger.debug('[gif] source is already image/gif, skipping ffmpeg')
-        gifBytes = sourceBuffer
-      }
-      else {
-        // key 用 tg 的稳定 id → 同一条动图重复转发只转码一次；
-        // 拿不到就退化成一次性 key（每次重转，但结果不会错）。
-        const cacheKey = `tg-gif-${raw?.fileId ?? raw?.uniqueFileId ?? raw?.file?.id ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
-        gifPath = await convert.video2gif(
-          cacheKey,
-          async () => sourceBuffer as Uint8Array,
-          sourceMime === 'video/webm',
-        )
-        gifBytes = new Uint8Array(await this.fileIO.readBytes(gifPath))
-        if (gifBytes.length === 0)
-          throw new Error(`video2gif produced empty output: ${gifPath}`)
-        this.logger.debug(`[gif] video2gif produced ${gifBytes.length} bytes at ${gifPath}`)
+      if (!gifPath) {
+        sourceBuffer = await this.loadAnimationSource(content)
+        downloadMs = Date.now() - startedAt
+
+        try {
+          const probe = await fileTypeFromBuffer(sourceBuffer)
+          if (probe?.mime)
+            sourceMime = probe.mime
+        }
+        catch (err) {
+          this.logger.debug(err, '[gif] source type detection failed, trusting declared mime')
+        }
+
+        if (sourceMime === 'image/gif') {
+          // 已经是 gif 字节，没必要再过一遍 ffmpeg
+          this.logger.debug('[gif] source is already image/gif, skipping ffmpeg')
+          gifBytes = sourceBuffer
+          gifSize = gifBytes.length
+        }
+        else {
+          const convertStartedAt = Date.now()
+          gifPath = await convert.video2gif(
+            cacheKey ?? `tg-gif-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            async () => sourceBuffer as Uint8Array,
+            sourceMime === 'video/webm',
+          )
+          convertMs = Date.now() - convertStartedAt
+
+          // 只需要知道产出了多少字节，不必把几 MB 的 gif 再读回内存一遍
+          try {
+            gifSize = (await this.fileIO.stat(gifPath)).size
+          }
+          catch (err) {
+            this.logger.debug(err, `[gif] stat failed for ${gifPath}`)
+          }
+          if (gifSize === 0)
+            gifBytes = new Uint8Array(await this.fileIO.readBytes(gifPath))
+          if (gifBytes && gifBytes.length === 0)
+            throw new Error(`video2gif produced empty output: ${gifPath}`)
+          this.logger.info(
+            `[gif] video2gif produced ${gifSize || gifBytes?.length || 0} bytes at ${gifPath} (download=${downloadMs}ms convert=${convertMs}ms)`,
+          )
+        }
       }
 
       // Prefer the file convert.video2gif already wrote into the shared NapCat
@@ -256,7 +313,9 @@ export class ForwardMediaPreparer {
       data.file = gifFile
       data.mimeType = 'image/gif'
       data.isGif = true
-      this.logger.info(`[gif] animation -> gif ok (${sourceMime || 'unknown'}): ${String(gifFile)}`)
+      this.logger.info(
+        `[gif] animation -> gif ok (${sourceMime || 'unknown'}, ${gifSize || gifBytes?.length || 0} bytes, ${Date.now() - startedAt}ms): ${String(gifFile)}`,
+      )
     }
     catch (err) {
       this.logger.warn(err, `[gif] animation -> gif failed, degrading (mime=${declaredMime || 'unknown'})`)
