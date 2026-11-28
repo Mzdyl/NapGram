@@ -716,17 +716,25 @@ export class CommandsFeature {
     }
   }
 
-  /** TG 按钮点击入口：只处理 /addgroup 选择器的回调数据，其余数据不插手 */
+  /** TG 按钮点击入口：只处理 /addgroup、/addfriend 选择器的回调数据，其余数据不插手 */
   private async handleTgCallbackQuery(ctx: any): Promise<void> {
     const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
-    if (!dataStr || !dataStr.startsWith(`${ADD_GROUP_CALLBACK_PREFIX}:`))
+    if (!dataStr)
+      return
+
+    const picker = dataStr.startsWith(`${ADD_GROUP_CALLBACK_PREFIX}:`)
+      ? this.getAddGroupPicker()
+      : dataStr.startsWith(`${ADD_FRIEND_CALLBACK_PREFIX}:`)
+        ? this.getAddFriendPicker()
+        : undefined
+    if (!picker)
       return
 
     try {
-      await this.getAddGroupPicker().handleCallback(this.toAddGroupCallbackContext(ctx))
+      await picker.handleCallback(this.toAddGroupCallbackContext(ctx))
     }
     catch (error) {
-      logger.warn(error, '[Commands] /addgroup callback query failed')
+      logger.warn(error, '[Commands] picker callback query failed')
       try {
         await ctx?.answer?.({ text: '❌ 处理失败，请查看日志', alert: true })
       }
@@ -747,6 +755,11 @@ export class CommandsFeature {
     // 群绑定 + 没带群号 + 消息来自 TG → 走按钮选择（Q2TG 式群列表），手输群号仍是兜底
     if (qqChatType === 'group' && !qqRoomId && msg.platform === 'telegram') {
       await this.getAddGroupPicker().start(msg, this.commandContext.extractThreadId(msg, []))
+      return
+    }
+    // 好友绑定 + 没带 QQ 号 + 消息来自 TG → 走按钮选择（好友列表，同一个 picker，chatType=private）
+    if (qqChatType === 'private' && !qqRoomId && msg.platform === 'telegram') {
+      await this.getAddFriendPicker().start(msg, this.commandContext.extractThreadId(msg, []))
       return
     }
     if (!qqRoomId || !/^\d+$/.test(qqRoomId)) {
@@ -1096,7 +1109,7 @@ export class CommandsFeature {
     logger.info('CommandsFeature listening QQ messages for commands')
     this.qqClient.on('message', this.handleQqMessage)
 
-    // 监听 TG 按钮点击（/addgroup 群列表选择器）
+    // 监听 TG 按钮点击（/addgroup 群列表、/addfriend 好友列表选择器）
     this.setupCallbackQueryListener()
   }
 
@@ -1112,7 +1125,7 @@ export class CommandsFeature {
   private setupCallbackQueryListener(): void {
     const dispatcher = (this.tgBot as any)?.dispatcher
     if (!dispatcher || typeof dispatcher.onCallbackQuery !== 'function') {
-      logger.debug('Telegram dispatcher unavailable: /addgroup picker buttons disabled')
+      logger.debug('Telegram dispatcher unavailable: picker buttons disabled')
       return
     }
 
@@ -1120,7 +1133,7 @@ export class CommandsFeature {
       void this.handleTgCallbackQuery(ctx)
     })
     this.callbackQuerySubscribed = true
-    logger.info('CommandsFeature listening Telegram callback queries for /addgroup picker')
+    logger.info('CommandsFeature listening Telegram callback queries for pickers')
   }
 
   /**
