@@ -39,6 +39,9 @@ export class PersonalPairProvisioner {
     if (!this.canProvision())
       return undefined
 
+    if (!this.isAutoProvisionAllowed(String(qqRoomId)))
+      return undefined
+
     const target: ProvisionedQQTarget = {
       qqRoomId: String(qqRoomId),
       qqChatType,
@@ -60,6 +63,30 @@ export class PersonalPairProvisioner {
 
     this.inFlight.set(key, task)
     return task
+  }
+
+  /**
+   * Auto provisioning is opt-out per chat via env vars:
+   *   AUTO_PROVISION_WHITELIST="123,456"  only these ids are provisioned
+   *   AUTO_PROVISION_BLACKLIST="789"      never provision these ids
+   * `*` matches every id; the blacklist wins over the whitelist.
+   */
+  private isAutoProvisionAllowed(qqRoomId: string): boolean {
+    const split = (value: string | undefined) =>
+      String(value || '')
+        .split(',')
+        .map(item => item.trim())
+        .filter(Boolean)
+
+    const blacklist = split(bunEnv.AUTO_PROVISION_BLACKLIST)
+    if (blacklist.includes(qqRoomId) || blacklist.includes('*'))
+      return false
+
+    const whitelist = split(bunEnv.AUTO_PROVISION_WHITELIST)
+    if (whitelist.length > 0 && !whitelist.includes(qqRoomId) && !whitelist.includes('*'))
+      return false
+
+    return true
   }
 
   private canProvision() {
