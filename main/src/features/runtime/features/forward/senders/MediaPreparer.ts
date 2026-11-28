@@ -24,8 +24,13 @@ export class ForwardMediaPreparer {
    * 为 QQ 侧填充媒体字节或 URL，提升兼容性。
    */
   async prepareMediaForQQ(msg: UnifiedMessage) {
+    // MediaFeature is captured as a snapshot when the forward feature is built.
+    // Depending on plugin load order it can be undefined, and bailing out here
+    // left the raw mtcute media object in content.data.file, which NapCat then
+    // rejects with "uri.trim is not a function". Downloading goes through
+    // instance.tgBot anyway, so the feature is not required.
     if (!this.media)
-      return
+      this.logger.debug('MediaFeature unavailable, preparing media without it')
 
     await Promise.all(msg.content.map(async (content) => {
       try {
@@ -131,7 +136,9 @@ export class ForwardMediaPreparer {
         }
         this.logger.debug(`[ensureBufferOrPath] Attempting URL download from: ${content.data.file}`)
         try {
-          const result = await this.media?.downloadMedia(content.data.file)
+          const result = this.media
+            ? await this.media.downloadMedia(content.data.file)
+            : new Uint8Array(await (await fetch(content.data.file)).arrayBuffer())
           this.logger.debug(`[ensureBufferOrPath] URL download result: ${result ? `buffer(${result.length})` : 'undefined'}`)
           return result
         }
