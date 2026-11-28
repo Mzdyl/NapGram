@@ -30,23 +30,45 @@ import { addForwardPairWithChatType, findPairByQQWithChatType, findPairByTGWithC
 
 const logger = getLogger('CommandsFeature')
 
-const QQ_GROUP_ONLY_PLUGIN_COMMANDS = new Set([
-  'ban',
-  'unban',
-  'kick',
-  'card',
-  'mute',
-  'muteall',
-  'unmuteall',
-  'admin',
-  'groupname',
-  'title',
-  'poke',
-  'nick',
-  'honor',
-  'refresh',
-  'refresh_all',
+/**
+ * 确实只对 QQ 群有意义的插件命令 → 好友绑定下拦截时的具体理由。
+ *
+ * 每条都对照过 packages/plugins/features/* 的实现与 QQ 客户端接口
+ * （packages/clients/qq-client/src/interface.ts）：命令最终必须调用
+ * 「带 group_id」的群接口，或依赖群内角色/群名片这类只在群里存在的概念，
+ * 因此 QQ 好友会话里没有对应能力。
+ *
+ * 已移出集合（好友可用的说明）：
+ * - poke：QQ 客户端有私聊戳一戳 sendPoke(user_id) / sendFriendPoke(friend_poke)
+ * - refresh：可改用好友资料 getFriendInfo / get_stranger_info 刷新会话信息
+ * - refresh_all：本身只遍历群绑定（pair.qqChatType !== 'private'），与当前会话是不是好友无关
+ * - like：sendLike(user_id) 对好友同样有效（本来就不在集合里）
+ */
+export const QQ_GROUP_ONLY_PLUGIN_COMMANDS: ReadonlyMap<string, string> = new Map([
+  ['ban', '禁言走群成员接口 banUser(set_group_ban)，好友会话没有群成员可禁言'],
+  ['mute', 'mute 是 ban 的别名，同样走 banUser(set_group_ban)，好友会话没有群成员可禁言'],
+  ['unban', '解禁走群成员接口 unbanUser(set_group_ban 时长归零)，好友会话没有禁言状态可解'],
+  ['kick', '踢人走群成员接口 kickUser(set_group_kick)，好友会话没有可移除的群成员'],
+  ['card', '群名片是群内昵称，走 setGroupCard(set_group_card)，好友没有群名片这个字段'],
+  ['muteall', '全员禁言走 setGroupWholeBan(set_group_whole_ban)，好友会话没有「全员」概念'],
+  ['unmuteall', '关闭全员禁言同样走 setGroupWholeBan(set_group_whole_ban)，好友会话没有「全员」概念'],
+  ['admin', '群管理员身份走 setGroupAdmin(set_group_admin)，好友没有管理员角色'],
+  ['groupname', '改群名走 setGroupName(set_group_name)，好友会话没有群名称'],
+  ['title', '群头衔走 setGroupSpecialTitle(set_group_special_title)，好友没有群头衔'],
+  ['nick', '群名片是群内昵称，走 getGroupMemberInfo/setGroupCard(set_group_card)，好友没有群名片'],
+  ['honor', '群荣誉榜走 getGroupHonorInfo(get_group_honor_info)，好友会话没有荣誉榜单'],
 ])
+
+/**
+ * 生成「好友绑定下该命令不可用」的具体文案；命令不在群专用集合内时返回 null。
+ * 文案必须带上命令名与真实原因，避免笼统的「群相关指令不可用」。
+ */
+export function buildGroupOnlyCommandNotice(commandName: string): string | null {
+  const reason = QQ_GROUP_ONLY_PLUGIN_COMMANDS.get(String(commandName).toLowerCase())
+  if (!reason)
+    return null
+  return `❌ /${commandName} 只对 QQ 群生效，当前是好友绑定（${reason}）`
+}
 
 /**
  * 命令策略下始终放行的命令：恢复通道，避免 off/mention 配置误锁后无法自救。
@@ -801,24 +823,7 @@ export class CommandsFeature {
           logger.debug(`Plugin ${pluginInfo.id}: found ${commands.size} command(s)`)
 
           for (const [, config] of commands) {
-            this.registerCommand({
-              name: config.name,
-              aliases: config.aliases,
-              description: config.description ?? config.name,
-              usage: config.usage,
-              permission: (config as any).permission,
-              adminOnly: config.adminOnly,
-              handler: async (msg, args) => {
-                if (QQ_GROUP_ONLY_PLUGIN_COMMANDS.has(config.name) && await this.isFriendPairCommand(msg)) {
-                  const threadId = this.commandContext.extractThreadId(msg, [])
-                  await this.commandContext.replyTG(msg.chat.id, '❌ 当前绑定是 QQ 好友，QQ 群相关指令不可用', threadId)
-                  return
-                }
-
-                const event = this.convertToMessageEvent(msg, context.logger)
-                await config.handler(event, args)
-              },
-            })
+            this.registerPluginCommand(config, context)
 
             loadedCommands.add(config.name)
             if (config.aliases) {
@@ -842,6 +847,56 @@ export class CommandsFeature {
     }
 
     return loadedCommands
+  }
+
+  /**
+   * 注册一个来自插件的命令。
+   * 群专用命令在好友绑定下会被拦在 handler 之前（见 blockGroupOnlyPluginCommand）。
+   */
+  private registerPluginCommand(
+    config: {
+      name: string
+      aliases?: string[]
+      description?: string
+      usage?: string
+      permission?: Command['permission']
+      adminOnly?: boolean
+      handler: (event: unknown, args: string[]) => void | Promise<void>
+    },
+    context: CommandCapablePluginContext,
+  ) {
+    this.registerCommand({
+      name: config.name,
+      aliases: config.aliases,
+      description: config.description ?? config.name,
+      usage: config.usage,
+      permission: (config as any).permission,
+      adminOnly: config.adminOnly,
+      handler: async (msg, args) => {
+        if (await this.blockGroupOnlyPluginCommand(config.name, msg))
+          return
+
+        const event = this.convertToMessageEvent(msg, context.logger)
+        await config.handler(event, args)
+      },
+    })
+  }
+
+  /**
+   * 好友绑定下拦截「只对群有意义」的插件命令，并给出带命令名与真实原因的提示。
+   * @returns true 表示已拦截并已回复，调用方应直接返回。
+   */
+  private async blockGroupOnlyPluginCommand(commandName: string, msg: UnifiedMessage): Promise<boolean> {
+    const notice = buildGroupOnlyCommandNotice(commandName)
+    if (!notice)
+      return false
+    if (!await this.isFriendPairCommand(msg))
+      return false
+
+    const threadId = this.commandContext.extractThreadId(msg, [])
+    await this.commandContext.replyTG(msg.chat.id, notice, threadId)
+    logger.debug(`[Commands] blocked group-only command /${commandName} in friend pair`)
+    return true
   }
 
   private async isFriendPairCommand(msg: UnifiedMessage): Promise<boolean> {
