@@ -862,6 +862,29 @@ describe('telegramSender', () => {
       expect(privateChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
     })
 
+    it('detects a private chat through the TelegramChat wrapper', async () => {
+      // At runtime `chat` is a TelegramChat whose mtcute Chat sits on `.chat`;
+      // the header/action card must stay suppressed for that shape too.
+      const sender = new TelegramSender(mockInstance)
+      const privateChat: any = {
+        id: 500,
+        chat: { id: 500, type: 'user' },
+        sendMessage: mock().mockResolvedValue({ id: 1 }),
+        client: { sendMedia: mock().mockResolvedValue({ id: 2 }) },
+      }
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'image', data: { file: pngBytes } }],
+      }
+
+      await sender.sendToTelegram(privateChat, msg, {}, undefined, '10')
+
+      const texts = privateChat.sendMessage.mock.calls.map((c: any) => String(c[0]))
+      expect(texts.some(t => t.includes('发来一张图片'))).toBe(false)
+      expect(texts.some(t => t.includes('QQUser'))).toBe(false)
+      expect(privateChat.client.sendMedia).toHaveBeenCalledTimes(1)
+    })
+
     it('keeps header message and media in the same forum topic', async () => {
       const sender = new TelegramSender(mockInstance)
       const msg: any = {

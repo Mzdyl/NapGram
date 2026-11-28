@@ -281,7 +281,13 @@ export class TelegramSender {
       return false
     if (chat.isPrivate === true)
       return true
-    const kind = String(chat.chatType ?? chat.type ?? '').toLowerCase()
+    // `chat` is usually a TelegramChat wrapper: the actual mtcute Chat (and its
+    // type) lives one level down, so a bare `chat.type` check always came back
+    // empty and private chats kept their header and "sent a picture" card.
+    const inner = chat.chat ?? chat.parent?.chat ?? chat
+    const kind = String(
+      chat.chatType ?? chat.type ?? inner?.type ?? inner?.chatType ?? '',
+    ).toLowerCase()
     return kind === 'user' || kind === 'bot' || kind === 'private'
   }
 
