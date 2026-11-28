@@ -121,6 +121,102 @@ export class TelegramMessageHandler {
     return this.sendForwardSegments(pair, node, fallbackMsg)
   }
 
+  /**
+   * R12: 带 prompt 的合并转发。
+   * prompt / summary / source 是 NapCat `send_*_forward_msg` 的**顶层**参数
+   * （napcat-4.5.20: `handleSendMsg` → `handleForwardedNodesPacket(peer, messages, payload.source,
+   * payload.news, payload.summary, payload.prompt)`），NapCatAdapter 的
+   * `sendGroupForwardMsg` 只透传 messages，所以这里优先走 raw callApi。
+   * 拿不到 raw 通道时退回普通合并转发：卡片还在，只是 prompt 变成默认的 `[聊天记录]`。
+   */
+  private async sendSpoilerForward(pair: any, nodes: any[], meta: Record<string, string>): Promise<any | null> {
+    const qqRoomId = String(pair.qqRoomId)
+    const isPrivate = this.getQqChatType(pair) === 'private'
+    const params = isPrivate
+      ? { user_id: qqRoomId, messages: nodes, ...meta }
+      : { group_id: qqRoomId, messages: nodes, ...meta }
+
+    const callApi = (this.qqClient as any).callApi
+    if (typeof callApi === 'function') {
+      try {
+        return await callApi.call(
+          this.qqClient,
+          isPrivate ? 'send_private_forward_msg' : 'send_group_forward_msg',
+          params,
+        )
+      }
+      catch (e) {
+        logger.warn('[Forward][TG->QQ] spoiler card via callApi failed, retrying the plain forward path:', e)
+      }
+    }
+
+    const sendPrivateForwardMessage = (this.qqClient as any).sendPrivateForwardMessage
+    if (isPrivate) {
+      if (typeof sendPrivateForwardMessage === 'function')
+        return sendPrivateForwardMessage.call(this.qqClient, params)
+      return null
+    }
+
+    return this.qqClient.sendGroupForwardMsg(qqRoomId, nodes)
+  }
+
+  /**
+   * R12: TG 遮罩图 → QQ「闪照」。
+   * NapCat 4.5.20 没有出站闪照：OB11 的 image 只认 file/url/path/name/summary/sub_type，
+   * `type:'flash'` 被静默忽略并降级成普通图片（图还在，遮罩没了）。所以照 Q2TG 的做法
+   * （research/q2tg/main/src/client/NapCatClient/entity.ts:10-30）用合并转发 + prompt
+   * `[Spoiler 图片]` 模拟：QQ 端把它渲染成一张「点击查看」的卡片。
+   * 失败一律退回直发普通图片 —— 宁可丢遮罩，不能丢图。
+   */
+  private async sendSpoilerCard(
+    pair: any,
+    unified: UnifiedMessage,
+    spoilerImages: MessageContent[],
+    tgId: string | number = '',
+  ): Promise<any> {
+    const qqRoomId = String(pair.qqRoomId)
+    const name = this.getNicknameMode(pair)[1] === '1' ? unified.sender.name : 'Anonymous'
+    let segments: any[] = []
+    let card: any = { success: false, messageId: '', error: 'spoiler card not attempted' }
+
+    try {
+      segments = await messageConverter.toNapCat({ ...unified, content: spoilerImages } as UnifiedMessage)
+      const nodes = [{
+        type: 'node',
+        data: {
+          name,
+          uin: this.qqClient.uin,
+          content: segments,
+        },
+      }]
+      // 措辞照 Q2TG：prompt 是卡片首行，summary 是副标题，source 是「来源」。
+      card = this.normalizeReceipt(await this.sendSpoilerForward(pair, nodes, {
+        prompt: '[Spoiler 图片]',
+        summary: '点击查看闪照',
+        source: `${name}:`,
+      }))
+      if (card?.success !== false)
+        return card
+      logger.warn(
+        `[Forward][TG->QQ] spoiler card rejected (${card?.error ?? 'unknown'}), falling back to a plain image: tg=${tgId}`,
+      )
+    }
+    catch (e) {
+      logger.warn(`[Forward][TG->QQ] spoiler card failed, falling back to a plain image: tg=${tgId}`, e)
+    }
+
+    if (segments.length === 0)
+      return card
+
+    try {
+      return await this.qqClient.sendMessage(qqRoomId, this.createQqMessage(unified, pair, segments))
+    }
+    catch (e) {
+      logger.warn(`[Forward][TG->QQ] spoiler image fallback failed: tg=${tgId}`, e)
+      return { success: false, messageId: '', error: (e as any)?.message ?? String(e) }
+    }
+  }
+
   /** R3: 上传一个文件到 QQ（群文件 / 好友文件）。返回 false 表示应退回合并转发。 */
   private async uploadFileToQQ(pair: any, content: MessageContent): Promise<boolean> {
     const qqRoomId = String(pair.qqRoomId)
@@ -218,6 +314,27 @@ export class TelegramMessageHandler {
         }
       }
 
+      // R12: TG 遮罩图片先单独发成「闪照」卡片，其余内容照旧走下面的直发路径。
+      let receipt
+      let handledBySpoilerCard = false
+      const spoilerImages = unified.content.filter(
+        c => String(c.type) === 'image' && c.data?.isSpoiler === true,
+      )
+      if (spoilerImages.length > 0) {
+        receipt = await this.sendSpoilerCard(pair, unified, spoilerImages, tgMsg.id)
+        const remaining = unified.content.filter(c => !spoilerImages.includes(c))
+        if (remaining.length === 0) {
+          // 纯图片消息：卡片已经是全部内容，不再重复直发一次普通图。
+          handledBySpoilerCard = true
+        }
+        else {
+          // 混合消息（文本 / 普通图 / 视频 / 文件 …）：遮罩图已经进卡片，
+          // 剩下的内容继续走原路径 —— 普通媒体保留内联预览，遮罩图也不会漏成普通图片。
+          logger.debug(`[Forward][TG->QQ] spoiler card sent separately, ${remaining.length} segment(s) continue on the direct path`)
+          unified.content = remaining
+        }
+      }
+
       // R2: video 不再走合并转发 —— Q2TG 把 video 当「不可链式」元素单独发一条，
       // QQ 端可内联播放；NapGram 的相册路径（MediaGroupHandler.ts:99-101）也早就在
       // 非 node 场景发 video 段，所以这是既有能力而不是新路径。
@@ -232,9 +349,10 @@ export class TelegramMessageHandler {
       const nicknameMode = this.getNicknameMode(pair)
       const showTGToQQNickname = nicknameMode[1] === '1'
 
-      let receipt
-
-      if (hasMedia) {
+      if (handledBySpoilerCard) {
+        // R12: 纯遮罩图消息，卡片已经承载了全部内容（receipt 就是卡片回执）。
+      }
+      else if (hasMedia) {
         // R3: 文件优先走 QQ 群文件 / 好友文件上传（可预览、可下载、长期留在文件列表），
         // 只有上传失败的文件才退回合并转发。Q2TG 的做法见 ForwardService.ts:880-910。
         const fileContents = unified.content.filter(c => ['file'].includes(String(c.type)))

@@ -6,6 +6,7 @@ import type { ForwardMapper } from '../services/MessageMapper.js'
 import type { ReplyResolver } from '../services/ReplyResolver.js'
 import { getEventPublisher } from '../../../capabilities/events.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { resolveQQFlashPlaceholder } from '../utils/flashPlaceholder.js'
 import { findPairByQQWithChatType } from '../../commands/utils/ForwardPairChatType.js'
 
 const logger = getLogger('QQMessageHandler')
@@ -31,6 +32,15 @@ export class QQMessageHandler {
     // Check forward mode (QQ -> TG is index 0)
     if (!this.modeService.isQQToTGEnabled()) {
       return
+    }
+
+    // QQ 闪照占位文本 → get_msg 运行时探测（幂等 + 超时，失败只 warn）。
+    // 拿到图就换成普通图片，拿不到就把文案收敛成 `[闪照]`。
+    try {
+      await resolveQQFlashPlaceholder(msg, this.instance.qqClient)
+    }
+    catch (e) {
+      logger.debug(e, 'flash placeholder probe failed')
     }
 
     try {

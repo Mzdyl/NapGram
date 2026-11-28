@@ -11,18 +11,24 @@ mock.module('@napgram/message-kit', () => ({
       chat: { id: '-100400', type: 'group' },
       content: [{ type: 'text', data: { text: 'hello' } }],
     }),
-    toNapCat: mock().mockResolvedValue([{ type: 'text', data: { text: 'napcat' } }]),
+    // 冒充真实 converter：把 unified content 原样翻成 NapCat 段，
+    // 这样节点内容 / 直发内容的断言才有意义。
+    toNapCat: mock().mockImplementation(async (msg: any) =>
+      (msg?.content ?? []).map((c: any) => ({ type: c.type, data: { ...(c.data ?? {}) } })),
+    ),
   },
 }))
 
+const logMocks = {
+  debug: mock(),
+  info: mock(),
+  warn: mock(),
+  error: mock(),
+  trace: mock(),
+}
+
 mock.module('../../../../capabilities/logging.js', () => ({
-  getLogger: mock(() => ({
-    debug: mock(),
-    info: mock(),
-    warn: mock(),
-    error: mock(),
-    trace: mock(),
-  })),
+  getLogger: mock(() => logMocks),
 }))
 
 const performanceMocks = {
@@ -48,6 +54,8 @@ function makeDeps(overrides: Record<string, any> = {}) {
       uin: '88888',
       sendMessage: mock().mockResolvedValue({ success: true, messageId: '900' }),
       sendGroupForwardMsg: mock().mockResolvedValue({ success: true, messageId: '901' }),
+      // NapCatAdapter 的 raw 通道：闪照卡片的 prompt 只能从这里带出去
+      callApi: mock().mockResolvedValue({ message_id: 902 }),
       ...overrides,
     } as any,
     mediaGroupHandler: { handleMediaGroup: mock().mockResolvedValue(false) },
@@ -98,6 +106,7 @@ describe('telegramMessageHandler', () => {
     performanceMocks.recordMessage.mockClear()
     performanceMocks.recordError.mockClear()
     mapperInstance.saveTgToQqMapping.mockClear()
+    logMocks.warn.mockClear()
   })
 
   it('buffers media group messages without normal forwarding', async () => {
@@ -263,5 +272,129 @@ describe('telegramMessageHandler', () => {
     deps.qqClient.sendMessage.mockRejectedValue(new Error('send boom'))
     await handler.handleTGMessage(makeTgMsg(), makePair())
     expect(performanceMocks.recordError).toHaveBeenCalled()
+  })
+
+  // ── R12: TG 遮罩图 → QQ「闪照」卡片 ──────────────────────────────────────
+
+  function spoilerUnified(content: any[]) {
+    return {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content,
+    } as any
+  }
+
+  it('sends a spoiler image as a merged-forward card with the Q2TG prompt', async () => {
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair(),
+      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
+    )
+
+    // NapCat 没有出站闪照，只有 send_*_forward_msg 的顶层 prompt 能做出「点击查看」卡片
+    expect(deps.qqClient.callApi).toHaveBeenCalledTimes(1)
+    const [method, params] = deps.qqClient.callApi.mock.calls[0]
+    expect(method).toBe('send_group_forward_msg')
+    expect(params.group_id).toBe('20002')
+    expect(params.prompt).toBe('[Spoiler 图片]')
+    expect(params.messages).toHaveLength(1)
+    expect(params.messages[0]).toMatchObject({ type: 'node', data: { uin: '88888', name: 'Anonymous' } })
+    expect(params.messages[0].data.content).toEqual([
+      { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
+    ])
+    // 纯遮罩图消息不再重复直发一张普通图片
+    expect(deps.qqClient.sendMessage).not.toHaveBeenCalled()
+    expect(deps.qqClient.sendGroupForwardMsg).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the plain merged forward when the raw forward API is missing', async () => {
+    delete deps.qqClient.callApi
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair(),
+      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
+    )
+
+    // prompt 丢了，但卡片（节点）还在，图不会丢
+    expect(deps.qqClient.sendGroupForwardMsg).toHaveBeenCalledTimes(1)
+    const nodes = deps.qqClient.sendGroupForwardMsg.mock.calls[0][1]
+    expect(nodes[0].data.content[0]).toMatchObject({ type: 'image' })
+    expect(deps.qqClient.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('carries the prompt through sendPrivateForwardMessage for private chats', async () => {
+    delete deps.qqClient.callApi
+    const sendPrivateForwardMessage = mock().mockResolvedValue({ message_id: 77 })
+    deps.qqClient.sendPrivateForwardMessage = sendPrivateForwardMessage
+
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair({ qqChatType: 'private' }),
+      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
+    )
+
+    expect(sendPrivateForwardMessage).toHaveBeenCalledWith(expect.objectContaining({
+      user_id: '20002',
+      prompt: '[Spoiler 图片]',
+      summary: '点击查看闪照',
+    }))
+  })
+
+  it('degrades a broken spoiler card to a plain image instead of dropping it', async () => {
+    deps.qqClient.callApi.mockRejectedValue(new Error('card boom'))
+    deps.qqClient.sendGroupForwardMsg.mockRejectedValue(new Error('forward boom'))
+
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair(),
+      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
+    )
+
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    expect(deps.qqClient.sendMessage.mock.calls[0][1].content).toEqual([
+      { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
+    ])
+    expect(logMocks.warn).toHaveBeenCalled()
+    expect(
+      logMocks.warn.mock.calls.some((call: any[]) => String(call[0]).includes('spoiler')),
+    ).toBe(true)
+  })
+
+  it('splits a mixed message: spoiler image into the card, the rest stays inline', async () => {
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair(),
+      spoilerUnified([
+        { type: 'text', data: { text: 'caption' } },
+        { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
+      ]),
+    )
+
+    const [method, params] = deps.qqClient.callApi.mock.calls[0]
+    expect(method).toBe('send_group_forward_msg')
+    expect(params.messages[0].data.content).toEqual([
+      { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
+    ])
+    // 文本仍走原来的直发路径，且遮罩图没有被重复发出
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    expect(sent.content.some((seg: any) => seg.data?.text === 'caption')).toBe(true)
+    expect(sent.content.some((seg: any) => seg.type === 'image')).toBe(false)
+  })
+
+  it('leaves plain images on the direct path', async () => {
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair(),
+      spoilerUnified([{ type: 'image', data: { file: 'photo.jpg' } }]),
+    )
+
+    expect(deps.qqClient.callApi).not.toHaveBeenCalled()
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    expect(deps.qqClient.sendMessage.mock.calls[0][1].content).toEqual([
+      { type: 'image', data: { file: 'photo.jpg' } },
+    ])
   })
 })
