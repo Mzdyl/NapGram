@@ -121,7 +121,7 @@ export class TelegramSender {
           break
 
         case 'image':
-        case 'video':
+        case 'video': {
           // Send any pending text first
           if (textParts.length > 0) {
             const { text, params } = this.richHeaderBuilder.applyRichHeader(header + textParts.join(' '), richHeaderUsed ? richHeaderUrl : undefined)
@@ -131,9 +131,49 @@ export class TelegramSender {
             header = ''
           }
 
+          // R5: 闪照不能进 Media Group —— MediaSender.sendMediaGroup 自己组包时不带 spoiler，
+          // 一旦混进批次语义就丢了。先把已攒的媒体发掉，再单独发这一张。
+          if (content.type === 'image' && (content as any).data?.isSpoiler === true) {
+            await flushMediaBatch()
+            lastSent = await this.sendMediaToTG(chat, header, content, replyToMsgId, pair, richHeaderUsed, richHeaderUrl, msg.id) || lastSent
+            richHeaderUsed = false
+            header = ''
+            break
+          }
+
           // Add to media batch
           mediaBatch.push(content)
           break
+        }
+
+        case 'sticker': {
+          // R6: QQ 商城表情（mface）以前落到 default，被 renderContent 变成 "[sticker]" 文本。
+          // 贴纸不能进 Media Group（TG 只允许 photo/video），所以先 flush 再单发。
+          const stickerSrc = (content as any).data?.file || (content as any).data?.url
+          if (!stickerSrc) {
+            // 没有媒体源（NapCat 只给了 emoji/summary）时退回文本，别让整条消息消失
+            if (mediaBatch.length > 0)
+              batchCaption.push(this.contentRenderer(content))
+            else
+              textParts.push(this.contentRenderer(content))
+            break
+          }
+
+          await flushMediaBatch()
+
+          if (textParts.length > 0) {
+            const { text, params } = this.richHeaderBuilder.applyRichHeader(header + textParts.join(' '), richHeaderUsed ? richHeaderUrl : undefined)
+            await chat.sendMessage(text, telegramSend.applyTelegramReplyTo(params, replyTo))
+            textParts = []
+            richHeaderUsed = false
+            header = ''
+          }
+
+          lastSent = await this.sendMediaToTG(chat, header, content, replyToMsgId, pair, richHeaderUsed, richHeaderUrl, msg.id) || lastSent
+          richHeaderUsed = false
+          header = ''
+          break
+        }
 
         case 'audio':
         case 'file':
@@ -283,28 +323,40 @@ export class TelegramSender {
     try {
       let mediaInput: any
 
-      if (content.type === 'image') {
+      if (content.type === 'image' || content.type === 'sticker') {
+        // R6: sticker 与 image 同一条路径——normalizeInputFile → ensureTelegramPhotoCompatible
+        // (webp→png) → isGifMedia 决定 photo / animation。
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'image.jpg')
         let normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'image.jpg')
         if (!normalized)
-          throw new Error('Image source not available')
+          return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Image source not available'))
         normalized = await this.fileNormalizer.ensureTelegramPhotoCompatible(normalized)
         const asGif = this.fileNormalizer.isGifMedia(normalized)
+        // R5: QQ 闪照 → mtcute 的 spoiler。
+        // mtcute 0.32.7 只有 photo / video 支持 spoiler
+        // (highlevel/types/media/input-media/types.d.ts:131-133 / :213-215，
+        //  highlevel/methods/files/normalize-input-media.js:292-313)，animation 上无效，故仅非 gif 时生效。
+        const spoiler = !asGif && (content as any).data.isSpoiler === true
         mediaInput = {
           type: asGif ? 'animation' : 'photo',
           file: normalized.data,
           fileName: normalized.fileName,
+          ...(spoiler ? { spoiler: true } : {}),
         }
+        if (spoiler)
+          this.logger.debug(`[Forward] sending spoiler media to TG for QQ msg ${qqMsgId || ''}`)
       }
       else if (content.type === 'video') {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'video.mp4')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'video.mp4')
         if (!normalized)
-          throw new Error('Video source not available')
+          return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Video source not available'))
         mediaInput = {
           type: 'video',
           file: normalized.data,
           fileName: normalized.fileName,
+          // R5: 防御性——QQ 侧目前没有带 spoiler 的视频，但 mtcute 的 video 支持该字段
+          ...((content as any).data.isSpoiler === true ? { spoiler: true } : {}),
         }
       }
       else if (content.type === 'audio') {
@@ -312,7 +364,7 @@ export class TelegramSender {
           || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file).replace(/\.amr$/, '.ogg') : 'audio.ogg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'audio.ogg')
         if (!normalized)
-          throw new Error('Audio source not available')
+          return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Audio source not available'))
         mediaInput = await this.audioConverter.prepareVoiceMedia(normalized)
       }
       else if (content.type === 'file') {
@@ -368,7 +420,38 @@ export class TelegramSender {
       }
     }
     catch (e) {
-      this.logger.error(e, 'Failed to send media to TG:')
+      // 契约「失败降级」：媒体任一步失败都不许整条丢弃 → 降级成一条文本提示 + logger.warn
+      return await this.sendMediaFailureNotice(chat, content, commonParams, e)
+    }
+    return null
+  }
+
+  /** 媒体降级提示文案（发不出去时用户至少能看到一句说明） */
+  private mediaFailureText(content: MessageContent): string {
+    switch (content.type) {
+      case 'image':
+        return '[图片发送失败]'
+      case 'video':
+        return '[视频发送失败]'
+      case 'audio':
+        return '[语音发送失败]'
+      case 'sticker':
+        return '[表情发送失败]'
+      case 'file':
+        return `[文件不可用] ${(content as any).data?.filename || ''}`.trim()
+      default:
+        return `[${(content as any).type}发送失败]`
+    }
+  }
+
+  private async sendMediaFailureNotice(chat: any, content: MessageContent, params: any, reason: unknown): Promise<null> {
+    const text = this.mediaFailureText(content)
+    this.logger.warn(reason, `[Forward] media send failed (type=${content.type}), degrade to text: ${text}`)
+    try {
+      await chat.sendMessage(text, params)
+    }
+    catch (e) {
+      this.logger.warn(e, 'Failed to send media failure notice:')
     }
     return null
   }

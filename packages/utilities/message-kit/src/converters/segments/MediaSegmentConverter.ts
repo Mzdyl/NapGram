@@ -8,12 +8,16 @@ export class MediaSegmentConverter {
     const httpUrl = (data.url && /^https?:/.test(data.url)) ? data.url : undefined
     const httpFile = (data.file && /^https?:/.test(data.file)) ? data.file : undefined
     const url = httpUrl || httpFile || data.url || data.file
+    // R5: sub_type 非 0 = QQ 的「表情 / 大表情」渲染（NapCat 透传 picSubType），
+    // 与闪照无关：闪照在 NapCat 里是独立的 `flash` 段（见 convertFlash）。
+    const subType = Number.parseInt(String(data.sub_type ?? '0')) || 0
     return {
       type: 'image',
       data: {
         url,
         file: httpUrl || data.file,
-        isSpoiler: data.sub_type && Number.parseInt(data.sub_type) > 0,
+        isSticker: subType > 0,
+        isSpoiler: false,
       },
     }
   }
@@ -103,10 +107,17 @@ export class MediaSegmentConverter {
   }
 
   convertSticker(data: any): MessageContent {
+    // R6: mface 以前落到 TelegramSender 的 default 分支变成 "[sticker]" 文本。
+    // 这里把可用源统一收进 url（url 优先，file 兜底），FileNormalizer.resolveMediaInput
+    // 的通用分支（data.file || data.url）与 normalizeInputFile 都能拿到源。
+    // 故意不再额外写 `file: src`：resolveMediaInput 会优先取 data.file，若 NapCat 给的是
+    // 它容器内的本地路径（/app/.config/QQ/...）就会盖掉可用的 http url。
+    const src = data.url || data.file
     return {
       type: 'sticker',
       data: {
-        url: data.url,
+        url: src,
+        summary: data.summary,
         isAnimated: true,
       },
     }

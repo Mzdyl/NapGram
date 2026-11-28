@@ -13,7 +13,8 @@ describe('mediaSegmentConverter', () => {
         data: {
           url: 'http://example.com/image.jpg',
           file: 'http://example.com/image.jpg',
-          isSpoiler: undefined,
+          isSticker: false,
+          isSpoiler: false,
         },
       })
     })
@@ -26,7 +27,8 @@ describe('mediaSegmentConverter', () => {
         data: {
           url: 'https://example.com/image.png',
           file: 'https://example.com/image.png',
-          isSpoiler: undefined,
+          isSticker: false,
+          isSpoiler: false,
         },
       })
     })
@@ -39,15 +41,26 @@ describe('mediaSegmentConverter', () => {
         data: {
           url: '/local/path/image.jpg',
           file: '/local/path/image.jpg',
-          isSpoiler: undefined,
+          isSticker: false,
+          isSpoiler: false,
         },
       })
     })
 
-    it('should handle sub_type for spoiler', () => {
+    it('should treat sub_type > 0 as sticker, not spoiler', () => {
+      // sub_type 是 QQ picElement.picSubType 的透传值：> 0 = 表情/大表情向渲染。
+      // 闪照在 NapCat 是独立的 flash 段（convertFlash），与 sub_type 无关。
       const data = { url: 'http://test.com', sub_type: '1' }
       const result = converter.convertImage(data)
-      expect(result.data.isSpoiler).toBe(true)
+      expect(result.data.isSticker).toBe(true)
+      expect(result.data.isSpoiler).toBe(false)
+    })
+
+    it('should keep isSticker false when sub_type is 0 or absent', () => {
+      expect(converter.convertImage({ url: 'http://test.com', sub_type: 0 }).data.isSticker).toBe(false)
+      expect(converter.convertImage({ url: 'http://test.com' }).data.isSticker).toBe(false)
+      // 非数字 sub_type 归一化为 0，不误判成表情
+      expect(converter.convertImage({ url: 'http://test.com', sub_type: 'abc' }).data.isSticker).toBe(false)
     })
   })
 

@@ -31,7 +31,9 @@ export class UnifiedConverter extends BaseConverter {
               type: 'image',
               data: {
                 file,
-                sub_type: content.data.isSpoiler ? 7 : 0,
+                // sub_type != 0 means "sticker / large face" on the QQ side; a
+                // spoiler flash photo is a separate `flash` segment, not this.
+                sub_type: (content.data.isSticker || content.data.isGif || content.data.mimeType === 'image/gif') ? 7 : 0,
               },
             })
           }

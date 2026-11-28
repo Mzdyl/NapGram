@@ -28,6 +28,16 @@ export class FileNormalizer {
   constructor(private readonly media?: MediaFeature, private readonly fileIO = runtimeFileIO) { }
 
   /**
+   * HTTP(S) 下载兜底：MediaFeature 是构建期快照，可能整个缺失或未注入。
+   * 缺失时直接 fetch，调用方自行 catch（与 normalizeInputFile 原有写法一致）。
+   */
+  private async downloadHttp(url: string): Promise<Uint8Array> {
+    return this.media
+      ? await this.media.downloadMedia(url)
+      : new Uint8Array(await (await fetch(url)).arrayBuffer())
+  }
+
+  /**
    * Normalize input file from various sources to Uint8Array with metadata
    */
   async normalizeInputFile(src: any, fallbackName: string): Promise<NormalizedFile | undefined> {
@@ -61,9 +71,7 @@ export class FileNormalizer {
           // MediaFeature is injected as a snapshot when the forward feature is
           // built; depending on plugin load order it can be missing, which used
           // to make every remote image fail with "Image source not available".
-          data = this.media
-            ? await this.media.downloadMedia(src)
-            : new Uint8Array(await (await fetch(src)).arrayBuffer())
+          data = await this.downloadHttp(src)
         }
         catch (err) {
           this.logger.warn(err, 'Failed to download media from url:')
@@ -135,10 +143,17 @@ export class FileNormalizer {
     }
     else if (fileSrc instanceof Uint8Array) {
       let ext = defaultExt
-      if (defaultExt === 'jpg') {
-        const type = await fileTypeFromBuffer(fileSrc)
-        ext = type?.ext || 'jpg'
-        this.logger.debug(`Detected image type: ${ext}, mime: ${type?.mime}`)
+      // jpg / gif 这类「扩展名决定对端怎么解析」的图片值得多探一次 magic：
+      // gif 字节被命名成 media.jpg，对端就按静态图处理（或直接失败）。
+      if (defaultExt === 'jpg' || defaultExt === 'gif') {
+        try {
+          const type = await fileTypeFromBuffer(fileSrc)
+          ext = type?.ext || defaultExt
+          this.logger.debug(`Detected image type: ${ext}, mime: ${type?.mime}`)
+        }
+        catch (err) {
+          this.logger.debug(err, 'File type detection failed, keeping default extension:')
+        }
       }
       fileSrc = { fileName: `media.${ext}`, data: fileSrc }
     }
@@ -150,34 +165,25 @@ export class FileNormalizer {
    * Resolve media input from MessageContent using MediaFeature
    */
   async resolveMediaInput(content: MessageContent, tgBotDownloader?: (media: any) => Promise<Uint8Array>): Promise<any> {
-    if (!this.media)
-      return (content as any).data?.file || (content as any).data?.url
+    // 契约新增的 'animation'（TG 动图 / 已落地的 gif）尚未并入 MessageContentType 联合，
+    // 先用 string 承接再判定，避免 TS 对「无重叠字面量比较」报错。
+    const contentType: string = content.type
+    const contentData = content.data ?? {}
 
-    let fileSrc: any
-
-    if (content.type === 'image') {
-      fileSrc = await this.media.processImage(content as any)
-      fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'jpg', tgBotDownloader)
-    }
-    else if (content.type === 'video') {
-      fileSrc = await this.media.processVideo(content as any)
-      fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'mp4', tgBotDownloader)
-    }
-    else if (content.type === 'audio') {
-      fileSrc = await this.media.processAudio(content as any)
-      fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'amr', tgBotDownloader)
-    }
-    else if (content.type === 'file') {
-      const file = content as any
-      const fileId = file.data.fileId || file.data.file_id
-      const fileName = file.data.filename || 'file'
-      const originalLocal = file.data.file
+    // file / animation 不依赖 MediaFeature（只有 processImage/processVideo/processAudio
+    // 这些媒体加工能力才依赖它），所以放在媒体网关之前：MediaFeature 缺失时它们照样
+    // 能走 URL fetch 兜底 / tgBotDownloader，而不是把裸对象丢给下游。
+    if (contentType === 'file') {
+      let fileSrc: any
+      const fileId = contentData.fileId || contentData.file_id
+      const fileName = contentData.filename || 'file'
+      const originalLocal = contentData.file
 
       // 优先本地可读路径（已挂载 temp 卷时可命中）
-      if (file.data.file && typeof file.data.file === 'string' && file.data.file.startsWith('/')) {
+      if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/')) {
         try {
-          await this.fileIO.access(file.data.file)
-          fileSrc = file.data.file
+          await this.fileIO.access(contentData.file)
+          fileSrc = contentData.file
         }
         catch {
           // ignore, fallback to url/file_id below
@@ -185,17 +191,17 @@ export class FileNormalizer {
       }
 
       // 优先远程 URL（NapCat raw_message 中的真实链接）
-      if (!fileSrc && file.data.url) {
-        if (/^https?:\/\//.test(file.data.url)) {
+      if (!fileSrc && contentData.url) {
+        if (/^https?:\/\//.test(contentData.url)) {
           try {
-            fileSrc = await this.media.downloadMedia(file.data.url)
+            fileSrc = await this.downloadHttp(contentData.url)
           }
           catch (err) {
-            this.logger.warn(err, `Failed to download file via url=${file.data.url}, try next fallback`)
+            this.logger.warn(err, `Failed to download file via url=${contentData.url}, try next fallback`)
           }
         }
         else {
-          fileSrc = file.data.url // 可能是本地路径
+          fileSrc = contentData.url // 可能是本地路径
         }
       }
 
@@ -211,8 +217,8 @@ export class FileNormalizer {
       }
 
       // 退回：file 字段（可能是本地路径）
-      if (!fileSrc && file.data.file) {
-        fileSrc = file.data.file
+      if (!fileSrc && contentData.file) {
+        fileSrc = contentData.file
       }
 
       // 本地路径不可读时，再尝试 NapCat get_file/file_id 兜底
@@ -241,9 +247,34 @@ export class FileNormalizer {
       if (isAsyncIterable(fileSrc)) {
         fileSrc = { fileName, data: fileSrc }
       }
+
+      return fileSrc
+    }
+
+    if (contentType === 'animation') {
+      // 动图按 gif 归一：mtcute 对象走 tgBotDownloader，http 源走 fetch 兜底。
+      return this.handleLocalOrMtcuteMedia(contentData.file ?? contentData.url, 'gif', tgBotDownloader)
+    }
+
+    if (!this.media)
+      return contentData.file || contentData.url
+
+    let fileSrc: any
+
+    if (content.type === 'image') {
+      fileSrc = await this.media.processImage(content as any)
+      fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'jpg', tgBotDownloader)
+    }
+    else if (content.type === 'video') {
+      fileSrc = await this.media.processVideo(content as any)
+      fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'mp4', tgBotDownloader)
+    }
+    else if (content.type === 'audio') {
+      fileSrc = await this.media.processAudio(content as any)
+      fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'amr', tgBotDownloader)
     }
     else {
-      fileSrc = (content as any).data?.file || (content as any).data?.url
+      fileSrc = contentData.file || contentData.url
     }
 
     return fileSrc

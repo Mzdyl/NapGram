@@ -229,7 +229,9 @@ describe('unifiedConverter', () => {
       content: [{ type: 'image', data: { url: 'http://img', isSpoiler: true } }],
       timestamp: 1,
     })
-    expect(result[0].data.sub_type).toBe(7) // 7 = spoiler in NapCat logic? Reference implementation says yes.
+    // sub_type 7 means "sticker / large face" on the QQ side; a spoiler is a
+    // separate flash segment, so a spoiler image must NOT turn into 7.
+    expect(result[0].data.sub_type).toBe(0)
   })
 
   it('falls back to temp_napgram_share when napcat temp write fails', async () => {

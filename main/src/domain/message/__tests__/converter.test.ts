@@ -182,7 +182,7 @@ describe('messageConverter', () => {
       expect(result[0].data.sub_type).toBe(0)
     })
 
-    it('should convert spoiler image to NapCat format', async () => {
+    it('should not map spoiler image to sub_type 7', async () => {
       const unifiedMsg: UnifiedMessage = {
         id: '123',
         platform: 'qq',
@@ -208,7 +208,41 @@ describe('messageConverter', () => {
 
       const result = await converter.toNapCat(unifiedMsg)
 
-      expect(result[0].data.sub_type).toBe(7)
+      // 闪照在 NapCat 是独立的 flash 段，不再借 sub_type=7 表达；
+      // sub_type 只表达「表情/动图」（isSticker / isGif / image-gif）。
+      expect(result).toHaveLength(1)
+      expect(result[0].type).toBe('image')
+      expect(result[0].data.file).toBe('https://example.com/image.jpg')
+      expect(result[0].data.sub_type).toBe(0)
+    })
+
+    it('should map sticker and gif images to sub_type 7', async () => {
+      const base: UnifiedMessage = {
+        id: '123',
+        platform: 'qq',
+        sender: {
+          id: '456',
+          name: 'TestUser',
+        },
+        chat: {
+          id: '789',
+          type: 'group',
+        },
+        content: [],
+        timestamp: 1234567890000,
+      }
+
+      const stickerResult = await converter.toNapCat({
+        ...base,
+        content: [{ type: 'image', data: { url: 'https://example.com/s.webp', isSticker: true } }],
+      })
+      const gifResult = await converter.toNapCat({
+        ...base,
+        content: [{ type: 'image', data: { url: 'https://example.com/a.gif', isGif: true } }],
+      })
+
+      expect(stickerResult[0].data.sub_type).toBe(7)
+      expect(gifResult[0].data.sub_type).toBe(7)
     })
   })
 })
