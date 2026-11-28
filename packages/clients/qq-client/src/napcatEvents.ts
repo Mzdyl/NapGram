@@ -4,6 +4,7 @@ import type { LoggerLike } from './deps.js'
 import type { RecallEvent } from './message.js'
 import { getQQClientDependencies } from './deps.js'
 import { hydrateIncomingMedia } from './mediaHydration.js'
+import { restoreMediaSegmentCodes, snapshotMediaSegmentCodes } from './mediaSegments.js'
 import { normalizeMediaIds } from './napcatReceipt.js'
 
 function getMessageConverter() {
@@ -56,10 +57,21 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
   client.on('message', async (data: MessageEvent) => {
     try {
       const messageConverter = getMessageConverter()
+      // 语音/视频段里的 `file` 是唯一能让 `get_record` / `get_file` 重新找到消息元素的
+      // 文件码，而水合（get_file）成功后会把 `url`/`file` 一起覆盖成 NapCat 容器内的路径。
+      // 不先快照，语音和视频就永久降级成「[语音获取失败]」「[视频获取失败]」。
+      const mediaCodes = snapshotMediaSegmentCodes(data.message)
       normalizeMediaIds(data.message)
       // 已有公网直链的段不再问 NapCat（get_file → downloadRichMedia 会卡几十秒），
       // 缺直链的段也最多等 8s：补全失败只 warn，绝不阻断消息本身。
       await hydrateIncomingMedia(client, data.message, logger)
+      const restored = restoreMediaSegmentCodes(data.message, mediaCodes)
+      if (restored.restored > 0 || restored.dropped > 0) {
+        logger.debug(
+          `[qq-media] kept ${restored.restored} NapCat file code(s), `
+          + `dropped ${restored.dropped} unusable non-http media url(s)`,
+        )
+      }
       const unifiedMsg = messageConverter.fromNapCat(data)
       emit('message', unifiedMsg)
     }

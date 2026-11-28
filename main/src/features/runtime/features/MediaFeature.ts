@@ -19,6 +19,14 @@ import {
   resolveNapCatFileId,
   withTimeout,
 } from '../../../shared/utils/qqMediaFetch.js'
+import {
+  bytesFromBase64,
+  describeNapCatResponse,
+  looksLikeStillImage,
+  mediaFileCodeCandidates,
+  napCatMediaPathCandidates,
+  pickBase64FromResponse,
+} from '../../../shared/utils/napcatMedia.js'
 
 const logger = getLogger('MediaFeature')
 
@@ -204,9 +212,16 @@ export class MediaFeature {
   /**
    * QQ → TG 的媒体取字节顺序（图片 / 视频 / 语音共用）：
    *   ① 段内公网直链 → fetch（8s），成功即完全绕过 NapCat
-   *   ② NapCat 与 NapGram 共卷时可读的本地路径
-   *   ③ NapCat `get_file`（8s 超时、只试 1 次）
+   *   ② NapCat 与 NapGram 共卷/挂载时可读的本地路径（容器内前缀会换成挂载点再试）
+   *   ③ 语音 / 视频：按 NapCat 文件码要本体
+   *      语音 `get_record`（带 `out_format=mp3`，NapCat 一定回 base64）
+   *      视频 `get_file`（CDN 直链 / base64 / 容器内真实视频路径）
+   *      图片 `get_file`（8s 超时、只试 1 次）
    *   ④ 放弃：抛 MediaFetchError，由上层发可见占位 + warn（绝不静默丢图）
+   *
+   * 为什么语音 / 视频要单独走 ③：NapCat 的语音段**只有**容器内 `.amr` 路径（没有直链），
+   * 视频段在拿不到 CDN 时给的是 `nt_data/Video/<月>/Thumb/<hash>_0.png` —— 缩略图，
+   * 不是视频本体。两者都必须拿段里的文件码回问 NapCat。
    */
   private async resolveIncomingMedia(
     content: { data?: Record<string, any> } & Record<string, any>,
@@ -242,53 +257,225 @@ export class MediaFeature {
     }
 
     // NapCat 录音会生成 .amr 与 .amr.wav，优先用可读的 wav
-    if (kind === 'audio' && typeof data.file === 'string' && data.file.endsWith('.amr')) {
-      const wavPath = `${data.file}.wav`
-      try {
-        await this.fileIO.access(wavPath)
-        return wavPath
-      }
-      catch {
-        // ignore and continue
-      }
-    }
-
-    // ② 本地可读路径
-    if (typeof data.file === 'string' && data.file.startsWith('/')) {
-      try {
-        await this.fileIO.access(data.file)
-        return data.file
-      }
-      catch {
-        // fallback below
-      }
-    }
-
-    // ③ NapCat get_file（8s、1 次）
-    const fileId = resolveNapCatFileId(data)
-    if (fileId && fileId !== directUrl) {
-      const fetched = await this.fetchFileById(fileId)
-      if (fetched.buffer && fetched.buffer.length > 0)
-        return fetched.buffer
-      if (fetched.path)
-        return fetched.path
-      if (fetched.url) {
+    // （挂载兜底时 url 里是 NapCat 的容器内路径，也要一起试）
+    if (kind === 'audio') {
+      for (const candidate of [data.file, data.url]) {
+        if (typeof candidate !== 'string' || !candidate.endsWith('.amr'))
+          continue
+        const wavPath = `${candidate}.wav`
         try {
-          return await this.downloadDirect(fetched.url)
+          await this.fileIO.access(wavPath)
+          return wavPath
         }
-        catch (error) {
-          failures.push(`napcat-url: ${errorMessage(error)}`)
+        catch {
+          // try the next candidate
         }
       }
-      failures.push(`napcat get_file(${fileId}): no usable source`)
+    }
+
+    // ② 本地可读路径：先原样读，再按 `NAPCAT_NT_DATA_MOUNT` 换前缀读
+    //    （NapCat 与 NapGram 共卷时命中；未挂载时这里必然失败，直接进 ③）
+    for (const candidate of [data.file, data.url, data.path]) {
+      if (typeof candidate !== 'string' || !candidate.startsWith('/'))
+        continue
+      const readable = await this.findReadableNapCatPath(candidate)
+      if (readable)
+        return readable
+      failures.push(`local: ${candidate} unreadable (mount nt_data at NAPCAT_NT_DATA_MOUNT?)`)
+    }
+
+    // ③ 语音 / 视频：段里只有 NapCat 容器内的路径或缩略图，本体得回问 NapCat
+    if (kind === 'audio' || kind === 'video') {
+      const codes = mediaFileCodeCandidates(data, kind)
+      if (codes.length === 0)
+        failures.push('segment carries no NapCat file code')
+      for (const code of codes) {
+        const source = await this.fetchMediaByCode(kind, code, failures)
+        if (source)
+          return source
+      }
+    }
+    else {
+      // ③ NapCat get_file（8s、1 次）
+      const fileId = resolveNapCatFileId(data)
+      if (fileId && fileId !== directUrl) {
+        const fetched = await this.fetchFileById(fileId)
+        if (fetched.buffer && fetched.buffer.length > 0)
+          return fetched.buffer
+        if (fetched.path)
+          return fetched.path
+        if (fetched.url) {
+          try {
+            return await this.downloadDirect(fetched.url)
+          }
+          catch (error) {
+            failures.push(`napcat-url: ${errorMessage(error)}`)
+          }
+        }
+        failures.push(`napcat get_file(${fileId}): no usable source`)
+      }
     }
 
     const elapsedMs = Date.now() - startedAt
-    const target = directUrl ?? fileId ?? describeMediaSource(data)
+    const target = directUrl ?? resolveNapCatFileId(data) ?? describeMediaSource(data)
+    const reason = failures.join(' | ') || 'no source'
     logger.warn(
-      `[${kind}] media source unavailable after ${elapsedMs}ms: ${target} (${failures.join(' | ') || 'no source'})`,
+      `[${kind}] media source unavailable after ${elapsedMs}ms: ${target} (${reason})`,
     )
-    throw new MediaFetchError(`No ${kind} source available: ${target}`, { url: target, elapsedMs })
+    // 真实原因必须一路带到 MediaFetchError 上：上层日志只会打这一行
+    throw new MediaFetchError(`No ${kind} source available: ${target} (${reason})`, { url: target, elapsedMs })
+  }
+
+  /** 原路径 + 挂载点换前缀，第一个可读的就返回。 */
+  private async findReadableNapCatPath(path: string): Promise<string | undefined> {
+    for (const candidate of napCatMediaPathCandidates(path)) {
+      try {
+        await this.fileIO.access(candidate)
+        return candidate
+      }
+      catch {
+        // try next candidate
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * 按 NapCat 文件码取语音 / 视频本体。
+   *
+   * 语音：`get_record(file, out_format='mp3')` —— NapCat 4.5.20 的 `GetRecord` 在有
+   * `out_format` 时会 silk 解码 + ffmpeg 转码，并**无条件**把结果放进 `base64`
+   * （不需要开 `enableLocalFile2Url`）。拿到 mp3 字节后由 AudioConverter 转 ogg/opus。
+   * 视频：`get_file(file)` —— 返回 CDN 直链 / （开了 enableLocalFile2Url 时的）base64 /
+   * 容器内真实视频路径（可配合 nt_data 只读挂载读出来）。**绝不把缩略图当本体**。
+   */
+  private async fetchMediaByCode(
+    kind: 'audio' | 'video',
+    code: string,
+    failures: string[],
+  ): Promise<Uint8Array | string | undefined> {
+    const attempts = kind === 'audio'
+      ? [
+          { method: 'get_record', params: { file: code, out_format: 'mp3' }, label: `get_record(${code}, mp3)` },
+          { method: 'get_record', params: { file: code }, label: `get_record(${code})` },
+          { method: 'get_file', params: { file: code }, label: `get_file(${code})` },
+        ]
+      : [
+          { method: 'get_file', params: { file: code }, label: `get_file(${code})` },
+          { method: 'get_record', params: { file: code }, label: `get_record(${code})` },
+        ]
+
+    for (const attempt of attempts) {
+      let response: any
+      try {
+        response = await this.callNapCatApi(attempt.method, attempt.params, attempt.label)
+      }
+      catch (error) {
+        failures.push(`${attempt.label}: ${errorMessage(error)}`)
+        continue
+      }
+
+      const source = await this.sourceFromNapCatResponse(response, kind, attempt.label, failures)
+      if (source)
+        return source
+    }
+    return undefined
+  }
+
+  /** 一次带 8s 预算的 NapCat 媒体调用；抛错保留 NapCat 的原始原因。 */
+  private async callNapCatApi(method: string, params: Record<string, any>, label: string): Promise<any> {
+    const qq: any = this.qqClient as any
+    const budget = { timeoutMs: QQ_MEDIA_NAPCAT_TIMEOUT_MS, retries: 0 }
+
+    if (typeof qq.callApiWithOptions === 'function')
+      return await withTimeout(Promise.resolve(qq.callApiWithOptions(method, params, budget)), budget.timeoutMs, label)
+
+    if (method === 'get_record' && typeof qq.getRecord === 'function')
+      return await withTimeout(Promise.resolve(qq.getRecord(params.file, params.out_format, budget)), budget.timeoutMs, label)
+
+    if (method === 'get_file' && typeof qq.getFile === 'function') {
+      // get_file 在 NapCatAdapter 里会吞错返回 null，这里把「空响应」也变成一次失败记录
+      const response = await withTimeout(Promise.resolve(qq.getFile(params.file, budget)), budget.timeoutMs, label)
+      if (!response)
+        throw new Error('get_file returned null')
+      return response
+    }
+
+    if (typeof qq.callApi === 'function')
+      return await withTimeout(Promise.resolve(qq.callApi(method, params)), budget.timeoutMs, label)
+
+    throw new Error(`qq client has no ${method} channel`)
+  }
+
+  /** NapCat 回包 → 字节或可读路径；每种失败都往 failures 里留一句真实原因。 */
+  private async sourceFromNapCatResponse(
+    response: any,
+    kind: 'audio' | 'video',
+    label: string,
+    failures: string[],
+  ): Promise<Uint8Array | string | undefined> {
+    // 有些封装会把回包再包一层 { status, retcode, data }
+    const payload = (response && typeof response === 'object' && response.data && typeof response.data === 'object')
+      ? response.data
+      : response
+
+    if (!payload || typeof payload !== 'object') {
+      failures.push(`${label}: empty response`)
+      return undefined
+    }
+
+    const base64 = pickBase64FromResponse(payload)
+    if (base64) {
+      const bytes = bytesFromBase64(base64)
+      if (bytes && bytes.length > 0) {
+        // 视频拿到的若是静帧（PNG/JPEG），那是缩略图不是本体，宁可报错也不发出去
+        if (kind === 'video' && looksLikeStillImage(bytes)) {
+          failures.push(`${label}: NapCat returned a still image (thumbnail), not the video body`)
+        }
+        else {
+          logger.info(`[${kind}] ${label} → ${bytes.length} bytes (base64)`)
+          return bytes
+        }
+      }
+      else {
+        failures.push(`${label}: undecodable base64 (${base64.length} chars)`)
+      }
+    }
+
+    const httpUrl = normalizeMediaUrl(payload.url)
+    if (httpUrl) {
+      try {
+        const buffer = await this.downloadDirect(httpUrl)
+        logger.info(`[${kind}] ${label} → ${buffer.length} bytes (url ${httpUrl.slice(0, 80)})`)
+        return buffer
+      }
+      catch (error) {
+        failures.push(`${label} url: ${errorMessage(error)}`)
+      }
+    }
+
+    for (const key of ['file', 'path', 'url'] as const) {
+      const value = (payload as any)[key]
+      if (typeof value !== 'string' || !value.startsWith('/'))
+        continue
+      // 缩略图目录/命名不进视频候选：`.../Thumb/xxx_0.png` 不是视频本体
+      if (kind === 'video' && (/\/Thumb\//i.test(value) || /_\d+\.(?:png|jpe?g|webp)$/i.test(value))) {
+        failures.push(`${label}: ${key}=${value} is a thumbnail, not the video body`)
+        continue
+      }
+      const readable = await this.findReadableNapCatPath(value)
+      if (readable) {
+        logger.info(`[${kind}] ${label} → local ${readable}`)
+        return readable
+      }
+      failures.push(
+        `${label}: ${key}=${value} not readable from this container `
+        + `(mount NapCat nt_data at NAPCAT_NT_DATA_MOUNT to use it)`,
+      )
+    }
+
+    failures.push(`${label}: no base64/http/readable path in response (${describeNapCatResponse(payload)})`)
+    return undefined
   }
 
   /**

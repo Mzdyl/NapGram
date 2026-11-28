@@ -14,6 +14,7 @@ import {
   normalizeMediaUrl,
   QQ_MEDIA_DIRECT_TIMEOUT_MS,
 } from '../../../../../shared/utils/qqMediaFetch.js'
+import { napCatMediaPathCandidates } from '../../../../../shared/utils/napcatMedia.js'
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return Boolean(value && typeof (value as any)[Symbol.asyncIterator] === 'function')
 }
@@ -193,14 +194,17 @@ export class FileNormalizer {
       const fileName = contentData.filename || 'file'
       const originalLocal = contentData.file
 
-      // 优先本地可读路径（已挂载 temp 卷时可命中）
+      // 优先本地可读路径（已挂载 temp 卷 / nt_data 卷时可命中）
       if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/')) {
-        try {
-          await this.fileIO.access(contentData.file)
-          fileSrc = contentData.file
-        }
-        catch {
-          // ignore, fallback to url/file_id below
+        for (const candidate of napCatMediaPathCandidates(contentData.file)) {
+          try {
+            await this.fileIO.access(candidate)
+            fileSrc = candidate
+            break
+          }
+          catch {
+            // ignore, fallback to url/file_id below
+          }
         }
       }
 
@@ -233,6 +237,20 @@ export class FileNormalizer {
       // 退回：file 字段（可能是本地路径）
       if (!fileSrc && contentData.file) {
         fileSrc = contentData.file
+      }
+
+      // 文件段也可能只剩 NapCat 文件码（`file` 是 get_file 的 key，容器内路径读不到）：
+      // 用文件码再问一次 NapCat，别再直接判「文件不可用」。
+      if (
+        typeof fileSrc === 'string'
+        && fileSrc
+        && !fileSrc.startsWith('/')
+        && !/^https?:\/\//i.test(fileSrc)
+        && this.media?.fetchFileById
+      ) {
+        const fetched = await this.media.fetchFileById(fileSrc)
+        if (fetched)
+          fileSrc = fetched.buffer || fetched.path || fetched.url || fileSrc
       }
 
       // 本地路径不可读时，再尝试 NapCat get_file/file_id 兜底
@@ -366,7 +384,9 @@ export class FileNormalizer {
    */
   private async tryReadLocalWithFallback(src: string, fallbackName: string): Promise<{ data: Uint8Array, fileName: string } | undefined> {
     const candidates: string[] = []
-    candidates.push(src)
+    // NapCat 容器内的路径（`/app/.config/QQ/<nt_qq_*>/nt_data/...`）要能按
+    // `NAPCAT_NT_DATA_MOUNT` 换前缀读：只读挂载 nt_data 时这里直接命中。
+    candidates.push(...napCatMediaPathCandidates(src))
 
     const parsed = parsePath(src)
     const baseNoCount = parsed.name.replace(/\s*\(\d+\)$/, '').replace(/\.\d+$/, '')

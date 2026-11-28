@@ -69,7 +69,18 @@ export interface IQQClient extends EventEmitter {
 
   getMessage: (messageId: string) => Promise<UnifiedMessage | null>
 
-  getForwardMsg: (messageId: string, fileName?: string) => Promise<ForwardMessage[]>
+  /**
+   * NapCat `get_forward_msg`（参数只有 `{ id: ResID }`）。
+   *
+   * QQ 的合并转发只给一个 ResID，正文必须现取。第三个参数可以收紧预算：
+   * 默认 8s，超时返回 `[]`，调用方据此把正文降级成 `[转发消息]`。
+   * 同一 ResID 在短 TTL 内复用结果，并发调用共享同一个请求。
+   */
+  getForwardMsg: (
+    messageId: string,
+    fileName?: string,
+    options?: { timeoutMs?: number },
+  ) => Promise<ForwardMessage[]>
 
   /**
    * NapCat `get_file`。
@@ -80,13 +91,32 @@ export interface IQQClient extends EventEmitter {
 
   callApi?: (method: string, params?: any) => Promise<any>
 
+  /**
+   * 带预算的 OneBot 调用（`get_file` / `get_record` 这类会卡死的媒体接口）。
+   * 失败时抛出 NapCat 的原始错误，调用方据此写「真实原因」进日志。
+   */
+  callApiWithOptions?: (
+    method: string,
+    params?: any,
+    options?: { timeoutMs?: number, retries?: number },
+  ) => Promise<any>
+
 
   getStrangerInfo?: (userId: string, noCache?: boolean) => Promise<any>
   getVersionInfo?: () => Promise<any>
 
   hydrateMedia?: (message: any[]) => Promise<void>
   getImage?: (file: string) => Promise<any>
-  getRecord?: (file: string, outFormat?: string) => Promise<any>
+  /**
+   * NapCat `get_record`：`file` 是段里的文件码（= `FileNapCatOneBotUUID` 的 key），
+   * 带 `outFormat`（mp3/amr/wav…）时 NapCat 会解码 + 转码并回 `base64`。
+   * 第三个参数可把预算收紧（默认 30s × 3 重试会被 NapCat 的 downloadRichMedia 放大成 2 分钟）。
+   */
+  getRecord?: (
+    file: string,
+    outFormat?: string,
+    options?: { timeoutMs?: number, retries?: number },
+  ) => Promise<any>
 
   sendPrivateMessage?: (userId: string, message: any) => Promise<any>
   sendGroupMessage?: (groupId: string, message: any) => Promise<any>
