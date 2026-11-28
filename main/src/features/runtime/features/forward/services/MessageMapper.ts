@@ -44,7 +44,8 @@ export class ForwardMapper {
 
   private async executeRows<T = any>(query: any): Promise<T[]> {
     const res = await db.execute(query)
-    return ((res as any)?.rows ?? []) as T[]
+    // bun-sql returns an array directly, node-postgres returns { rows }.
+  return (Array.isArray(res) ? res : ((res as any)?.rows ?? [])) as T[]
   }
 
   private async insertMessage(values: MessageInsertValues): Promise<void> {

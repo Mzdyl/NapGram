@@ -86,7 +86,8 @@ function attachChatType(pair: ForwardPairRecord, chatType: QqChatType): TypedFor
 
 async function executeRows<T = any>(query: any): Promise<T[]> {
   const res = await db.execute(query)
-  return ((res as any)?.rows ?? []) as T[]
+  // bun-sql returns an array directly, node-postgres returns { rows }.
+  return (Array.isArray(res) ? res : ((res as any)?.rows ?? [])) as T[]
 }
 
 async function selectPairById(pairId: number): Promise<TypedForwardPair | undefined> {
