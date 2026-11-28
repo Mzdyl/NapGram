@@ -427,7 +427,7 @@ describe('PairLifecycleService — passive wiring', () => {
     expect(dbMocks.executed).toHaveLength(1)
   })
 
-  it('subscribes to TG chat-member updates and reacts only to self kick/leave', async () => {
+  it('observes TG chat-member updates without deactivating pairs', async () => {
     const tgBot = createTgBot()
     dbMocks.rows = [pairRow()]
     const service = PairLifecycleService.attach(createInstance(), createForwardMap(), createQQClient() as any, tgBot)
@@ -442,10 +442,13 @@ describe('PairLifecycleService — passive wiring', () => {
     await flush()
     expect(dbMocks.executed).toHaveLength(0)
 
+    // mtcute also emits these on initial sync and permission changes, so a
+    // member update must never deactivate a pair on its own; deactivation is
+    // error-driven (an actual failed send) instead.
     handler({ isSelf: true, type: 'kicked', chat: { id: -1002002 } })
     await flush()
     await flush()
-    expect(dbMocks.executed).toHaveLength(1)
+    expect(dbMocks.executed).toHaveLength(0)
 
     service.stop()
     expect(tgBot.dispatcher.offChatMemberUpdate).toHaveBeenCalledWith(handler)

@@ -385,20 +385,21 @@ export class PairLifecycleService {
   }
 
   private onTgChatMemberUpdate = (update: any): void => {
+    // Observation only. mtcute also emits member updates for our own account on
+    // initial sync and on permission changes, so acting on them disabled pairs
+    // that were perfectly usable ("tg-bot-removed" notices for six live chats).
+    // Deactivation now happens only when an actual send fails (error-driven
+    // path), which cannot be a false positive.
     try {
       if (!update || update.isSelf !== true)
         return
-      const type = String(update.type ?? '')
-      if (type !== 'kicked' && type !== 'left' && type !== 'demoted_kicked')
-        return
-      const chatId = update.chat?.id ?? update.raw?.channelId ?? update.raw?.chatId
-      if (chatId === undefined || chatId === null)
-        return
-      void this.handleTgChatUnavailable(chatId, 'tg-bot-removed')
-        .catch(error => logger.warn({ error, chatId }, '[PairLifecycle] chat member cleanup failed'))
+      logger.debug({
+        type: update.type,
+        chatId: update.chat?.id ?? update.raw?.channelId ?? update.raw?.chatId,
+      }, '[PairLifecycle] TG chat member update (observed, not acted on)')
     }
     catch (error) {
-      logger.warn({ error }, '[PairLifecycle] failed to handle TG chat member update')
+      logger.debug({ error }, '[PairLifecycle] failed to inspect TG chat member update')
     }
   }
 
