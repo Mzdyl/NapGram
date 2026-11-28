@@ -329,10 +329,14 @@ export async function addForwardPairWithChatType(
 }
 
 export async function removeForwardPairById(forwardMap: ForwardMap, pairId: number): Promise<boolean> {
+  // Use RETURNING instead of the driver's rowCount: bun-sql does not expose the
+  // node-postgres { rowCount } shape, so the old check always reported false.
   const res = await db.execute(sql`
     DELETE FROM "ForwardPair"
     WHERE "id" = ${pairId}
+    RETURNING "id"
   `)
   await forwardMap.reload()
-  return Number((res as any)?.rowCount ?? 0) > 0
+  const rows = (Array.isArray(res) ? res : ((res as any)?.rows ?? [])) as unknown[]
+  return rows.length > 0
 }

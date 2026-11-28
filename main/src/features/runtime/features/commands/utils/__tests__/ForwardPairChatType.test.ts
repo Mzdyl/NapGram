@@ -296,7 +296,9 @@ describe('forwardPairChatType', () => {
     await expect(removeForwardPairById(forwardMap, 10)).resolves.toBe(false)
     expect(forwardMap.reload).toHaveBeenCalledTimes(1)
 
-    db.execute.mockResolvedValueOnce(queryResult([], 2))
+    // The helper now deletes with RETURNING and counts rows, because bun-sql
+    // does not expose the node-postgres rowCount field.
+    db.execute.mockResolvedValueOnce(queryResult([{ id: 11 }]))
     await expect(removeForwardPairById(forwardMap, 11)).resolves.toBe(true)
     expect(forwardMap.reload).toHaveBeenCalledTimes(2)
   })
