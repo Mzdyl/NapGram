@@ -2,7 +2,7 @@
 /* eslint-disable */
 import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
 import type { Instance } from '../../../runtime-types.js'
-import type { MediaFeature } from '../../MediaFeature.js'
+import type { MediaFeatureSource } from './mediaSource.js'
 import type { NormalizedFile } from './FileNormalizer.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
@@ -187,11 +187,11 @@ export class TelegramSender {
 
   constructor(
     private readonly instance: Instance,
-    private readonly media?: MediaFeature,
+    private readonly mediaSource?: MediaFeatureSource,
     private readonly contentRenderer: (content: MessageContent) => string = renderContent,
   ) {
     this.audioConverter = new AudioConverter()
-    this.fileNormalizer = new FileNormalizer(media)
+    this.fileNormalizer = new FileNormalizer(mediaSource)
     this.richHeaderBuilder = new RichHeaderBuilder()
     this.mediaSender = new MediaSender(this.fileNormalizer, this.richHeaderBuilder)
   }

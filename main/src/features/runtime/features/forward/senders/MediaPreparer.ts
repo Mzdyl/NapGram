@@ -1,6 +1,6 @@
 import type { AudioContent, FileContent, ImageContent, MessageContent, UnifiedMessage, VideoContent } from '@napgram/message-kit'
 import type { Instance } from '../../../runtime-types.js'
-import type { MediaFeature } from '../../MediaFeature.js'
+import type { MediaFeatureSource } from './mediaSource.js'
 import { bytesEqual, bytesFromUtf8, bytesToUtf8, concatBytes } from '../../../../../shared/utils/binary.js'
 import { basename, joinPath } from '../../../../../shared/utils/path.js'
 import { fileTypeFromBuffer } from 'file-type'
@@ -11,6 +11,7 @@ import { convert } from '@napgram/media-kit'
 import { runFfmpegGated } from '@napgram/media-kit'
 import { runtimeFileIO, spawnFileWithBun } from '@napgram/runtime-kit'
 import { renderContent } from '../utils/render.js'
+import { resolveMediaFeature } from './mediaSource.js'
 
 /** mimeType → 落盘扩展名。拿不到 mime 时退回 .jpg（TG 照片实际就是 jpeg）。 */
 const MEDIA_EXT_BY_MIME: Record<string, string> = {
@@ -39,7 +40,7 @@ export class ForwardMediaPreparer {
 
   constructor(
     private readonly instance: Instance,
-    private readonly media?: MediaFeature,
+    private readonly mediaSource?: MediaFeatureSource,
     private readonly contentRenderer: (content: MessageContent) => string = renderContent,
     private readonly fileIO = runtimeFileIO,
   ) { }
@@ -48,12 +49,10 @@ export class ForwardMediaPreparer {
    * 为 QQ 侧填充媒体字节或 URL，提升兼容性。
    */
   async prepareMediaForQQ(msg: UnifiedMessage) {
-    // MediaFeature is captured as a snapshot when the forward feature is built.
-    // Depending on plugin load order it can be undefined, and bailing out here
-    // left the raw mtcute media object in content.data.file, which NapCat then
-    // rejects with "uri.trim is not a function". Downloading goes through
-    // instance.tgBot anyway, so the feature is not required.
-    if (!this.media)
+    // MediaFeature 在调用时解析：core-media / core-forward 的 attach 是并发跑的，
+    // 构造期快照可能还是 undefined。缺失时也要继续（下载走 instance.tgBot），
+    // 否则原始 mtcute media 对象会被 NapCat 以 "uri.trim is not a function" 拒掉。
+    if (!resolveMediaFeature(this.mediaSource))
       this.logger.debug('MediaFeature unavailable, preparing media without it')
 
     await Promise.all(msg.content.map(async (content) => {
@@ -169,6 +168,7 @@ export class ForwardMediaPreparer {
    * 缺失时不影响；字符串源则走 URL（fetch 兜底）或本地路径。
    */
   private async loadAnimationSource(content: MessageContent): Promise<Uint8Array> {
+    const media = resolveMediaFeature(this.mediaSource)
     const data = (content.data ?? {}) as Record<string, any>
     const file = data.file ?? data.url
 
@@ -177,8 +177,8 @@ export class ForwardMediaPreparer {
 
     if (typeof file === 'string') {
       if (/^https?:\/\//.test(file)) {
-        const buffer = this.media
-          ? await this.media.downloadMedia(file)
+        const buffer = media
+          ? await media.downloadMedia(file)
           : new Uint8Array(await (await fetch(file)).arrayBuffer())
         if (!buffer || buffer.length === 0)
           throw new Error(`animation source download returned empty buffer: ${file}`)
@@ -369,6 +369,7 @@ export class ForwardMediaPreparer {
   ): Promise<Uint8Array | string | undefined> {
     const forceDownload = options?.forceDownload
     const prefer = options?.prefer || 'buffer'
+    const media = resolveMediaFeature(this.mediaSource)
     this.logger.debug(`[ensureBufferOrPath] Start - content.type: ${content.type}, forceDownload: ${forceDownload}, prefer: ${prefer}`)
     this.logger.debug(`[ensureBufferOrPath] content.data keys: ${Object.keys(content.data).join(', ')}`)
 
@@ -391,8 +392,8 @@ export class ForwardMediaPreparer {
         }
         this.logger.debug(`[ensureBufferOrPath] Attempting URL download from: ${content.data.file}`)
         try {
-          const result = this.media
-            ? await this.media.downloadMedia(content.data.file)
+          const result = media
+            ? await media.downloadMedia(content.data.file)
             : new Uint8Array(await (await fetch(content.data.file)).arrayBuffer())
           this.logger.debug(`[ensureBufferOrPath] URL download result: ${result ? `buffer(${result.length})` : 'undefined'}`)
           return result
@@ -431,10 +432,10 @@ export class ForwardMediaPreparer {
         this.logger.error(`[ensureBufferOrPath] TG download error details: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
-    if (content.data.url && this.media) {
+    if (content.data.url && media) {
       this.logger.debug(`[ensureBufferOrPath] Attempting download from content.data.url: ${content.data.url}`)
       try {
-        const result = await this.media.downloadMedia(content.data.url)
+        const result = await media.downloadMedia(content.data.url)
         this.logger.debug(`[ensureBufferOrPath] URL download from data.url result: ${result ? `buffer(${result.length})` : 'undefined'}`)
         return result
       }
@@ -471,6 +472,7 @@ export class ForwardMediaPreparer {
   }
 
   async prepareAudioSource(audioContent: AudioContent, processedFile?: Uint8Array | string) {
+    const media = resolveMediaFeature(this.mediaSource)
     let source: Uint8Array | string | undefined = processedFile
 
     if (!source && typeof audioContent.data.file === 'string') {
@@ -489,8 +491,8 @@ export class ForwardMediaPreparer {
       }
     }
 
-    if (!source && audioContent.data.url && this.media) {
-      const buf = await this.media.downloadMedia(audioContent.data.url)
+    if (!source && audioContent.data.url && media) {
+      const buf = await media.downloadMedia(audioContent.data.url)
       const tempPath = await this.ensureFilePath(buf, '.amr', true)
       source = tempPath || buf
     }
@@ -510,8 +512,8 @@ export class ForwardMediaPreparer {
       }
       if (buffer) {
         const ft = await fileTypeFromBuffer(buffer)
-        if (!ft && audioContent.data.url && this.media) {
-          const buf = await this.media.downloadMedia(audioContent.data.url)
+        if (!ft && audioContent.data.url && media) {
+          const buf = await media.downloadMedia(audioContent.data.url)
           const tempPath = await this.ensureFilePath(buf, '.amr', true)
           source = tempPath || buf
         }

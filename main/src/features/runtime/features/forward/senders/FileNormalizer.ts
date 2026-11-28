@@ -1,5 +1,5 @@
 import type { MessageContent } from '@napgram/message-kit'
-import type { MediaFeature } from '../../MediaFeature.js'
+import type { MediaFeatureSource } from './mediaSource.js'
 import { concatBytes } from '../../../../../shared/utils/binary.js'
 import { basename, joinPath, parsePath } from '../../../../../shared/utils/path.js'
 import { convertWithFfmpeg } from '@napgram/media-kit'
@@ -15,6 +15,7 @@ import {
   QQ_MEDIA_DIRECT_TIMEOUT_MS,
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { napCatMediaPathCandidates } from '../../../../../shared/utils/napcatMedia.js'
+import { resolveMediaFeature } from './mediaSource.js'
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return Boolean(value && typeof (value as any)[Symbol.asyncIterator] === 'function')
 }
@@ -32,10 +33,10 @@ export interface NormalizedFile {
 export class FileNormalizer {
   private readonly logger = getLogger('FileNormalizer')
 
-  constructor(private readonly media?: MediaFeature, private readonly fileIO = runtimeFileIO) { }
+  constructor(private readonly mediaSource?: MediaFeatureSource, private readonly fileIO = runtimeFileIO) { }
 
   /**
-   * HTTP(S) 下载兜底：MediaFeature 是构建期快照，可能整个缺失或未注入。
+   * HTTP(S) 下载兜底：MediaFeature 可能整个缺失或尚未注入（插件加载顺序）。
    * 缺失时直接 fetch，调用方自行 catch（与 normalizeInputFile 原有写法一致）。
    *
    * QQ 系 CDN（multimedia.nt.qq.com.cn / gchat.qpic.cn …）走 8s 直连并还原
@@ -43,8 +44,9 @@ export class FileNormalizer {
    */
   private async downloadHttp(url: string): Promise<Uint8Array> {
     const target = normalizeMediaUrl(url) ?? url
-    if (this.media && !isQqMediaUrl(target))
-      return await this.media.downloadMedia(target)
+    const media = resolveMediaFeature(this.mediaSource)
+    if (media && !isQqMediaUrl(target))
+      return await media.downloadMedia(target)
     return await fetchQqMedia(target, {
       timeoutMs: QQ_MEDIA_DIRECT_TIMEOUT_MS,
       logger: this.logger as any,
@@ -180,6 +182,9 @@ export class FileNormalizer {
    * Resolve media input from MessageContent using MediaFeature
    */
   async resolveMediaInput(content: MessageContent, tgBotDownloader?: (media: any) => Promise<Uint8Array>): Promise<any> {
+    // MediaFeature 在这里解析一次：插件并发 attach 时构造期快照可能是 undefined，
+    // 但真正转发这条消息时它早已就绪。
+    const media = resolveMediaFeature(this.mediaSource)
     // 契约新增的 'animation'（TG 动图 / 已落地的 gif）尚未并入 MessageContentType 联合，
     // 先用 string 承接再判定，避免 TS 对「无重叠字面量比较」报错。
     const contentType: string = content.type
@@ -224,8 +229,8 @@ export class FileNormalizer {
       }
 
       // 次选：NapCat file_id 直取（get_file）
-      if (!fileSrc && fileId && this.media?.fetchFileById) {
-        const fetched = await this.media.fetchFileById(fileId)
+      if (!fileSrc && fileId && media?.fetchFileById) {
+        const fetched = await media.fetchFileById(fileId)
         if (fetched) {
           fileSrc = fetched.buffer || fetched.path || fetched.url
         }
@@ -246,21 +251,21 @@ export class FileNormalizer {
         && fileSrc
         && !fileSrc.startsWith('/')
         && !/^https?:\/\//i.test(fileSrc)
-        && this.media?.fetchFileById
+        && media?.fetchFileById
       ) {
-        const fetched = await this.media.fetchFileById(fileSrc)
+        const fetched = await media.fetchFileById(fileSrc)
         if (fetched)
           fileSrc = fetched.buffer || fetched.path || fetched.url || fileSrc
       }
 
       // 本地路径不可读时，再尝试 NapCat get_file/file_id 兜底
-      if (typeof fileSrc === 'string' && fileSrc.startsWith('/') && fileId && this.media?.fetchFileById) {
+      if (typeof fileSrc === 'string' && fileSrc.startsWith('/') && fileId && media?.fetchFileById) {
         try {
           await this.fileIO.access(fileSrc)
         }
         catch {
           this.logger.warn(`Local file missing, try fetchFileById. path=${fileSrc}, fileId=${fileId}`)
-          const fetched = await this.media.fetchFileById(fileId)
+          const fetched = await media.fetchFileById(fileId)
           if (fetched) {
             fileSrc = fetched.buffer || fetched.path || fetched.url || fileSrc
           }
@@ -288,21 +293,21 @@ export class FileNormalizer {
       return this.handleLocalOrMtcuteMedia(contentData.file ?? contentData.url, 'gif', tgBotDownloader)
     }
 
-    if (!this.media)
+    if (!media)
       return contentData.file || contentData.url
 
     let fileSrc: any
 
     if (content.type === 'image') {
-      fileSrc = await this.media.processImage(content as any)
+      fileSrc = await media.processImage(content as any)
       fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'jpg', tgBotDownloader)
     }
     else if (content.type === 'video') {
-      fileSrc = await this.media.processVideo(content as any)
+      fileSrc = await media.processVideo(content as any)
       fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'mp4', tgBotDownloader)
     }
     else if (content.type === 'audio') {
-      fileSrc = await this.media.processAudio(content as any)
+      fileSrc = await media.processAudio(content as any)
       fileSrc = await this.handleLocalOrMtcuteMedia(fileSrc, 'amr', tgBotDownloader)
     }
     else {

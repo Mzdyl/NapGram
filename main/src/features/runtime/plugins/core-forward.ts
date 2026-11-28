@@ -1,3 +1,4 @@
+import type { MediaFeature } from '../features/MediaFeature.js'
 import { bindInstanceLifecycle } from '@napgram/plugin-kit'
 import { definePlugin } from '@napgram/sdk'
 import { createInstanceFeatureBinder } from '../feature-binder.js'
@@ -24,7 +25,9 @@ const plugin = definePlugin({
           instance,
           instance.tgBot,
           instance.qqClient,
-          instance.mediaFeature,
+          // 传 getter 而不是快照：core-media 的 attach 可能晚于本插件完成，
+          // 依赖点在真正用到时再解析 instance.mediaFeature。
+          () => instance.mediaFeature as MediaFeature | undefined,
           instance.commandsFeature,
         ),
         destroyFeature: feature => feature.destroy?.(),

@@ -204,6 +204,38 @@ describe('forwardMediaPreparer', () => {
     expect(String(local)).toContain(joinPath(env.DATA_DIR, 'temp'))
   })
 
+  it('构造时 media 为 undefined，稍后赋值 → 下载路径能用上它', async () => {
+    const lateMedia = {
+      downloadMedia: mock().mockResolvedValue(bytesFromUtf8('late-bytes')),
+    } as any
+    let current: any
+    const preparer = new ForwardMediaPreparer(mockInstance, () => current)
+
+    current = lateMedia
+    const result = await preparer.ensureBufferOrPath(
+      { type: 'image', data: { file: 'http://example.com/late.jpg' } } as any,
+      { forceDownload: true },
+    )
+
+    expect(lateMedia.downloadMedia).toHaveBeenCalledWith('http://example.com/late.jpg')
+    expect(result).toEqual(bytesFromUtf8('late-bytes'))
+  })
+
+  it('构造时就传实例 → 行为不变（不走 getter 分支）', async () => {
+    const directMedia = {
+      downloadMedia: mock().mockResolvedValue(bytesFromUtf8('direct-bytes')),
+    } as any
+    const preparer = new ForwardMediaPreparer(mockInstance, directMedia)
+
+    const result = await preparer.ensureBufferOrPath(
+      { type: 'image', data: { file: 'http://example.com/direct.jpg' } } as any,
+      { forceDownload: true },
+    )
+
+    expect(directMedia.downloadMedia).toHaveBeenCalledWith('http://example.com/direct.jpg')
+    expect(result).toEqual(bytesFromUtf8('direct-bytes'))
+  })
+
   it('ensureBufferOrPath supports TG download to temp file when prefer path', async () => {
     const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
     mockInstance.tgBot.downloadMediaToTempFile.mockResolvedValueOnce('/tmp/file.png')
