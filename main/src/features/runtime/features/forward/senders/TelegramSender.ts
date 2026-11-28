@@ -38,9 +38,12 @@ export class TelegramSender {
 
   async sendToTelegram(chat: any, msg: UnifiedMessage, pair: any, replyToMsgId: number | undefined, nicknameMode: string) {
     this.logger.debug(`Forwarding message to TG (sendToTelegram):\n${JSON.stringify(msg, null, 2)}`)
-    // 私聊（TG 侧一对一）里「QQ昵称(QQ号):」没有任何信息量 → 头整体关掉：
+    // 好友配对（pair.qqChatType === 'private'）的头没有任何信息量 → 整体关掉：
     // 文本、媒体 caption、富头卡片都不带。
-    const isPrivateTarget = this.isPrivateChat(chat)
+    // 注意不能只看 TG 会话类型：好友配对的 TG 侧是自动建的 supergroup（不是私聊），
+    // 只看 chat.type 会把好友会话误判成群，于是又冒出「发来一张图片」的卡片。
+    const isFriendPair = String((pair as any)?.qqChatType ?? '').toLowerCase() === 'private'
+    const isPrivateTarget = isFriendPair || this.isPrivateChat(chat)
     const showQQToTGNickname = nicknameMode[0] === '1' && !isPrivateTarget
     let header = showQQToTGNickname ? `${msg.sender.name} (${msg.sender.id}):\n` : ''
     let textParts: string[] = []

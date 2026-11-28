@@ -935,6 +935,29 @@ describe('telegramSender', () => {
       expect(privateChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
     })
 
+    it('keeps the header off for a friend pair even though its TG chat is a group', async () => {
+      // Personal mode provisions a supergroup for friend pairs, so chat.type is
+      // 'supergroup' even though the QQ side is a one-to-one chat.
+      const sender = new TelegramSender(mockInstance)
+      const groupChat: any = {
+        id: -100500,
+        chat: { id: -100500, type: 'supergroup' },
+        sendMessage: mock().mockResolvedValue({ id: 1 }),
+        client: { sendMedia: mock().mockResolvedValue({ id: 2 }) },
+      }
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'image', data: { file: pngBytes } }],
+      }
+      const friendPair: any = { id: 1, qqChatType: 'private', tgChatId: -100500, flags: 0 }
+
+      await sender.sendToTelegram(groupChat, msg, friendPair, undefined, '10')
+
+      const texts = groupChat.sendMessage.mock.calls.map((c: any) => String(c[0]))
+      expect(texts.some(t => t.includes('发来一张图片'))).toBe(false)
+      expect(texts.some(t => t.includes('QQUser'))).toBe(false)
+    })
+
     it('detects a private chat through the TelegramChat wrapper', async () => {
       // At runtime `chat` is a TelegramChat whose mtcute Chat sits on `.chat`;
       // the header/action card must stay suppressed for that shape too.
