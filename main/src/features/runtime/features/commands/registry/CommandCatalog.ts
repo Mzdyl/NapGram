@@ -25,6 +25,7 @@ export type ForwardControlAction =
 /** 命令 → handler 的绑定方式（行为留在 CommandsFeature / handlers） */
 export type CommandBinding =
   | { readonly kind: 'workmode' }
+  | { readonly kind: 'cmdpolicy' }
   | { readonly kind: 'help' }
   | { readonly kind: 'status' }
   | { readonly kind: 'info' }
@@ -194,6 +195,16 @@ export const BUILTIN_COMMAND_DEFINITIONS: readonly BuiltinCommandDefinition[] = 
     permission: { level: 2 },
     adminOnly: true,
     binding: { kind: 'info' },
+  },
+  {
+    // 门禁早就实装（COMMAND_POLICY_ALWAYS_ALLOWED 里已给恢复通道留位），但命令本身一直没注册，
+    // 属于「有闸门没把手」。按实例管理员开放：只有管理员能改本会话策略。
+    name: 'cmdpolicy',
+    description: '设置本会话的命令触发策略（slash / mention / off）',
+    usage: '/cmdpolicy <slash|mention|off>',
+    permission: { level: 1 },
+    adminOnly: true,
+    binding: { kind: 'cmdpolicy' },
   },
 ]
 

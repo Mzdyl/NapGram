@@ -1,6 +1,5 @@
 import type { Message } from '@mtcute/core'
 import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
-import type { RuntimePluginHandle } from '@napgram/runtime-kit'
 import type { ForwardMap, Instance, IQQClient, Telegram } from '../../runtime-types.js'
 import type { WorkMode } from '../../work-mode-gate.js'
 import type { Command } from './types.js'
@@ -12,7 +11,7 @@ import { env } from '../../capabilities/env.js'
 import { getEventPublisher } from '../../capabilities/events.js'
 import { getLogger } from '../../capabilities/logging.js'
 import { hasQ2tgSkipMarker } from '../../utils/QqLoopbackMarker.js'
-import { buildWorkModePrompt, hasConfiguredWorkMode, isWorkModeCommand, parseWorkMode, WORK_MODE_LABELS } from '../../work-mode-gate.js'
+import { isWorkModeCommand } from '../../work-mode-gate.js'
 import { PersonalPairProvisioner } from '../forward/services/PersonalPairProvisioner.js'
 import { AddFriendPickerHandler, AddGroupPickerHandler } from './handlers/AddGroupPickerHandler.js'
 import type { AddGroupCallbackContext } from './handlers/AddGroupPickerHandler.js'
@@ -32,102 +31,27 @@ import { loadPluginCommands as loadPluginCommandsFromRuntime, registerPluginComm
 import type { CommandCapablePluginContext, PluginCommandConfig, PluginCommandHooks } from './registry/PluginCommandLoader.js'
 import { CommandAccessChecker } from './services/CommandAccessChecker.js'
 import { ADD_FRIEND_CALLBACK_PREFIX, ADD_GROUP_CALLBACK_PREFIX, emptyInlineKeyboardMarkup, toAddTargetOptions, toInlineKeyboardMarkup } from './services/AddGroupPicker.js'
+import { CommandAccessService } from './services/CommandAccessService.js'
+import type { PermissionPluginExports } from './services/CommandAccessService.js'
+import { CommandPolicyService } from './services/CommandPolicyService.js'
 import { CommandRegistry } from './services/CommandRegistry.js'
 import { InteractiveStateManager } from './services/InteractiveStateManager.js'
 import { ThreadIdExtractor } from './services/ThreadIdExtractor.js'
+import { WorkModeCommands } from './services/WorkModeCommands.js'
 import { addForwardPairWithChatType, findPairByQQWithChatType, findPairByTGWithChatType, formatQqChatTypeLabel, qqChatTypeFromMessage } from './utils/ForwardPairChatType.js'
 import { isPairRebindable, isPairStillBound } from './utils/PairBindingState.js'
 
 const logger = getLogger('CommandsFeature')
 
 export { buildGroupOnlyCommandNotice, QQ_GROUP_ONLY_PLUGIN_COMMANDS } from './registry/GroupOnlyCommands.js'
-
-/**
- * 命令策略下始终放行的命令：恢复通道，避免 off/mention 配置误锁后无法自救。
- */
-export const COMMAND_POLICY_ALWAYS_ALLOWED = new Set(['start', 'workmode', 'cmdpolicy', 'help'])
-
-/**
- * 命令策略纯判定：返回 true 表示拦截。
- * slash: 全部放行；off: 仅放行恢复通道；mention: 需 @ 到本机器人。
- */
-export function evaluateCommandGate(policy: string | null | undefined, commandName: string, isSelfMentioned: boolean): boolean {
-  const name = commandName.toLowerCase()
-  if (COMMAND_POLICY_ALWAYS_ALLOWED.has(name))
-    return false
-  if (policy === 'off')
-    return true
-  if (policy === 'mention')
-    return !isSelfMentioned
-  return false
-}
+/** 命令策略门禁的纯判定（实现与说明见 services/CommandPolicyService.ts） */
+export { COMMAND_POLICY_ALWAYS_ALLOWED, evaluateCommandGate } from './services/CommandPolicyService.js'
 
 /**
  * 命令类型
  */
 export type CommandHandler = (msg: UnifiedMessage, args: string[]) => Promise<void>
 export type { Command }
-
-interface CommandPermissionResult { allowed: boolean, reason?: string }
-
-interface PermissionAuditEvent {
-  eventType: string
-  operatorId?: string
-  targetUserId?: string
-  instanceId?: number
-  commandName?: string
-  details?: Record<string, unknown>
-}
-
-interface PermissionServiceLike {
-  checkCommandPermission: (
-    userId: string,
-    commandName: string,
-    requiredLevel: number,
-    requireOwner: boolean,
-    instanceId?: number,
-  ) => Promise<CommandPermissionResult>
-  logAudit?: (event: PermissionAuditEvent) => Promise<void>
-}
-
-interface PermissionPluginExports {
-  permissionService: PermissionServiceLike
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null
-    ? value as Record<string, unknown>
-    : null
-}
-
-function toPermissionExports(value: unknown): PermissionPluginExports | null {
-  const candidate = asRecord(value)
-  if (!candidate) {
-    return null
-  }
-
-  const permissionService = asRecord(candidate.permissionService)
-  if (!permissionService || typeof permissionService.checkCommandPermission !== 'function') {
-    return null
-  }
-
-  return {
-    permissionService: {
-      checkCommandPermission: permissionService.checkCommandPermission as PermissionServiceLike['checkCommandPermission'],
-      logAudit: typeof permissionService.logAudit === 'function'
-        ? permissionService.logAudit as PermissionServiceLike['logAudit']
-        : undefined,
-    },
-  }
-}
-
-function resolvePermissionExports(entry: RuntimePluginHandle | undefined): PermissionPluginExports | null {
-  if (!entry) {
-    return null
-  }
-
-  return toPermissionExports(entry.plugin?.exports)
-}
 
 /**
  * 命令处理功能
@@ -138,7 +62,50 @@ export class CommandsFeature {
   private readonly permissionChecker: CommandAccessChecker
   private readonly stateManager: InteractiveStateManager
   private readonly commandContext: CommandContext
-  private permissionPlugin: PermissionPluginExports | null = null
+  private accessService?: CommandAccessService
+  private workModeService?: WorkModeCommands
+  private policyService?: CommandPolicyService
+
+  /**
+   * 权限判定 + 审计（实现见 services/CommandAccessService.ts）。
+   * 懒建：测试会用 `Object.create(CommandsFeature.prototype)` 直接搭实例再调私有方法。
+   */
+  private get commandAccess(): CommandAccessService {
+    if (!this.accessService) {
+      this.accessService = new CommandAccessService({
+        getInstanceId: () => this.instance.id,
+        isAdmin: userId => this.permissionChecker.isAdmin(userId),
+      })
+    }
+    return this.accessService
+  }
+
+  /** 工作模式命令（实现见 services/WorkModeCommands.ts） */
+  private get workModeCommands(): WorkModeCommands {
+    if (!this.workModeService) {
+      this.workModeService = new WorkModeCommands({
+        getInstance: () => this.instance,
+        isAdmin: userId => this.permissionChecker.isAdmin(userId),
+        reply: (msg, text) => this.replyWorkModeMessage(msg, text),
+      })
+    }
+    return this.workModeService
+  }
+
+  /** 命令策略门禁与 /cmdpolicy（实现见 services/CommandPolicyService.ts） */
+  private get commandPolicy(): CommandPolicyService {
+    if (!this.policyService) {
+      this.policyService = new CommandPolicyService({
+        getInstance: () => this.instance,
+        getBotUsername: () => this.tgBot.me?.username,
+        getQqUin: () => String((this.qqClient as any)?.uin ?? ''),
+        extractMentionedBots: (tgMsg, parts) => this.extractMentionedBotUsernames(tgMsg, parts),
+        extractThreadId: (msg, args) => this.commandContext.extractThreadId(msg, args),
+        reply: (msg, text) => this.replyWorkModeMessage(msg, text),
+      })
+    }
+    return this.policyService
+  }
 
   // 命令处理器
   private readonly helpHandler: HelpCommandHandler
@@ -209,95 +176,43 @@ export class CommandsFeature {
   }
 
   /**
-   * 延迟加载权限插件
+   * 权限插件导出（状态在 CommandAccessService 里；测试直接注入桩，故保留同名读写口）
+   */
+  private get permissionPlugin(): PermissionPluginExports | null {
+    return this.commandAccess.permissionPlugin
+  }
+
+  private set permissionPlugin(value: PermissionPluginExports | null) {
+    this.commandAccess.permissionPlugin = value
+  }
+
+  /**
+   * 延迟加载权限插件（实现见 services/CommandAccessService.ts）
    */
   private async initializePermissionPlugin() {
-    try {
-      const { getGlobalRuntime } = await import('@napgram/runtime-kit')
-      const runtime = getGlobalRuntime()
-
-      if (!runtime) {
-        return
-      }
-
-      const report = runtime.getLastReport()
-      const loadedPlugins = report?.loadedPlugins || []
-
-      const permPlugin = loadedPlugins.find((plugin: any) => plugin.id === 'permission-management')
-      let permissionExports = resolvePermissionExports(permPlugin)
-
-      if (!permissionExports) {
-        permissionExports = resolvePermissionExports(runtime.getPlugin('permission-management'))
-      }
-
-      if (permissionExports?.permissionService) {
-        this.permissionPlugin = permissionExports
-        logger.info('✓ Permission plugin integrated')
-      }
-    }
-    catch {
-      logger.warn('Plugin system not available, high-level commands will fail closed')
-    }
+    await this.commandAccess.initializePermissionPlugin()
   }
 
   /**
    * 权限服务可用性（供 /status 暴露 fail-closed 兜底状态）
    */
   getPermissionServiceStatus(): { available: boolean, reason?: string } {
-    if (this.permissionPlugin?.permissionService) {
-      return { available: true }
-    }
-
-    return {
-      available: false,
-      reason: '插件权限服务未加载，管理员/版主命令已按 fail-closed 拒绝',
-    }
+    return this.commandAccess.getStatus()
   }
 
   /**
-   * 检查命令权限
+   * 检查命令权限（实现见 services/CommandAccessService.ts）
    *
    * 权限插件不可用时按 **fail-closed** 处理：
    * 只有 level ≥ 3（USER / GUEST）的公开命令放行，需要 ADMIN / MODERATOR 的命令
    * 一律回落到本实例管理员判定（CommandAccessChecker），非管理员直接拒绝。
    */
   private async checkPermission(userId: string, command: Command): Promise<{ allowed: boolean, reason?: string }> {
-    if (this.permissionPlugin?.permissionService) {
-      const requiredLevel = command.permission?.level ?? (command.adminOnly ? 1 : 3)
-      const requireOwner = command.permission?.requireOwner ?? false
-
-      try {
-        return await this.permissionPlugin.permissionService.checkCommandPermission(
-          userId,
-          command.name,
-          requiredLevel,
-          requireOwner,
-          this.instance.id,
-        )
-      }
-      catch (error) {
-        logger.warn('Permission check failed, falling back to fail-closed CommandAccessChecker:', error)
-      }
-    }
-
-    const fallbackLevel = command.permission?.level ?? (command.adminOnly ? 1 : 3)
-    if (command.adminOnly || fallbackLevel <= 2) {
-      const isAdmin = this.permissionChecker.isAdmin(userId)
-      return {
-        allowed: isAdmin,
-        reason: isAdmin
-          ? undefined
-          : (command.adminOnly || fallbackLevel <= 1
-              ? '此命令仅限管理员使用'
-              : '权限服务不可用，该命令需要版主及以上权限，已按 fail-closed 拒绝'),
-      }
-    }
-
-    return { allowed: true }
+    return await this.commandAccess.checkPermission(userId, command)
   }
 
   /**
-   * 记录审计日志
+   * 记录审计日志（实现见 services/CommandAccessService.ts）
    */
   private async logAudit(event: {
     eventType: string
@@ -305,48 +220,23 @@ export class CommandsFeature {
     commandName: string
     reason?: string
   }): Promise<void> {
-    if (this.permissionPlugin?.permissionService?.logAudit) {
-      try {
-        await this.permissionPlugin.permissionService.logAudit({
-          eventType: event.eventType,
-          operatorId: event.userId,
-          commandName: event.commandName,
-          instanceId: this.instance.id,
-          details: event.reason ? { reason: event.reason } : {},
-        })
-      }
-      catch (error) {
-        logger.debug('Failed to log audit:', error)
-      }
-    }
+    await this.commandAccess.logAudit(event)
   }
 
   private isWorkModeConfigured(): boolean {
-    return hasConfiguredWorkMode(this.instance)
+    return this.workModeCommands.isConfigured()
   }
 
   private parseWorkMode(value: string | undefined): WorkMode | undefined {
-    return parseWorkMode(value)
+    return this.workModeCommands.resolveMode(value)
   }
 
   private buildWorkModePrompt(): string {
-    return buildWorkModePrompt(this.instance)
+    return this.workModeCommands.prompt()
   }
 
   private async applyWorkMode(mode: WorkMode): Promise<void> {
-    const setWorkMode = (this.instance as any).setWorkMode
-    if (typeof setWorkMode === 'function') {
-      await setWorkMode.call(this.instance, mode)
-      return
-    }
-
-    ;(this.instance as any).workMode = mode
-    if (mode === 'personal' && typeof (this.instance as any).startUserBot === 'function') {
-      await (this.instance as any).startUserBot()
-    }
-    else if (mode !== 'personal' && typeof (this.instance as any).stopUserBot === 'function') {
-      await (this.instance as any).stopUserBot()
-    }
+    await this.workModeCommands.applyMode(mode)
   }
 
   private async replyWorkModeMessage(msg: UnifiedMessage, text: string): Promise<void> {
@@ -364,6 +254,7 @@ export class CommandsFeature {
   /**
    * 命令策略门禁：多机器人群下控制斜线命令何时生效。
    * 策略优先级：pair.commandPolicy > 环境变量 COMMAND_POLICY（默认 slash）。
+   * 实现见 services/CommandPolicyService.ts（测试会直接调这个入口，故保留同名方法）。
    */
   private async blockCommandByPolicy(commandName: string, ctx: {
     platform: 'qq' | 'tg'
@@ -373,14 +264,7 @@ export class CommandsFeature {
     parts?: string[]
     threadId?: bigint | number
   }): Promise<boolean> {
-    try {
-      const policy = await this.resolveCommandPolicy(ctx)
-      return evaluateCommandGate(policy, commandName, this.isSelfMentioned(ctx))
-    }
-    catch (error) {
-      logger.debug(`[Commands] command policy check failed, falling back to slash: ${error}`)
-      return false
-    }
+    return await this.commandPolicy.block(commandName, ctx)
   }
 
   private async resolveCommandPolicy(ctx: {
@@ -389,78 +273,19 @@ export class CommandsFeature {
     msg?: UnifiedMessage
     threadId?: bigint | number
   }): Promise<string> {
-    const fallback = env.COMMAND_POLICY
-    const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
-    if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
-      return fallback
-    const pair = ctx.platform === 'tg'
-      ? await findPairByTGWithChatType(forwardMap, ctx.chatId, ctx.threadId as bigint | undefined, true)
-      : await findPairByQQWithChatType(forwardMap, this.instance.id, ctx.chatId, qqChatTypeFromMessage(ctx.msg!))
-    const raw = pair?.commandPolicy
-    return raw === 'slash' || raw === 'mention' || raw === 'off' ? raw : fallback
+    return await this.commandPolicy.resolvePolicy(ctx)
   }
 
   private isSelfMentioned(ctx: { platform: 'qq' | 'tg', msg?: UnifiedMessage, tgMsg?: Message, parts?: string[] }): boolean {
-    if (ctx.platform === 'tg') {
-      const myUsername = this.tgBot.me?.username?.toLowerCase()
-      if (!myUsername || !ctx.tgMsg)
-        return false
-      return this.extractMentionedBotUsernames(ctx.tgMsg, ctx.parts ?? []).has(myUsername)
-    }
-    const uin = String((this.qqClient as any)?.uin ?? '')
-    if (!uin || !ctx.msg)
-      return false
-    return (ctx.msg.content || []).some((c: any) => c?.type === 'at' && String(c?.data?.userId ?? '') === uin)
+    return this.commandPolicy.isSelfMentioned(ctx)
   }
 
   /**
    * 切换本会话的命令触发策略（admin only）：写入 pair.commandPolicy 并热更新。
+   * 实现见 services/CommandPolicyService.ts。
    */
   private async handleCommandPolicyCommand(msg: UnifiedMessage, args: string[]): Promise<void> {
-    const value = String(args[0] ?? '').trim().toLowerCase()
-    if (value !== 'slash' && value !== 'mention' && value !== 'off') {
-      await this.replyWorkModeMessage(msg, [
-        '用法: /cmdpolicy <slash|mention|off>',
-        '- slash: 默认，/ 命令即生效',
-        '- mention: 仅 @本机器人 时命令生效（多机器人群防误触）',
-        '- off: 本会话禁用斜线命令',
-      ].join('\n'))
-      return
-    }
-
-    const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
-    if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function') {
-      await this.replyWorkModeMessage(msg, '当前实例没有可用的转发绑定，无法设置会话级命令策略（可用环境变量 COMMAND_POLICY 设全局默认）。')
-      return
-    }
-
-    let pair: any
-    if (msg.platform === 'telegram') {
-      const threadId = this.commandContext.extractThreadId(msg, [])
-      pair = await findPairByTGWithChatType(forwardMap, msg.chat.id, threadId, true)
-    }
-    else {
-      pair = await findPairByQQWithChatType(forwardMap, this.instance.id, msg.chat.id, qqChatTypeFromMessage(msg))
-    }
-    if (!pair) {
-      await this.replyWorkModeMessage(msg, '未找到本会话对应的转发绑定（请先绑定后再设置）。')
-      return
-    }
-
-    const updated = await forwardMap.add({
-      qqRoomId: String(pair.qqRoomId),
-      qqChatType: pair.qqChatType === 'private' ? 'private' : pair.qqChatType === 'channel' ? 'channel' : 'group',
-      tgChatId: pair.tgChatId,
-      tgThreadId: pair.tgThreadId ? BigInt(pair.tgThreadId) : undefined,
-      commandPolicy: value,
-    })
-    if ((updated as any)?.commandPolicy === value) {
-      await this.replyWorkModeMessage(msg, `✅ 本会话命令策略已设置为 ${value}`)
-    }
-    else {
-      logger.warn(`[Commands] commandPolicy not persisted: expected ${value}, got ${(updated as any)?.commandPolicy}`)
-      await this.replyWorkModeMessage(msg, '⚠️ 策略设置未生效，请重试或检查日志。')
-    }
+    await this.commandPolicy.handleCommand(msg, args)
   }
 
   /**
@@ -495,26 +320,9 @@ export class CommandsFeature {
     }
   }
 
+  /** 工作模式命令（实现见 services/WorkModeCommands.ts） */
   private async handleWorkModeCommand(msg: UnifiedMessage, args: string[]): Promise<void> {
-    const mode = this.parseWorkMode(args[0])
-    if (!mode) {
-      await this.replyWorkModeMessage(msg, this.buildWorkModePrompt())
-      return
-    }
-
-    const userId = msg.platform === 'telegram'
-      ? `tg:u:${msg.sender.id}`
-      : `qq:u:${msg.sender.id}`
-    if (!this.permissionChecker.isAdmin(userId)) {
-      await this.replyWorkModeMessage(msg, '您没有权限设置工作模式')
-      return
-    }
-
-    await this.applyWorkMode(mode)
-    await this.replyWorkModeMessage(
-      msg,
-      `工作模式已设置为 ${WORK_MODE_LABELS[mode]}。\n现在可以继续使用绑定、转发和其他功能。`,
-    )
+    await this.workModeCommands.handle(msg, args)
   }
 
   private async blockUntilWorkModeConfigured(msg: UnifiedMessage, commandName: string): Promise<boolean> {
@@ -823,6 +631,7 @@ export class CommandsFeature {
   private createCommandHandlerTargets(): CommandHandlerTargets {
     return {
       workmode: (msg, args) => this.handleWorkModeCommand(msg, args),
+      cmdpolicy: (msg, args) => this.handleCommandPolicyCommand(msg, args),
       help: (msg, args) => this.helpHandler.execute(msg, args),
       status: (msg, args) => this.statusHandler.execute(msg, args),
       info: (msg, args) => this.infoHandler.execute(msg, args),

@@ -45,6 +45,8 @@ const EXPECTED_COMMANDS: Array<{
   { name: 'disable_tg_forward', aliases: [], description: '停止 TG → QQ 的转发', level: 1, adminOnly: true },
   { name: 'enable_tg_forward', aliases: [], description: '恢复 TG → QQ 的转发', level: 1, adminOnly: true },
   { name: 'info', aliases: ['信息'], description: '查看本群或选定消息的详情', level: 2, adminOnly: true },
+  // 阶段 2 新增：门禁早已实装但命令不可达，这里补上注册（权限=实例管理员）
+  { name: 'cmdpolicy', aliases: [], description: '设置本会话的命令触发策略（slash / mention / off）', usage: '/cmdpolicy <slash|mention|off>', level: 1, adminOnly: true },
 ]
 
 const asMessage = { id: '1', platform: 'telegram', chat: { id: '1', type: 'group' }, sender: { id: '9', name: 'tester' }, content: [], timestamp: 0 } as unknown as UnifiedMessage
@@ -52,6 +54,7 @@ const asMessage = { id: '1', platform: 'telegram', chat: { id: '1', type: 'group
 function makeTargets() {
   return {
     workmode: mock().mockResolvedValue(undefined),
+    cmdpolicy: mock().mockResolvedValue(undefined),
     help: mock().mockResolvedValue(undefined),
     status: mock().mockResolvedValue(undefined),
     info: mock().mockResolvedValue(undefined),
@@ -64,8 +67,8 @@ function makeTargets() {
 }
 
 describe('命令表 CommandCatalog', () => {
-  it('① 命令总数与拆分前一致（18 条内置命令，顺序不变）', () => {
-    expect(BUILTIN_COMMAND_DEFINITIONS).toHaveLength(18)
+  it('① 命令总数与拆分前一致（18 条内置命令 + 阶段 2 补注册的 cmdpolicy = 19，顺序不变）', () => {
+    expect(BUILTIN_COMMAND_DEFINITIONS).toHaveLength(19)
     expect(listCommandNames()).toEqual(EXPECTED_COMMANDS.map(command => command.name))
   })
 
@@ -114,11 +117,11 @@ describe('命令表 CommandCatalog', () => {
 
     const registryKeys = [...names, ...aliases.map(alias => alias.toLowerCase())]
     expect(new Set(registryKeys).size).toBe(registryKeys.length)
-    expect(registryKeys).toHaveLength(32)
+    expect(registryKeys).toHaveLength(33)
   })
 
-  it('统计接口：18 条命令 + 14 个别名 = 32 个注册键', () => {
-    expect(getCommandCatalogStats()).toEqual({ commands: 18, aliases: 14, registryKeys: 32 })
+  it('统计接口：19 条命令 + 14 个别名 = 33 个注册键', () => {
+    expect(getCommandCatalogStats()).toEqual({ commands: 19, aliases: 14, registryKeys: 33 })
   })
 
   it('findCommandDefinition 能按命令名和别名双向命中', () => {
@@ -130,7 +133,7 @@ describe('命令表 CommandCatalog', () => {
 })
 
 describe('命令表注册 CommandRegistrar', () => {
-  it('遍历命令表注册：18 条命令 + 14 个别名 → registry 里 32 个键', () => {
+  it('遍历命令表注册：19 条命令 + 14 个别名 → registry 里 33 个键', () => {
     const registry = new CommandRegistry()
     const registered: string[] = []
     const count = registerCatalogCommands(
@@ -141,10 +144,10 @@ describe('命令表注册 CommandRegistrar', () => {
       () => mock().mockResolvedValue(undefined),
     )
 
-    expect(count).toBe(18)
+    expect(count).toBe(19)
     expect(registered).toEqual(EXPECTED_COMMANDS.map(command => command.name))
-    expect(registry.getUniqueCommandCount()).toBe(18)
-    expect(registry.getAll().size).toBe(32)
+    expect(registry.getUniqueCommandCount()).toBe(19)
+    expect(registry.getAll().size).toBe(33)
   })
 
   it('别名解析到对应命令，description/usage/permission/adminOnly 原样带过去', () => {
@@ -189,6 +192,22 @@ describe('binding → handler 解析 CommandHandlerBinder', () => {
 
     await createCommandHandler({ kind: 'recall' }, targets)(asMessage, ['2'])
     expect(targets.recall).toHaveBeenCalledWith(asMessage, ['2'])
+  })
+
+  it('cmdpolicy 已接线：命令表 → registry → /cmdpolicy 处理器可达', async () => {
+    const targets = makeTargets()
+    const definition = findCommandDefinition('cmdpolicy')!
+    expect(definition.permission.level).toBe(1)
+    expect(definition.adminOnly).toBe(true)
+
+    const registry = new CommandRegistry()
+    registerCatalogCommands(
+      command => registry.register(command),
+      binding => createCommandHandler(binding, targets),
+    )
+    const command = registry.get('cmdpolicy')!
+    await command.handler(asMessage, ['mention'])
+    expect(targets.cmdpolicy).toHaveBeenCalledWith(asMessage, ['mention'])
   })
 
   it('bind 透传 chatType（bind 省略时保持 handler 默认分组语义）', async () => {

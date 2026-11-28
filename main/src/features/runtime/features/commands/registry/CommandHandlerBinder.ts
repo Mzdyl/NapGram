@@ -11,6 +11,7 @@ import type { CommandBinding, ForwardControlAction } from './CommandCatalog.js'
  */
 export interface CommandHandlerTargets {
   workmode: CommandHandler
+  cmdpolicy: CommandHandler
   help: CommandHandler
   status: CommandHandler
   info: CommandHandler
@@ -29,6 +30,8 @@ export function createCommandHandler(binding: CommandBinding, targets: CommandHa
   switch (binding.kind) {
     case 'workmode':
       return (msg, args) => targets.workmode(msg, args)
+    case 'cmdpolicy':
+      return (msg, args) => targets.cmdpolicy(msg, args)
     case 'help':
       return (msg, args) => targets.help(msg, args)
     case 'status':
