@@ -1,6 +1,7 @@
 import { runtimeFileIO } from '../bun-file-io.js'
 import { getLogger } from '../shared-runtime.js'
 import { spawnFileWithBun } from './bun-spawn.js'
+import { withFfmpegSlot } from './ffmpeg-gate.js'
 
 const bunRuntime = (globalThis as typeof globalThis & {
   Bun: {
@@ -27,17 +28,21 @@ export default async function tgsToGif(tgsPath: string, outputPath?: string): Pr
     logger.debug(`[tgs2gif] TGS decompressed to ${jsonPath}`)
 
     // 2. 使用lottie_to_png渲染每一帧为PNG
+    //    注意：tgs2gif 不直接调 ffmpeg，但「512 帧 PNG + gifski 编码」的内存/CPU 峰值比单个
+    //    ffmpeg 更高，所以和 ffmpeg 共用同一道进程级闸门（一个槽位包住渲染+编码，避免交错）
     logger.debug(`[tgs2gif] Rendering frames with lottie_to_png...`)
 
-    await spawnFileWithBun('/usr/bin/lottie_to_png', [
-      '--width',
-      '512',
-      '--height',
-      '512',
-      '--output',
-      tempDir,
-      jsonPath,
-    ])
+    await withFfmpegSlot(async () => {
+      await spawnFileWithBun('/usr/bin/lottie_to_png', [
+        '--width',
+        '512',
+        '--height',
+        '512',
+        '--output',
+        tempDir,
+        jsonPath,
+      ])
+    })
 
     // 3. 收集生成的PNG文件
     const allFiles = await runtimeFileIO.readdir(tempDir)
@@ -52,21 +57,23 @@ export default async function tgsToGif(tgsPath: string, outputPath?: string): Pr
 
     logger.debug(`[tgs2gif] Generated ${pngFiles.length} frames, encoding to GIF...`)
 
-    // 4. 使用gifski编码成GIF
-    await spawnFileWithBun('/usr/bin/gifski', [
-      '--quiet',
-      '-o',
-      outPath,
-      '--fps',
-      '50',
-      '--width',
-      '512',
-      '--height',
-      '512',
-      '--quality',
-      '90',
-      ...pngFiles,
-    ])
+    // 4. 使用gifski编码成GIF（同样过闸门；与上面分开取槽，保持原有错误边界）
+    await withFfmpegSlot(async () => {
+      await spawnFileWithBun('/usr/bin/gifski', [
+        '--quiet',
+        '-o',
+        outPath,
+        '--fps',
+        '50',
+        '--width',
+        '512',
+        '--height',
+        '512',
+        '--quality',
+        '90',
+        ...pngFiles,
+      ])
+    })
 
     logger.info(`[tgs2gif] Successfully converted to ${outPath}`)
     return outPath

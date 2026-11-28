@@ -1,10 +1,11 @@
 import { decode, encode } from 'silk-wasm'
 import { runtimeFileIO } from '../bun-file-io.js'
-import { spawnFileWithBun } from './bun-spawn.js'
+import { runFfmpegGated } from './ffmpeg-gate.js'
 import { temp } from '../shared-runtime.js'
 
 async function runFfmpeg(args: string[]) {
-  await spawnFileWithBun('ffmpeg', args)
+  // PCM↔OGG 也走同一个进程级闸门：语音和 gif 抢的是同一池内存
+  await runFfmpegGated(args)
 }
 
 function conventPcmToOgg(pcmPath: string, savePath: string): Promise<void> {

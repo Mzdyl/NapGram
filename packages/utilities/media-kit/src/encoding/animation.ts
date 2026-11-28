@@ -1,6 +1,6 @@
 import { runtimeFileIO } from '../bun-file-io.js'
 import { getLogger, temp } from '../shared-runtime.js'
-import { spawnFileWithBun } from './bun-spawn.js'
+import { runFfmpegGated } from './ffmpeg-gate.js'
 import convertWithFfmpeg from './convertWithFfmpeg.js'
 
 const logger = getLogger('AnimationConverter')
@@ -122,7 +122,8 @@ export async function toTelegramAnimationMp4(source: Uint8Array | string): Promi
     await runtimeFileIO.write(input.path, buffer)
     logger.debug(`[animation] converting ${buffer.length}B → mp4`)
 
-    await spawnFileWithBun('ffmpeg', [
+    // GIF/WebP → MP4 是全链路最重的转码之一（解码 + libx264），必须过闸门
+    await runFfmpegGated([
       '-y',
       '-i',
       input.path,

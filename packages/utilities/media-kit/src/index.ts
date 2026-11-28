@@ -3,6 +3,17 @@ export { createBunFileIO, createRuntimeFileIO, isBunFileIOAvailable, runtimeFile
 export type { BunFileIO, BunFileLike, BunFileRuntime, FileStatLike } from './bun-file-io.js'
 export { BunSpawnError, spawnFileWithBun } from './encoding/bun-spawn.js'
 export type { BunSpawnProcess, BunSpawnResult, BunSpawnRuntime } from './encoding/bun-spawn.js'
+export {
+  DEFAULT_FFMPEG_CONCURRENCY,
+  getFfmpegConcurrencyLimit,
+  getFfmpegGateStats,
+  parseConcurrencyLimit,
+  resetFfmpegGateForTests,
+  runFfmpegGated,
+  setFfmpegConcurrencyLimit,
+  withFfmpegSlot,
+} from './encoding/ffmpeg-gate.js'
+export type { FfmpegGateStats, RunFfmpegGatedOptions } from './encoding/ffmpeg-gate.js'
 export { default as tgsToGif } from './encoding/tgsToGif.js'
 export { default as silk } from './encoding/silk.js'
 export { default as convert, isAnimatedStickerSource, toTelegramStickerWebp } from './convert.js'

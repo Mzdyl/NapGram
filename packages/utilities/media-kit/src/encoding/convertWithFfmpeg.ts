@@ -1,6 +1,6 @@
 import { getLogger } from '../shared-runtime.js'
 import { runtimeFileIO } from '../bun-file-io.js'
-import { spawnFileWithBun } from './bun-spawn.js'
+import { runFfmpegGated } from './ffmpeg-gate.js'
 
 const logger = getLogger('convertWithFfmpeg')
 
@@ -30,7 +30,8 @@ export default async function (sourcePath: string, targetPath: string, format: s
     }
 
     logger.debug(`正在启动 ffmpeg: ffmpeg ${args.join(' ')}`)
-    await spawnFileWithBun('ffmpeg', args)
+    // 统一过进程级闸门：超过 FFMPEG_CONCURRENCY（默认 2）的任务在这里排队，不再无限 fork
+    await runFfmpegGated(args)
   }
   catch (e) {
     logger.error(e, 'ffmpeg 转换失败')
