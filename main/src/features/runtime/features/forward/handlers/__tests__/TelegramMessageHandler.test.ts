@@ -145,7 +145,7 @@ describe('telegramMessageHandler', () => {
     expect(sent.content.find((s: any) => s.type === 'reply').data.peer.chatType).toBe(1)
   })
 
-  it('sends a video hint and uses the group forward API for media', async () => {
+  it('sends video inline instead of wrapping it in a merged forward', async () => {
     deps.getNicknameMode.mockReturnValue('11')
     await handler.handleTGMessage(makeTgMsg(), makePair(), {
       id: 'u1',
@@ -155,11 +155,13 @@ describe('telegramMessageHandler', () => {
       content: [{ type: 'video', data: { file: 'v.mp4' } }],
     } as any)
 
-    expect(deps.qqClient.sendMessage).toHaveBeenCalledWith('20002', expect.objectContaining({
-      content: [expect.objectContaining({ type: 'text' })],
-    }))
-    expect(String(deps.qqClient.sendMessage.mock.calls[0][1].content[0].data.text)).toContain('发来一个视频')
-    expect(deps.qqClient.sendGroupForwardMsg).toHaveBeenCalledWith('20002', [expect.objectContaining({ type: 'node' })])
+    // A video is a first-class OneBot segment: mailing it through a merged
+    // forward turns it into a "chat history" bubble on the QQ side.
+    expect(deps.qqClient.sendGroupForwardMsg).not.toHaveBeenCalled()
+    const videoCall = deps.qqClient.sendMessage.mock.calls.find(
+      (call: any) => Array.isArray(call[1]?.content) && call[1].content.some((seg: any) => seg.type === 'video'),
+    )
+    expect(videoCall).toBeTruthy()
   })
 
   it('uses the file action text for file media', async () => {
@@ -213,7 +215,8 @@ describe('telegramMessageHandler', () => {
       platform: 'telegram',
       sender: { id: '100', name: 'TgUser' },
       chat: { id: '-100400', type: 'group' },
-      content: [{ type: 'video', data: { file: 'v.mp4' } }],
+      // files cannot be sent as a plain segment, so they keep the merged-forward path
+      content: [{ type: 'file', data: { file: 'f.bin', filename: 'f.bin' } }],
     } as any)
 
     expect(sendPrivateForwardMessage).toHaveBeenCalledWith(expect.objectContaining({ user_id: '20002' }))
@@ -247,7 +250,7 @@ describe('telegramMessageHandler', () => {
       platform: 'telegram',
       sender: { id: '100', name: 'TgUser' },
       chat: { id: '-100400', type: 'group' },
-      content: [{ type: 'video', data: { file: 'v.mp4' } }],
+      content: [{ type: 'file', data: { file: 'f.bin', filename: 'f.bin' } }],
     } as any)
 
     // the group path returns the raw NapCat receipt; without a success flag

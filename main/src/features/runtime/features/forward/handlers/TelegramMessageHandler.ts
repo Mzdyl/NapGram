@@ -1,5 +1,5 @@
 import type { Message } from '@mtcute/core'
-import type { UnifiedMessage } from '@napgram/message-kit'
+import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
 import type { IQQClient } from '../../../runtime-types.js'
 import type { ReplyResolver } from '../services/ReplyResolver.js'
 import type { MediaGroupHandler } from './MediaGroupHandler.js'
@@ -78,6 +78,90 @@ export class TelegramMessageHandler {
     return this.qqClient.sendMessage(qqRoomId, fallbackMsg)
   }
 
+  /** R7: 统一拼昵称标签，带上「转发自 X」（来源由 converter 写进 metadata.forwardedFrom）。 */
+  private senderLabel(msg: UnifiedMessage): string {
+    const forwardedFrom = (msg.metadata?.forwardedFrom ?? (msg as any).senderLabel) as string | undefined
+    return forwardedFrom ? `${msg.sender.name} 转发自 ${forwardedFrom}` : msg.sender.name
+  }
+
+  /** 提示语（「发来一个视频/文件」）。失败不影响主流程。 */
+  private async sendHint(pair: any, unified: UnifiedMessage, actionText: string): Promise<void> {
+    try {
+      const hintMsg: UnifiedMessage = {
+        id: `${unified.id}_hint`,
+        platform: 'qq',
+        sender: unified.sender,
+        chat: { id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
+        content: [{ type: 'text', data: { text: `${this.senderLabel(unified)}：\n${actionText}` } }],
+        timestamp: Date.now(),
+      }
+      await this.qqClient.sendMessage(String(pair.qqRoomId), hintMsg)
+    }
+    catch (e) {
+      logger.warn('Failed to send hint message:', e)
+    }
+  }
+
+  /** 把整条消息塞进一个合并转发节点（R2 的 video 回退、R3 的上传失败回退共用）。 */
+  private async sendMergedForward(pair: any, unified: UnifiedMessage, replySegment: any[]) {
+    const showTGToQQNickname = this.getNicknameMode(pair)[1] === '1'
+    const mediaSegments = [
+      ...replySegment.map(r => ({ type: r.type, data: r.data })),
+      ...(await messageConverter.toNapCat(unified)),
+    ]
+    const node = {
+      type: 'node',
+      data: {
+        name: showTGToQQNickname ? unified.sender.name : 'Anonymous',
+        uin: this.qqClient.uin,
+        content: mediaSegments,
+      },
+    }
+    const fallbackMsg = this.createQqMessage(unified, pair, mediaSegments)
+    return this.sendForwardSegments(pair, node, fallbackMsg)
+  }
+
+  /** R3: 上传一个文件到 QQ（群文件 / 好友文件）。返回 false 表示应退回合并转发。 */
+  private async uploadFileToQQ(pair: any, content: MessageContent): Promise<boolean> {
+    const qqRoomId = String(pair.qqRoomId)
+    const name = content?.data?.filename || 'file'
+    const src = content?.data?.file || content?.data?.url
+    if (typeof src !== 'string' || !src) {
+      logger.warn(`[Forward][TG->QQ] file upload skipped, no usable source: ${name}`)
+      return false
+    }
+
+    const isPrivate = this.getQqChatType(pair) === 'private'
+    const upload = isPrivate ? this.qqClient.uploadPrivateFile : this.qqClient.uploadGroupFile
+    if (typeof upload !== 'function') {
+      logger.warn(`[Forward][TG->QQ] ${isPrivate ? 'uploadPrivateFile' : 'uploadGroupFile'} unavailable, fallback to merged forward: ${name}`)
+      return false
+    }
+
+    try {
+      // MediaPreparer 产出的 file 是本服务 WEB_ENDPOINT 的绝对 URL，
+      // 交给 NapCat 自己下载（与图片同一条通路，不依赖共享卷）。
+      await upload.call(this.qqClient, qqRoomId, src, name)
+      logger.info(`[Forward][TG->QQ] file uploaded to QQ ${qqRoomId}: ${name}`)
+      return true
+    }
+    catch (e) {
+      logger.warn(e, `[Forward][TG->QQ] file upload failed, fallback to merged forward: ${name}`)
+      return false
+    }
+  }
+
+  /** 失败降级：至少回一条文本，绝不静默丢弃整条消息。 */
+  private async sendFailureHint(pair: any, unified: UnifiedMessage, text: string): Promise<void> {
+    try {
+      const segments = [{ type: 'text', data: { text } }]
+      await this.qqClient.sendMessage(String(pair.qqRoomId), this.createQqMessage(unified, pair, segments))
+    }
+    catch (e) {
+      logger.warn(`[Forward][TG->QQ] failed to send failure hint "${text}"`, e)
+    }
+  }
+
   async handleTGMessage(tgMsg: Message, pair: any, preUnified?: UnifiedMessage): Promise<void> {
     const startTime = Date.now()
     try {
@@ -134,80 +218,104 @@ export class TelegramMessageHandler {
         }
       }
 
-      const hasMedia = unified.content.some(c => ['video', 'file'].includes(c.type))
-      const hasSplitMedia = unified.content.some(c => ['audio', 'image'].includes(c.type))
+      // R2: video 不再走合并转发 —— Q2TG 把 video 当「不可链式」元素单独发一条，
+      // QQ 端可内联播放；NapGram 的相册路径（MediaGroupHandler.ts:99-101）也早就在
+      // 非 node 场景发 video 段，所以这是既有能力而不是新路径。
+      // 仍然进合并转发的只剩 file（NapCat 的 send_*_msg 没有可靠的 file 元素承载），
+      // 而 file 现在优先走上传 API（R3），合并转发只是它的回退。
+      // 用 String(c.type) 比较：animation 是 message-kit 新增的内容类型，
+      // 这里不 import 任何可能还不存在的类型。
+      const hasMedia = unified.content.some(c => ['file'].includes(String(c.type)))
+      const hasSplitMedia = unified.content.some(c =>
+        ['audio', 'image', 'animation', 'video'].includes(String(c.type)),
+      )
       const nicknameMode = this.getNicknameMode(pair)
       const showTGToQQNickname = nicknameMode[1] === '1'
 
       let receipt
 
       if (hasMedia) {
-        // 使用合并转发 (Video, File)
-        const mediaSegments = [
-          ...replySegment.map(r => ({ type: r.type, data: r.data })),
-          ...(await messageConverter.toNapCat(unified)),
-        ]
+        // R3: 文件优先走 QQ 群文件 / 好友文件上传（可预览、可下载、长期留在文件列表），
+        // 只有上传失败的文件才退回合并转发。Q2TG 的做法见 ForwardService.ts:880-910。
+        const fileContents = unified.content.filter(c => ['file'].includes(String(c.type)))
+        const notUploaded: MessageContent[] = []
+        for (const file of fileContents) {
+          const uploaded = await this.uploadFileToQQ(pair, file)
+          if (!uploaded)
+            notUploaded.push(file)
+        }
+        // 同一条消息里若还夹着图片/视频等其它媒体，上传成功后也还得把它们发出去，
+        // 这种情况统一走合并转发（老行为），避免「只发了说明文本、媒体消失」。
+        const otherMediaPresent = unified.content.some(c =>
+          ['audio', 'image', 'animation', 'video'].includes(String(c.type)),
+        )
 
-        // 构造提示语
-        if (showTGToQQNickname) {
-          let actionText = '发来一条消息'
-          if (unified.content.some(c => c.type === 'video'))
-            actionText = '发来一个视频'
-          else if (unified.content.some(c => c.type === 'file'))
-            actionText = '发来一个文件'
+        if (notUploaded.length === 0 && !otherMediaPresent) {
+          // 全部上传成功：聊天气泡里补一条文本说明（对齐 Q2TG 的「文件：名 / 大小」），
+          // 同时给这条消息映射一个 message_id。
+          const summary = fileContents.map((c) => {
+            const name = c.data?.filename || 'file'
+            const size = typeof c.data?.size === 'number' ? ` (${c.data.size} B)` : ''
+            return `文件：${name}${size}`
+          }).join('\n')
+          const label = showTGToQQNickname ? `${this.senderLabel(unified)}：\n` : ''
+          const segments = [
+            ...replySegment.map(r => ({ type: r.type, data: r.data })),
+            { type: 'text', data: { text: `${label}${summary}` } },
+          ]
+          receipt = await this.qqClient.sendMessage(
+            String(pair.qqRoomId),
+            this.createQqMessage(unified, pair, segments),
+          )
+        }
+        else {
+          // 有文件上传失败（或还夹着其它媒体）：把「没上传成功的文件 + 所有非文件内容」
+          // 塞进一个转发节点，保证不丢（这就是原来的行为，只是不再是默认路径）。
+          logger.warn(
+            `[Forward][TG->QQ] ${notUploaded.length}/${fileContents.length} file(s) not uploaded (otherMedia=${otherMediaPresent}), fallback to merged forward: tg=${tgMsg.id}`,
+          )
+          if (showTGToQQNickname)
+            await this.sendHint(pair, unified, '发来一个文件')
 
-          // 发送提示消息
+          const forwardUnified: UnifiedMessage = {
+            ...unified,
+            content: unified.content.filter(c => !fileContents.includes(c) || notUploaded.includes(c)),
+          }
           try {
-            let hintText = ''
-            if (actionText) {
-              hintText = `${unified.sender.name}：\n${actionText}`
-            }
-            else {
-              hintText = `${unified.sender.name} ${actionText}` // Fallback
-            }
-
-            const hintMsg: UnifiedMessage = {
-              id: `${unified.id}_hint`,
-              platform: 'qq',
-              sender: unified.sender,
-              chat: { id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
-              content: [{ type: 'text', data: { text: hintText } }],
-              timestamp: Date.now(),
-            }
-            await this.qqClient.sendMessage(String(pair.qqRoomId), hintMsg)
+            receipt = await this.sendMergedForward(pair, forwardUnified, replySegment)
           }
           catch (e) {
-            logger.warn('Failed to send hint message:', e)
+            logger.warn('[Forward][TG->QQ] merged-forward fallback for file failed:', e)
+            receipt = { success: false, messageId: '', error: (e as any)?.message ?? String(e) }
+          }
+
+          // 连回退的合并转发都失败：文件真的没送到，回一条文本而不是静默丢弃。
+          if (receipt && receipt.success === false) {
+            const hintText = notUploaded
+              .map(c => `[文件发送失败: ${c.data?.filename || 'file'}]`)
+              .join('\n')
+            await this.sendFailureHint(pair, unified, hintText)
           }
         }
-
-        const node = {
-          type: 'node',
-          data: {
-            name: showTGToQQNickname ? unified.sender.name : 'Anonymous', // 控制节点名称
-            uin: this.qqClient.uin, // 使用 Bot 的 UIN，但显示 TG 用户名
-            content: mediaSegments,
-          },
-        }
-
-        const fallbackMsg = this.createQqMessage(unified, pair, mediaSegments)
-        receipt = await this.sendForwardSegments(pair, node, fallbackMsg)
       }
       else if (hasSplitMedia) {
-        // 语音和图片消息特殊处理：分两次调用 API 发送
+        // 语音、图片、动图、视频消息特殊处理：分两次调用 API 发送
         let actionText = ''
         if (showTGToQQNickname) {
-          if (unified.content.some(c => c.type === 'image'))
+          if (unified.content.some(c => ['image', 'animation'].includes(String(c.type))))
             actionText = '发来一张图片'
-          else if (unified.content.some(c => c.type === 'audio'))
+          else if (unified.content.some(c => String(c.type) === 'audio'))
             actionText = '发来一条语音'
+          else if (unified.content.some(c => String(c.type) === 'video'))
+            actionText = '发来一个视频'
         }
 
         const headerText = showTGToQQNickname
-          ? (actionText ? `${unified.sender.name}：\n${actionText}` : `${unified.sender.name}：\n`)
+          ? (actionText ? `${this.senderLabel(unified)}：\n${actionText}` : `${this.senderLabel(unified)}：\n`)
           : ''
+        const splitMediaTypes = ['audio', 'image', 'animation', 'video']
         const textSegments = unified.content.filter(c =>
-          !['audio', 'image'].includes(c.type)
+          !splitMediaTypes.includes(String(c.type))
           && !(c.type === 'text' && !c.data.text),
         )
 
@@ -233,8 +341,10 @@ export class TelegramMessageHandler {
           await this.qqClient.sendMessage(String(pair.qqRoomId), headerMsg)
         }
 
-        // 2. 发送媒体 (Audio, Image)
-        const mediaSegments = unified.content.filter(c => ['audio', 'image'].includes(c.type))
+        // 2. 发送媒体 (Audio, Image, Animation, Video)
+        const mediaSegments = unified.content.filter(c =>
+          ['audio', 'image', 'animation', 'video'].includes(String(c.type)),
+        )
         const mediaMsg: UnifiedMessage = {
           ...unified,
           chat: { ...unified.chat, id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
@@ -242,10 +352,27 @@ export class TelegramMessageHandler {
         }
 
         receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), mediaMsg)
+
+        // R2: 内联 video 被 QQ 拒（超大小/超时长/上传超时）时，退回原来的合并转发，
+        // 宁可变成聊天记录也不丢消息；连转发都失败才回 `[视频发送失败]`。
+        if (unified.content.some(c => String(c.type) === 'video') && receipt && receipt.success === false) {
+          logger.warn(
+            `[Forward][TG->QQ] inline video rejected (${receipt.error ?? 'unknown'}), falling back to merged forward: tg=${tgMsg.id}`,
+          )
+          try {
+            receipt = await this.sendMergedForward(pair, unified, replySegment)
+          }
+          catch (e) {
+            logger.warn('[Forward][TG->QQ] merged-forward fallback for video failed:', e)
+            receipt = { success: false, messageId: '', error: (e as any)?.message ?? String(e) }
+          }
+          if (receipt && receipt.success === false)
+            await this.sendFailureHint(pair, unified, '[视频发送失败]')
+        }
       }
       else {
         // 普通文本消息，保持原样
-        const headerText = showTGToQQNickname ? `${unified.sender.name}:\n` : ''
+        const headerText = showTGToQQNickname ? `${this.senderLabel(unified)}:\n` : ''
         // Convert to NapCat segments first, then add reply
         const baseSegments = await messageConverter.toNapCat(unified)
 
@@ -259,6 +386,23 @@ export class TelegramMessageHandler {
 
         const qqMsg = this.createQqMessage(unified, pair, segments)
         receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), qqMsg)
+
+        // R2 兜底：视频若因内容组合落到这里（例如同时带 file 之外的边界情况），
+        // 内联失败同样回退合并转发，不让整条消息消失。
+        if (unified.content.some(c => String(c.type) === 'video') && receipt && receipt.success === false) {
+          logger.warn(
+            `[Forward][TG->QQ] inline video rejected (${receipt.error ?? 'unknown'}), falling back to merged forward: tg=${tgMsg.id}`,
+          )
+          try {
+            receipt = await this.sendMergedForward(pair, unified, replySegment)
+          }
+          catch (e) {
+            logger.warn('[Forward][TG->QQ] merged-forward fallback for video failed:', e)
+            receipt = { success: false, messageId: '', error: (e as any)?.message ?? String(e) }
+          }
+          if (receipt && receipt.success === false)
+            await this.sendFailureHint(pair, unified, '[视频发送失败]')
+        }
       }
 
       if (receipt.success) {
