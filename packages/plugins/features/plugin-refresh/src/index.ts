@@ -1,169 +1,464 @@
-import { definePlugin } from '@napgram/sdk';
-import type { PluginContext, MessageEvent } from '@napgram/sdk';
+import { definePlugin } from '@napgram/sdk'
+import type { MessageEvent, PluginContext } from '@napgram/sdk'
+
+/**
+ * `/refresh`、`/refresh_all` —— 把当前 TG 会话的「QQ 侧资料」重新拉一遍。
+ *
+ * - QQ **群**绑定：QQ 群名 → TG 标题，QQ 群头像 → 会话头像，QQ 群公告 → TG 简介。
+ * - QQ **好友**绑定：QQ 昵称 → `QQ 好友 <昵称>`，QQ 好友头像 → 会话头像；
+ *   好友没有「群公告」这个概念，简介保持不动。
+ *
+ * 好友为什么有意义（不是硬凑）：个人模式的 `PersonalPairProvisioner.provision()` 走的是
+ * `client.createSupergroup()` 建群（title = `QQ 好友 <昵称>`，带 description），建完再
+ * `setProfilePhoto()` 写 QQ 好友头像；`PersonalSyncService.syncPair()` 每小时还会对
+ * `qqChatType === 'private'` 的 pair 再跑一次 `editTitle` / `setProfilePhoto`。
+ * 也就是说好友绑定的 TG 侧本来就是一个可以改标题和头像的**群**，`/refresh` 只是把
+ * 「每小时自动同步」提前到现在做一次。因此标题格式必须和 `PersonalSyncService` 逐字一致，
+ * 否则手动刷新和每小时同步会互相覆盖，标题来回跳。
+ *
+ * 唯一没有意义的场景是「好友绑在 TG 私聊里」（`/bindfriend` 在私聊里执行）：私聊没有群名、
+ * 没有群头像，此时给出准确提示而不是去调注定失败的接口。
+ */
+
+const MAX_TITLE_LENGTH = 120
+
+type PairKind = 'group' | 'friend' | 'channel'
+
+type StepState = 'ok' | 'failed' | 'skipped'
+
+interface RefreshPairLike {
+  qqRoomId: string | number | bigint
+  qqChatType?: string | null
+  qqDisplayName?: string | null
+  tgChatId?: string | number | bigint
+}
+
+interface TgProfileChat {
+  editTitle?: (title: string) => Promise<unknown>
+  setProfilePhoto?: (photo: Uint8Array) => Promise<unknown>
+  editAbout?: (about: string) => Promise<unknown>
+}
+
+interface TgChatAgent {
+  getChat: (chatId: unknown) => Promise<unknown>
+}
+
+type ProfileMethod = 'editTitle' | 'setProfilePhoto' | 'editAbout'
+
+const STEP_LABELS: Record<StepState, string> = {
+  ok: '已更新',
+  failed: '更新失败（缺少权限或网络错误）',
+  skipped: '已跳过（当前会话不支持）',
+}
+
+function cleanDisplayName(value: unknown): string {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+}
+
+/**
+ * 与 `PersonalSyncService.syncPair()` 的 `expectedTitle` 公式逐字一致：
+ * 先压空白，再拼 `QQ 好友 ` 前缀，最后剥掉 `<>` 并截断到 120 字。
+ */
+function buildFriendTitle(displayName: string): string {
+  return `QQ 好友 ${displayName}`.replace(/[<>]/g, '').slice(0, MAX_TITLE_LENGTH).trim()
+}
+
+function buildQqGroupAvatarUrl(groupId: string, size: 40 | 100 | 140 | 640 = 640): string {
+  const gid = String(groupId || '').trim()
+  return `https://p.qlogo.cn/gh/${gid}/${gid}/${size}/`
+}
+
+function buildQqFriendAvatarUrl(userId: string, size = 640): string {
+  const uid = String(userId || '').trim()
+  return `https://q.qlogo.cn/g?b=qq&nk=${uid}&s=${size}`
+}
+
+async function fetchBytes(url: string): Promise<Uint8Array> {
+  const res = await fetch(url)
+  if (!res.ok)
+    throw new Error(`Fetch failed: ${res.status} ${res.statusText}`)
+  return new Uint8Array(await res.arrayBuffer())
+}
+
+function resolvePairKind(pair: RefreshPairLike | null | undefined): PairKind {
+  const raw = String(pair?.qqChatType ?? '').trim().toLowerCase()
+  if (raw === 'private' || raw === 'friend')
+    return 'friend'
+  if (raw === 'channel')
+    return 'channel'
+  return 'group'
+}
+
+/** TG 侧是不是私聊（私聊没有群名/群头像可同步）。 */
+function isPrivateChat(event: MessageEvent): boolean {
+  return String((event as { channelType?: string }).channelType ?? '') === 'private'
+}
+
+/**
+ * 可用 agent 顺序：UserBot 优先。个人模式的自动建群是 UserBot 建的，它才是群主，
+ * `changeInfo` 一定够；Bot 只是被邀进群的管理员，建群时提权失败就没法改标题。
+ * 群模式没有 UserBot 时自然退化到 Bot（与 `/refresh` 改造前一致）。
+ */
+function getChatAgents(event: MessageEvent): TgChatAgent[] {
+  const instance = (event as { instance?: { tgUserBot?: unknown } }).instance
+  const candidates = [instance?.tgUserBot, (event as { tg?: unknown }).tg]
+  const agents: TgChatAgent[] = []
+  for (const candidate of candidates) {
+    const agent = candidate as TgChatAgent | null | undefined
+    if (!agent || typeof agent.getChat !== 'function' || agents.includes(agent))
+      continue
+    agents.push(agent)
+  }
+  return agents
+}
+
+/**
+ * 每次命令调用内按 chatId 记忆化：同一个会话的标题/头像/简介三步只 `getChat` 一次，
+ * 而 `/refresh_all` 里每个 pair 也只需解析一次。
+ */
+function createChatResolver(event: MessageEvent): (tgChatId: number) => Promise<TgProfileChat[]> {
+  const agents = getChatAgents(event)
+  const cache = new Map<number, Promise<TgProfileChat[]>>()
+
+  return async (tgChatId: number) => {
+    const cached = cache.get(tgChatId)
+    if (cached)
+      return await cached
+
+    const pending = (async () => {
+      const resolved = await Promise.all(agents.map(async (agent) => {
+        try {
+          const chat = await agent.getChat(tgChatId)
+          return chat && typeof chat === 'object' ? chat as TgProfileChat : null
+        }
+        catch {
+          // 该 agent 不在这个会话里（群模式没有 UserBot / UserBot 没被邀进自动建的群）
+          return null
+        }
+      }))
+      return resolved.filter((chat): chat is TgProfileChat => Boolean(chat))
+    })()
+
+    cache.set(tgChatId, pending)
+    return await pending
+  }
+}
+
+/**
+ * 在候选 chat 上执行一个资料步骤，返回结果状态。
+ * 第一个 agent 失败（多半是 Bot 没有 changeInfo）就换下一个，全部失败才算 `failed`。
+ */
+async function applyProfileStep(
+  chats: TgProfileChat[],
+  method: ProfileMethod,
+  value: string | Uint8Array,
+): Promise<StepState> {
+  const capable = chats.filter(chat => typeof chat[method] === 'function')
+  if (!capable.length)
+    return 'skipped'
+
+  for (const chat of capable) {
+    const fn = chat[method] as ((arg: string | Uint8Array) => Promise<unknown>) | undefined
+    if (!fn)
+      continue
+    try {
+      await fn.call(chat, value)
+      return 'ok'
+    }
+    catch {
+      // 权限不足 / 会话类型不支持 → 换下一个 agent
+    }
+  }
+
+  return 'failed'
+}
+
+/**
+ * 取 QQ 侧显示名：优先 typed client，再退到底层 OneBot action，最后退回绑定时存下的名字。
+ * 好友走 `getFriendInfo`（→ `get_stranger_info`），群走 `getGroupInfo`（→ `get_group_info`）。
+ */
+async function resolveQqDisplayName(
+  qq: unknown,
+  kind: 'group' | 'friend',
+  qqRoomId: string,
+  fallbackName?: string | null,
+): Promise<string | null> {
+  const client = qq as {
+    getFriendInfo?: (uin: string) => Promise<{ name?: string } | null>
+    getGroupInfo?: (groupId: string) => Promise<{ name?: string } | null>
+    callApi?: (method: string, params?: Record<string, unknown>) => Promise<any>
+  } | null | undefined
+  const fallback = cleanDisplayName(fallbackName)
+
+  if (kind === 'friend') {
+    try {
+      const info = await client?.getFriendInfo?.(qqRoomId)
+      const name = cleanDisplayName(info?.name)
+      if (name)
+        return name
+    }
+    catch {
+      // 退回 callApi 兜底
+    }
+
+    try {
+      const raw = await client?.callApi?.('get_stranger_info', { user_id: Number(qqRoomId), no_cache: true })
+      const name = cleanDisplayName(raw?.nickname ?? raw?.data?.nickname)
+      if (name)
+        return name
+    }
+    catch {
+      // 两条路都拿不到 → 用绑定时缓存的名字
+    }
+
+    return fallback || null
+  }
+
+  try {
+    const info = await client?.getGroupInfo?.(qqRoomId)
+    const name = cleanDisplayName(info?.name)
+    if (name)
+      return name
+  }
+  catch {
+    // 退回 callApi 兜底
+  }
+
+  try {
+    const raw = await client?.callApi?.('get_group_info', { group_id: Number(qqRoomId) })
+    const name = cleanDisplayName(raw?.group_name ?? raw?.data?.group_name)
+    if (name)
+      return name
+  }
+  catch {
+    // 两条路都拿不到 → 用绑定时缓存的名字
+  }
+
+  return fallback || null
+}
+
+function pickGroupDescription(notice: any): string | null {
+  const data = notice?.data ?? notice
+  if (!data)
+    return null
+  const notices = Array.isArray(data?.notices) ? data.notices : Array.isArray(data?.data) ? data.data : []
+  const first = notices && notices.length ? notices[0] : null
+  const text = first?.text || first?.content || first?.msg || first?.notice || ''
+  const s = String(text || '').trim()
+  return s ? s.slice(0, 255) : null
+}
+
+async function readGroupAbout(qq: unknown, qqRoomId: string): Promise<string | null> {
+  const client = qq as { callApi?: (method: string, params?: Record<string, unknown>) => Promise<any> } | null | undefined
+  try {
+    const notice = await client?.callApi?.('get_group_notice', { group_id: Number(qqRoomId) })
+    return pickGroupDescription(notice)
+  }
+  catch {
+    return null
+  }
+}
+
+/** `/refresh`：当前会话。 */
+async function refreshCurrentPair(ctx: PluginContext, event: MessageEvent, pair: RefreshPairLike): Promise<void> {
+  const kind = resolvePairKind(pair)
+
+  if (kind === 'channel') {
+    await event.reply('❌ 当前绑定是 QQ 频道，/refresh 暂不支持频道资料同步')
+    return
+  }
+
+  if (kind === 'friend' && isPrivateChat(event)) {
+    await event.reply([
+      'ℹ️ 当前是 QQ 好友绑定，但 TG 侧是私聊：私聊没有群名、没有群头像可同步。',
+      '把这位好友绑到一个群（/bindfriend <QQ号>）或个人模式自动建的群，再用 /refresh。',
+    ].join('\n'))
+    return
+  }
+
+  await event.reply(kind === 'friend' ? '🔄 正在刷新好友资料...' : '🔄 正在刷新群组信息...')
+
+  const qqRoomId = String(pair.qqRoomId)
+  const tgChatId = Number(event.channelId)
+  const chats = await createChatResolver(event)(tgChatId)
+  if (!chats.length) {
+    await event.reply('❌ 无法操作当前 TG 会话：机器人和 UserBot 都不在这个会话里')
+    return
+  }
+
+  const displayName = await resolveQqDisplayName((event as { qq?: unknown }).qq, kind, qqRoomId, pair.qqDisplayName)
+  if (!displayName) {
+    await event.reply(kind === 'friend' ? '❌ 获取 QQ 好友资料失败' : '❌ 获取 QQ 群信息失败')
+    return
+  }
+
+  if (kind === 'friend') {
+    const title = buildFriendTitle(displayName)
+    const titleState = await applyProfileStep(chats, 'editTitle', title)
+
+    let photoState: StepState = 'skipped'
+    try {
+      const photo = await fetchBytes(buildQqFriendAvatarUrl(qqRoomId))
+      if (photo.length)
+        photoState = await applyProfileStep(chats, 'setProfilePhoto', photo)
+    }
+    catch (error) {
+      ctx.logger.warn('Failed to load QQ friend avatar:', error)
+      photoState = 'failed'
+    }
+
+    await event.reply([
+      `${titleState === 'ok' && photoState === 'ok' ? '✅' : '⚠️'} 已刷新好友资料: ${displayName}`,
+      `标题: ${titleState === 'ok' ? title : STEP_LABELS[titleState]}`,
+      `头像: ${STEP_LABELS[photoState]}`,
+      '(QQ 好友没有群公告，简介未改动)',
+    ].join('\n'))
+    return
+  }
+
+  const titleState = await applyProfileStep(chats, 'editTitle', displayName)
+
+  let photoState: StepState = 'skipped'
+  try {
+    const photo = await fetchBytes(buildQqGroupAvatarUrl(qqRoomId))
+    if (photo.length)
+      photoState = await applyProfileStep(chats, 'setProfilePhoto', photo)
+  }
+  catch (error) {
+    ctx.logger.warn('Failed to load QQ group avatar:', error)
+    photoState = 'failed'
+  }
+
+  let aboutState: StepState = 'skipped'
+  const description = await readGroupAbout((event as { qq?: unknown }).qq, qqRoomId)
+  if (description)
+    aboutState = await applyProfileStep(chats, 'editAbout', description)
+
+  const failures: string[] = []
+  if (titleState === 'failed')
+    failures.push('标题')
+  if (photoState === 'failed')
+    failures.push('头像')
+  if (aboutState === 'failed')
+    failures.push('简介')
+
+  const head = failures.length ? '⚠️' : '✅'
+  const tail = failures.length ? `\n未成功: ${failures.join('、')}` : ''
+  await event.reply(`${head} 已刷新群组信息: ${displayName}${tail}`)
+}
+
+/** `/refresh_all`：本实例全部 pair。 */
+async function refreshAllPairs(ctx: PluginContext, event: MessageEvent): Promise<void> {
+  const instance = (event as { instance?: { forwardPairs?: { getAll?: () => unknown[] } } }).instance
+  const all = typeof instance?.forwardPairs?.getAll === 'function' ? instance.forwardPairs.getAll() : []
+  const pairs = (Array.isArray(all) ? all as RefreshPairLike[] : [])
+    .filter(pair => resolvePairKind(pair) !== 'channel')
+
+  await event.reply('🔄 正在异步刷新所有绑定的群组/好友信息...')
+
+  const resolveChats = createChatResolver(event)
+  let success = 0
+  let fail = 0
+
+  for (const pair of pairs) {
+    try {
+      const kind = resolvePairKind(pair) === 'friend' ? 'friend' : 'group'
+      const qqRoomId = String(pair.qqRoomId)
+      const tgChatId = Number(pair.tgChatId)
+      if (!Number.isFinite(tgChatId)) {
+        fail++
+        continue
+      }
+
+      const displayName = await resolveQqDisplayName((event as { qq?: unknown }).qq, kind, qqRoomId, pair.qqDisplayName)
+      if (!displayName) {
+        fail++
+        continue
+      }
+
+      const title = kind === 'friend' ? buildFriendTitle(displayName) : displayName
+      const chats = await resolveChats(tgChatId)
+      const state = await applyProfileStep(chats, 'editTitle', title)
+      if (state === 'ok')
+        success++
+      else
+        fail++
+    }
+    catch (error) {
+      ctx.logger.warn('Failed to refresh pair:', error)
+      fail++
+    }
+  }
+
+  await event.reply(`✅ 刷新完成\n成功: ${success}\n失败: ${fail}\n总计: ${pairs.length}`)
+}
 
 const plugin = definePlugin({
-    id: 'refresh',
-    name: 'Refresh Plugin',
-    version: '1.0.0',
-    author: 'NapGram Team',
-    description: 'Syncs and refreshes group information between QQ and Telegram',
+  id: 'refresh',
+  name: 'Refresh Plugin',
+  version: '1.1.0',
+  author: 'NapGram Team',
+  description: 'Syncs QQ group / QQ friend profile (title, avatar, about) into the bound Telegram chat',
 
-    permissions: {
-        instances: [],
-    },
+  permissions: {
+    instances: [],
+  },
 
-    install: async (ctx: PluginContext, _config?: any) => {
-        ctx.logger.info('Refresh plugin installed');
+  install: async (ctx: PluginContext, _config?: any) => {
+    ctx.logger.info('Refresh plugin installed')
 
-        // Helper: Build QQ Group Avatar URL
-        const buildQqGroupAvatarUrl = (groupId: string, size: 40 | 100 | 140 | 640 = 640) => {
-            const gid = String(groupId || '').trim();
-            return `https://p.qlogo.cn/gh/${gid}/${gid}/${size}/`;
-        };
+    // Command: /refresh
+    ctx.command({
+      name: 'refresh',
+      description: '刷新当前会话的 QQ 侧资料 (群名/好友昵称、头像、群公告)',
+      handler: async (event: MessageEvent, _args: string[]) => {
+        if (event.platform !== 'tg') {
+          await event.reply('❌ 此命令仅在 Telegram 端使用')
+          return
+        }
 
-        // Helper: Fetch bytes
-        const fetchBuffer = async (url: string): Promise<Uint8Array> => {
-            const res = await fetch(url);
-            if (!res.ok) throw new Error(`Fetch failed: ${res.status} ${res.statusText}`);
-            const ab = await res.arrayBuffer();
-            return new Uint8Array(ab);
-        };
+        const instance = (event as { instance?: { forwardPairs?: { findByTG?: (...args: any[]) => unknown } } }).instance
+        const pair = instance?.forwardPairs?.findByTG?.(event.channelId, event.threadId, true) as RefreshPairLike | undefined
 
-        // Helper: Pick Group Description
-        const pickGroupDescription = (notice: any): string | null => {
-            const data = notice?.data ?? notice;
-            if (!data) return null;
-            const notices = Array.isArray(data?.notices) ? data.notices : Array.isArray(data?.data) ? data.data : [];
-            const first = notices && notices.length ? notices[0] : null;
-            const text = first?.text || first?.content || first?.msg || first?.notice || '';
-            const s = String(text || '').trim();
-            return s ? s.slice(0, 255) : null;
-        };
+        if (!pair) {
+          await event.reply('❌ 当前聊天未绑定任何 QQ 群或好友')
+          return
+        }
 
-        // Command: /refresh
-        ctx.command({
-            name: 'refresh',
-            description: '刷新当前群组信息 (头像、名称、描述)',
-            handler: async (event: MessageEvent, args: string[]) => {
-                if (event.platform !== 'tg') {
-                    await event.reply('❌ 此命令仅在 Telegram 端使用');
-                    return;
-                }
+        try {
+          await refreshCurrentPair(ctx, event, pair)
+        }
+        catch (error) {
+          ctx.logger.error('Failed to refresh chat profile:', error)
+          await event.reply('❌ 刷新过程出错')
+        }
+      },
+    })
 
-                const instance = event.instance as any;
-                const pair = instance.forwardPairs.findByTG(event.channelId, event.threadId, true);
+    // Command: /refresh_all
+    ctx.command({
+      name: 'refresh_all',
+      description: '刷新所有已绑定的群组/好友标题',
+      adminOnly: true,
+      handler: async (event: MessageEvent, _args: string[]) => {
+        if (event.platform !== 'tg') {
+          await event.reply('❌ 此命令仅在 Telegram 端使用')
+          return
+        }
 
-                if (!pair) {
-                    await event.reply('❌ 当前聊天未绑定任何 QQ 群');
-                    return;
-                }
-                if (pair.qqChatType && pair.qqChatType !== 'group') {
-                    await event.reply('❌ 当前聊天绑定的是 QQ 好友，不能刷新 QQ 群信息');
-                    return;
-                }
+        try {
+          await refreshAllPairs(ctx, event)
+        }
+        catch (error) {
+          ctx.logger.error('Failed to refresh all:', error)
+          await event.reply('❌ 批量刷新失败')
+        }
+      },
+    })
+  },
 
-                const qqGroupId = pair.qqRoomId.toString();
+  uninstall: async () => {
+  },
+})
 
-                try {
-                    await event.reply('🔄 正在刷新群组信息...');
-
-                    const groupInfo = await event.qq?.callApi?.('get_group_info', { group_id: Number(qqGroupId) });
-                    if (!groupInfo) {
-                        await event.reply('❌ 获取 QQ 群信息失败');
-                        return;
-                    }
-
-                    const tgChat = await event.tg.getChat(Number(event.channelId));
-
-                    // Update Title
-                    if (groupInfo.group_name) {
-                        try {
-                            await tgChat.editTitle(groupInfo.group_name);
-                        } catch (e) {
-                            ctx.logger.warn('Failed to update title:', e);
-                        }
-                    }
-
-                    // Update Avatar
-                    try {
-                        const avatarUrl = buildQqGroupAvatarUrl(qqGroupId, 640);
-                        const avatarBuffer = await fetchBuffer(avatarUrl);
-                        if (avatarBuffer.length) {
-                            await tgChat.setProfilePhoto(avatarBuffer);
-                        }
-                    } catch (e) {
-                        ctx.logger.warn('Failed to update photo:', e);
-                    }
-
-                    // Update About (Notice)
-                    try {
-                        const notice = await event.qq?.callApi?.('get_group_notice', { group_id: Number(qqGroupId) });
-                        const description = pickGroupDescription(notice);
-                        if (description) {
-                            await tgChat.editAbout(description);
-                        }
-                    } catch (e) {
-                        ctx.logger.warn('Failed to update about:', e);
-                    }
-
-                    await event.reply(`✅ 已刷新群组信息: ${groupInfo.group_name || qqGroupId}`);
-                } catch (error) {
-                    ctx.logger.error('Failed to refresh group:', error);
-                    await event.reply('❌ 刷新过程出错');
-                }
-            }
-        });
-
-        // Command: /refresh_all
-        ctx.command({
-            name: 'refresh_all',
-            description: '刷新所有已绑定的群组信息',
-            adminOnly: true,
-            handler: async (event: MessageEvent, _args: string[]) => {
-                if (event.platform !== 'tg') {
-                    await event.reply('❌ 此命令仅在 Telegram 端使用');
-                    return;
-                }
-
-                try {
-                    await event.reply('🔄 正在异步刷新所有绑定群组信息...');
-
-                    const instance = event.instance as any;
-                    const allPairs = instance.forwardPairs.getAll();
-                    const groupPairs = allPairs.filter((pair: any) => pair.qqChatType !== 'private');
-
-                    let success = 0;
-                    let fail = 0;
-
-                    for (const pair of groupPairs) {
-                        try {
-                            const qqGroupId = pair.qqRoomId.toString();
-                            const tgChatId = pair.tgChatId.toString();
-
-                            const groupInfo = await event.qq?.callApi?.('get_group_info', { group_id: Number(qqGroupId) });
-                            if (groupInfo?.group_name) {
-                                const tgChat = await event.tg.getChat(Number(tgChatId));
-                                await tgChat.editTitle(groupInfo.group_name);
-                                success++;
-                            } else {
-                                fail++;
-                            }
-                        } catch (e) {
-                            fail++;
-                        }
-                    }
-
-                    await event.reply(`✅ 刷新完成\n成功: ${success}\n失败: ${fail}\n总计: ${groupPairs.length}`);
-                } catch (error) {
-                    ctx.logger.error('Failed to refresh all:', error);
-                    await event.reply('❌ 批量刷新失败');
-                }
-            }
-        });
-    },
-
-    uninstall: async () => {
-    },
-});
-
-export default plugin;
+export default plugin
