@@ -187,10 +187,14 @@ export class ForwardFeature {
     }
     setTimeout(() => backfillFolder(1), 15_000)
     this.mediaPreparer = new ForwardMediaPreparer(instance, media)
+    // 第 4 个参数是「消息所属实例」：贴纸（mtcute Media 对象）只能用收到消息的那个实例的
+    // TG 客户端下载，converter 的 setInstance() 全局单例在多实例下会拿错账号（FILE_REFERENCE_EXPIRED）。
     this.mediaGroupHandler = new MediaGroupHandler(
       this.qqClient,
       msg => this.mediaPreparer.prepareMediaForQQ(msg),
       pair => this.getNicknameMode(pair),
+      undefined,
+      this.instance,
     )
     this.tgMessageHandler = new TelegramMessageHandler(
       this.qqClient,
@@ -199,6 +203,8 @@ export class ForwardFeature {
       msg => this.mediaPreparer.prepareMediaForQQ(msg),
       this.renderContent.bind(this),
       pair => this.getNicknameMode(pair),
+      undefined,
+      this.instance,
     )
     this.setupListeners()
     logger.info('ForwardFeature ✓ 初始化完成')

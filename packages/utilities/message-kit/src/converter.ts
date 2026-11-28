@@ -51,6 +51,44 @@ function readTelegramSpoiler(media: any): boolean {
   return media.hasSpoiler === true || media.spoiler === true
 }
 
+/** 只抽 `toNapCat` 用到的那一点能力，任何 TG 客户端（含 main 的 Telegram 类）都结构化匹配。 */
+export interface TelegramMediaDownloader {
+  downloadMedia?: (media: unknown) => Promise<Uint8Array | null>
+}
+
+/** `toNapCat` 的可选调用上下文：把「消息属于哪个实例」显式传进来。 */
+export interface NapCatConvertContext {
+  /**
+   * 该消息所属实例的 TG 客户端。**优先**于 `setInstance()` 的全局单例：
+   * `messageConverter` 是跨实例共用的单例，`setInstance()` 只是「最后初始化的实例赢」，
+   * 用它下载别的实例收到的媒体会拿到 `FILE_REFERENCE_EXPIRED`（file reference 绑定账号）。
+   */
+  tgBot?: TelegramMediaDownloader | null
+  /** 该消息所属实例；`ctx.tgBot` 缺省时从这里取 `tgBot`。 */
+  instance?: { tgBot?: TelegramMediaDownloader | null } | null
+}
+
+/**
+ * 从 mtcute / 网络异常里抠出 TG 错误码（`FILE_REFERENCE_EXPIRED` 之类），用于产出可诊断的文案。
+ * mtcute 的 `MtRpcError` 把错误码放在 `text` / `description`，message 形如
+ * `Telegram API error 400: FILE_REFERENCE_EXPIRED`，所以按「大写标识符」抓一次。
+ */
+function describeTelegramError(error: any): string {
+  if (!error)
+    return 'UNKNOWN'
+  const candidates: unknown[] = [error.errorMessage, error.text, error.description, error.code, error.message]
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string')
+      continue
+    const matched = candidate.match(/[A-Z][A-Z0-9_]{3,}/)
+    if (matched)
+      return matched[0]
+  }
+  if (typeof error.message === 'string' && error.message.trim())
+    return error.message.trim().slice(0, 64)
+  return 'UNKNOWN'
+}
+
 /**
  * 增强的消息转换器
  * Phase 2: 完整支持所有消息类型
@@ -361,7 +399,11 @@ export class MessageConverter {
     return filePath
   }
 
-  async toNapCat(message: UnifiedMessage): Promise<any[]> {
+  /**
+   * @param ctx 可选调用上下文。TG 侧媒体（贴纸等）需要用**消息所属实例**的客户端下载，
+   *   传进来即可绕开全局单例；不传则退回 `setInstance()` 的实例（向后兼容）。
+   */
+  async toNapCat(message: UnifiedMessage, ctx?: NapCatConvertContext): Promise<any[]> {
     const segments: any[] = []
 
     for (const content of message.content) {
@@ -381,25 +423,30 @@ export class MessageConverter {
 
             // Handle sticker: if file is mtcute Media object, download it first
             if (content.data.isSticker && file && typeof file === 'object' && !(file instanceof Uint8Array) && 'type' in file) {
+              // 下载器优先级：调用方 ctx > ctx.instance > setInstance() 的全局单例。
+              // 全局单例是跨实例共享的（最后初始化的实例赢），拿错客户端下载会得到
+              // FILE_REFERENCE_EXPIRED —— file reference 绑定的是收到消息的那个 TG 账号。
+              const tgBot = ctx?.tgBot ?? ctx?.instance?.tgBot ?? this.instance?.tgBot
+              const downloadMedia = tgBot?.downloadMedia
+
+              if (!tgBot || typeof downloadMedia !== 'function') {
+                logger.error('Cannot download sticker: no tgBot.downloadMedia available', {
+                  hasCtxTgBot: Boolean(ctx?.tgBot),
+                  hasCtxInstance: Boolean(ctx?.instance),
+                  hasGlobalInstance: Boolean(this.instance),
+                })
+                segments.push({
+                  type: 'text',
+                  data: { text: '[贴纸下载失败:未初始化]' },
+                })
+                break
+              }
+
               try {
-                if (!this.instance) {
-                  logger.error('Instance not set, cannot download sticker')
-                  segments.push({
-                    type: 'text',
-                    data: { text: '[贴纸下载失败:未初始化]' },
-                  })
-                  break
-                }
-                logger.debug('Downloading mtcute Media object for sticker')
-                if (typeof this.instance.tgBot?.downloadMedia !== 'function') {
-                  logger.error('tgBot.downloadMedia not available, cannot download sticker')
-                  segments.push({
-                    type: 'text',
-                    data: { text: '[贴纸下载失败:未初始化]' },
-                  })
-                  break
-                }
-                const buffer = await this.instance.tgBot.downloadMedia(file)
+                logger.debug('Downloading mtcute Media object for sticker', {
+                  clientSource: ctx?.tgBot ? 'ctx.tgBot' : ctx?.instance ? 'ctx.instance' : 'global-singleton',
+                })
+                const buffer = await downloadMedia.call(tgBot, file)
                 if (!buffer || buffer.length === 0) {
                   logger.warn('Downloaded sticker buffer is empty')
                   segments.push({
@@ -412,10 +459,22 @@ export class MessageConverter {
                 logger.debug(`Downloaded sticker buffer, size: ${buffer.length}`)
               }
               catch (downloadErr) {
-                logger.error('Failed to download sticker Media object', downloadErr)
+                const errorCode = describeTelegramError(downloadErr)
+                logger.error(`Failed to download sticker Media object (${errorCode})`, downloadErr)
+                if (errorCode === 'FILE_REFERENCE_EXPIRED') {
+                  // 这个码不是「偶发下载失败」，而是「文件引用对当前账号无效」：引用绑定的是
+                  // 收到消息的那个 TG 会话，换一个实例的客户端去下载必然过期。同一客户端原样
+                  // 重试一次仍是同样结果，所以这里**不加盲重试**（只会把账号错配掩盖成偶发），
+                  // 改为把「谁在下载」打进日志，让调用点漏传 ctx 的问题一眼可见。
+                  logger.error(
+                    'FILE_REFERENCE_EXPIRED: sticker media belongs to another TG client; '
+                    + 'pass ctx.tgBot / ctx.instance of the instance that received the message. '
+                    + 'Retrying with the same client cannot succeed.',
+                  )
+                }
                 segments.push({
                   type: 'text',
-                  data: { text: '[贴纸下载失败]' },
+                  data: { text: `[贴纸下载失败:${errorCode}]` },
                 })
                 break
               }

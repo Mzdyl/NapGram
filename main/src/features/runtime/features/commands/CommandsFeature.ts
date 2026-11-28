@@ -1107,7 +1107,7 @@ export class CommandsFeature {
           content: contentSegments,
           timestamp: Date.now(),
         }
-        const napCatSegments = await messageConverter.toNapCat(unified)
+        const napCatSegments = await messageConverter.toNapCat(unified, { instance: this.instance })
         nodes.push({
           type: 'node',
           data: {

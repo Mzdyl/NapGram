@@ -1,6 +1,6 @@
 import type { Message } from '@mtcute/core'
 import type { UnifiedMessage } from '@napgram/message-kit'
-import type { IQQClient } from '../../../runtime-types.js'
+import type { Instance, IQQClient } from '../../../runtime-types.js'
 import { messageConverter } from '@napgram/message-kit'
 import { getLogger } from '../../../capabilities/logging.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
@@ -25,7 +25,14 @@ export class MediaGroupHandler {
     private readonly prepareMediaForQQ: (msg: UnifiedMessage) => Promise<void>,
     private readonly getNicknameMode: (pair: any) => string,
     private readonly mapper = new ForwardMapper(),
+    /** 消息所属实例：贴纸下载要用它自己的 TG 客户端，不能落到 converter 的全局单例上。 */
+    private readonly instance?: Instance,
   ) { }
+
+  /** 传给 converter 的下载上下文。 */
+  private get convertCtx() {
+    return this.instance ? { instance: this.instance } : undefined
+  }
 
   private getQqChatType(pair: any): 'private' | 'group' | 'channel' {
     return pair?.qqChatType === 'private' ? 'private' : pair?.qqChatType === 'channel' ? 'channel' : 'group'
@@ -97,7 +104,7 @@ export class MediaGroupHandler {
 
       // Extract media elements (image/video)
       const mediaContent = unified.content.filter(c => ['image', 'video'].includes(c.type))
-      const segments = await messageConverter.toNapCat({ ...unified, content: mediaContent })
+      const segments = await messageConverter.toNapCat({ ...unified, content: mediaContent }, this.convertCtx)
       napCatSegments.push(...segments)
     }
 

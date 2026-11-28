@@ -1,6 +1,6 @@
 import type { Message } from '@mtcute/core'
 import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
-import type { IQQClient } from '../../../runtime-types.js'
+import type { Instance, IQQClient } from '../../../runtime-types.js'
 import type { ReplyResolver } from '../services/ReplyResolver.js'
 import type { MediaGroupHandler } from './MediaGroupHandler.js'
 import { messageConverter } from '@napgram/message-kit'
@@ -22,7 +22,18 @@ export class TelegramMessageHandler {
     private readonly renderContent: (content: any) => string,
     private readonly getNicknameMode: (pair: any) => string,
     private readonly mapper = new ForwardMapper(renderContent),
+    /**
+     * 消息所属实例。贴纸这类 mtcute 媒体对象只能用**收到消息的那个实例**的 TG 客户端下载：
+     * `messageConverter.setInstance()` 是跨实例共享的全局单例（最后初始化的实例赢），
+     * 靠它下载别的实例的贴纸必然拿到 FILE_REFERENCE_EXPIRED（file reference 绑定账号）。
+     */
+    private readonly instance?: Instance,
   ) { }
+
+  /** 传给 converter 的下载上下文：钉住当前实例，不让贴纸下载回落到全局单例。 */
+  private get convertCtx() {
+    return this.instance ? { instance: this.instance } : undefined
+  }
 
   private getQqChatType(pair: any): 'private' | 'group' | 'channel' {
     return pair?.qqChatType === 'private' ? 'private' : pair?.qqChatType === 'channel' ? 'channel' : 'group'
@@ -107,7 +118,7 @@ export class TelegramMessageHandler {
     const showTGToQQNickname = this.getNicknameMode(pair)[1] === '1'
     const mediaSegments = [
       ...replySegment.map(r => ({ type: r.type, data: r.data })),
-      ...(await messageConverter.toNapCat(unified)),
+      ...(await messageConverter.toNapCat(unified, this.convertCtx)),
     ]
     const node = {
       type: 'node',
@@ -180,7 +191,7 @@ export class TelegramMessageHandler {
     let card: any = { success: false, messageId: '', error: 'spoiler card not attempted' }
 
     try {
-      segments = await messageConverter.toNapCat({ ...unified, content: spoilerImages } as UnifiedMessage)
+      segments = await messageConverter.toNapCat({ ...unified, content: spoilerImages } as UnifiedMessage, this.convertCtx)
       const nodes = [{
         type: 'node',
         data: {
@@ -444,7 +455,7 @@ export class TelegramMessageHandler {
           const textNapCatSegments = await messageConverter.toNapCat({
             ...unified,
             content: textSegments,
-          })
+          }, this.convertCtx)
 
           // Build final segments with reply
           const headerSegments = [
@@ -492,7 +503,7 @@ export class TelegramMessageHandler {
         // 普通文本消息，保持原样
         const headerText = showTGToQQNickname ? `${this.senderLabel(unified)}:\n` : ''
         // Convert to NapCat segments first, then add reply
-        const baseSegments = await messageConverter.toNapCat(unified)
+        const baseSegments = await messageConverter.toNapCat(unified, this.convertCtx)
 
         logger.debug('[Debug] replySegment before map:', JSON.stringify(replySegment, null, 2))
 

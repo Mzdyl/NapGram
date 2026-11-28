@@ -507,7 +507,113 @@ describe('messageConverter', () => {
       },
     ]))
 
-    expect(result).toEqual([{ type: 'text', data: { text: '[贴纸下载失败]' } }])
+    // 文案必须带上失败原因，别再统一写成「贴纸下载失败」：这里没有 TG 错误码，退回异常 message。
+    expect(result).toEqual([{ type: 'text', data: { text: '[贴纸下载失败:fail]' } }])
+  })
+
+  // 线上事故：贴纸由实例 A 的 TG 客户端收到，converter 是全局单例、setInstance 被实例 B 覆盖，
+  // 于是用 B 的客户端下载 A 的 file reference → FILE_REFERENCE_EXPIRED。
+  it('prefers ctx.tgBot over the globally set instance when downloading a sticker', async () => {
+    const converter = new MessageConverter()
+    const globalDownload = mock().mockRejectedValue(new Error('Telegram API error 400: FILE_REFERENCE_EXPIRED'))
+    const ctxDownload = mock().mockResolvedValue(bytes([0x11, 0x22]))
+    converter.setInstance({ tgBot: { downloadMedia: globalDownload } } as any)
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'webp' })
+    nativeImageMocks.png.mockResolvedValue(bytes('png'))
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker' },
+          isSticker: true,
+        },
+      },
+    ]), { tgBot: { downloadMedia: ctxDownload } })
+
+    expect(ctxDownload).toHaveBeenCalledTimes(1)
+    expect(globalDownload).not.toHaveBeenCalled()
+    expect(result[0].type).toBe('image')
+  })
+
+  it('uses ctx.instance.tgBot when only the instance is passed', async () => {
+    const converter = new MessageConverter()
+    const globalDownload = mock().mockRejectedValue(new Error('Telegram API error 400: FILE_REFERENCE_EXPIRED'))
+    const instanceDownload = mock().mockResolvedValue(bytes([0x33, 0x44]))
+    converter.setInstance({ tgBot: { downloadMedia: globalDownload } } as any)
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'webp' })
+    nativeImageMocks.png.mockResolvedValue(bytes('png'))
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker' },
+          isSticker: true,
+        },
+      },
+    ]), { instance: { tgBot: { downloadMedia: instanceDownload } } })
+
+    expect(instanceDownload).toHaveBeenCalledTimes(1)
+    expect(globalDownload).not.toHaveBeenCalled()
+    expect(result[0].type).toBe('image')
+  })
+
+  it('falls back to the setInstance client when no ctx is passed', async () => {
+    const converter = new MessageConverter()
+    const downloadMedia = mock().mockResolvedValue(bytes([0x55, 0x66]))
+    converter.setInstance({ tgBot: { downloadMedia } } as any)
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'webp' })
+    nativeImageMocks.png.mockResolvedValue(bytes('png'))
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker' },
+          isSticker: true,
+        },
+      },
+    ]))
+
+    expect(downloadMedia).toHaveBeenCalledTimes(1)
+    expect(result[0].type).toBe('image')
+  })
+
+  it('surfaces the TG error code when sticker download fails', async () => {
+    const converter = new MessageConverter()
+    const failure = new Error('Telegram API error 400: FILE_REFERENCE_EXPIRED')
+    const downloadMedia = mock().mockRejectedValue(failure)
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker' },
+          isSticker: true,
+        },
+      },
+    ]), { tgBot: { downloadMedia } })
+
+    expect(result).toEqual([{ type: 'text', data: { text: '[贴纸下载失败:FILE_REFERENCE_EXPIRED]' } }])
+  })
+
+  it('surfaces an error code carried on error.code / error.text', async () => {
+    const converter = new MessageConverter()
+    const failure = Object.assign(new Error('rpc failed'), { code: 'FILE_REFERENCE_EXPIRED' })
+    const downloadMedia = mock().mockRejectedValue(failure)
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker' },
+          isSticker: true,
+        },
+      },
+    ]), { tgBot: { downloadMedia } })
+
+    expect(result).toEqual([{ type: 'text', data: { text: '[贴纸下载失败:FILE_REFERENCE_EXPIRED]' } }])
   })
 
   it('handles fileTypeFromBuffer errors for non-sticker images', async () => {

@@ -109,6 +109,29 @@ describe('telegramMessageHandler', () => {
     logMocks.warn.mockClear()
   })
 
+  it('passes the owning instance to messageConverter.toNapCat (sticker download ctx)', async () => {
+    const { messageConverter } = await import('@napgram/message-kit')
+    ;(messageConverter.toNapCat as any).mockClear()
+    const instance = { id: 42, tgBot: { downloadMedia: mock() } }
+    const owned = new TelegramMessageHandler(
+      deps.qqClient,
+      deps.mediaGroupHandler as any,
+      deps.replyResolver as any,
+      deps.prepareMediaForQQ,
+      deps.renderContent,
+      deps.getNicknameMode,
+      undefined,
+      instance as any,
+    )
+
+    await owned.handleTGMessage(makeTgMsg(), makePair())
+
+    const calls = (messageConverter.toNapCat as any).mock.calls
+    expect(calls.length).toBeGreaterThan(0)
+    // 不传实例时贴纸下载会落到 converter 的全局单例（被别的实例覆盖 → FILE_REFERENCE_EXPIRED）
+    expect(calls.at(-1)[1]).toEqual({ instance })
+  })
+
   it('buffers media group messages without normal forwarding', async () => {
     deps.mediaGroupHandler.handleMediaGroup.mockResolvedValue(true)
     await handler.handleTGMessage(makeTgMsg(), makePair())
