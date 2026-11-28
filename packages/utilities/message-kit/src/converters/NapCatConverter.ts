@@ -84,8 +84,22 @@ export class NapCatConverter extends BaseConverter {
         return this.textConverter.convertMarkdown(data, segment)
 
         // Media types
-      case 'image':
-        return this.mediaConverter.convertImage(data)
+      case 'image': {
+        // NapCat often reports a path inside *its own* container
+        // (e.g. /app/.config/QQ/.../nt_data/Pic/...), which a separate bridge
+        // container cannot read. The same CQ payload still carries a public
+        // URL, so prefer it whenever the file value is a local path.
+        const imageData: any = { ...data }
+        if (typeof imageData.file === 'string' && imageData.file.startsWith('/') && typeof rawMessage === 'string') {
+          const matched = rawMessage.match(/url=([^,\]]+)/)
+          if (matched && /^https?:\/\//.test(matched[1])) {
+            const realUrl = matched[1].replace(/&amp;/g, '&')
+            imageData.url = realUrl
+            imageData.file = realUrl
+          }
+        }
+        return this.mediaConverter.convertImage(imageData)
+      }
 
       case 'video':
         return this.mediaConverter.convertVideo(data, rawMessage)
