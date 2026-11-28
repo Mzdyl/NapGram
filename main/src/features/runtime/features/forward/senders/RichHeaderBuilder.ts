@@ -2,6 +2,7 @@ import type { InputText } from '@mtcute/core'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { env } from '../../../capabilities/env.js'
 import { md5Hex } from '../../../capabilities/hashing.js'
+import { unescapeLiteralNewlines } from '../utils/render.js'
 
 /**
  * Rich Header URL generation and formatting
@@ -35,26 +36,14 @@ export class RichHeaderBuilder {
       params.media = { type: 'webpage', url: richHeaderUrl, size: 'small', required: false }
       params.invert = true
 
-      return { text: text.replace(/\\n/g, '\n'), params }
+      return { text: unescapeLiteralNewlines(text), params }
     }
     else {
       // Plain text mode
-      const messageText = text.replace(/\\n/g, '\n')
+      const messageText = unescapeLiteralNewlines(text)
       params.linkPreview = { disable: true }
       return { text: messageText, params }
     }
-  }
-
-  /**
-   * Build reply parameters for message
-   */
-  buildReplyTo(pair?: any, replyToMsgId?: number | bigint): number | undefined {
-    const normalizedReplyToMsgId = telegramSend.normalizeTelegramMessageId(replyToMsgId)
-    if (normalizedReplyToMsgId)
-      return normalizedReplyToMsgId
-
-    // mtcute routes forum topic sends through replyTo using the topic's top message ID.
-    return telegramSend.normalizeTelegramMessageId(pair?.tgThreadId)
   }
 
   /**
@@ -67,5 +56,17 @@ export class RichHeaderBuilder {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#039;')
+  }
+
+  /**
+   * Build reply parameters for message
+   */
+  buildReplyTo(pair?: any, replyToMsgId?: number | bigint): number | undefined {
+    const normalizedReplyToMsgId = telegramSend.normalizeTelegramMessageId(replyToMsgId)
+    if (normalizedReplyToMsgId)
+      return normalizedReplyToMsgId
+
+    // mtcute routes forum topic sends through replyTo using the topic's top message ID.
+    return telegramSend.normalizeTelegramMessageId(pair?.tgThreadId)
   }
 }

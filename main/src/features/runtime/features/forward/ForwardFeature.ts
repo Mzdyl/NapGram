@@ -338,8 +338,10 @@ export class ForwardFeature {
     if (last !== undefined && now - last < TG_SEND_FAIL_HINT_WINDOW_MS)
       return
 
-    const text = `❌ 消息发送到 Telegram 失败${cause ? `（${cause}）` : ''}`
-      + `${degraded ? '，配对已标记降级' : ''}，请检查 TG 侧权限或重新绑定`
+    // 别把「消息过长」这类原因写成「请检查权限」，那会把用户带偏。
+    const hint = cause ?? '可重试错误'
+    const text = `❌ 消息发送到 Telegram 失败（${hint}）`
+      + `${degraded ? '，配对已标记降级' : ''}`
     try {
       await this.qqClient.sendMessage(String(pair.qqRoomId), {
         id: `tg-send-failure-${now}`,

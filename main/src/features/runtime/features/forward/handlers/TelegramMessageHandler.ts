@@ -11,6 +11,7 @@ import { getLogger } from '../../../capabilities/logging.js'
 import { performanceMonitor } from '../../../capabilities/observability.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
 import { QQHeaderImage } from '../senders/QQHeaderImage.js'
+import { isTextTooLongError } from '../utils/render.js'
 
 const logger = getLogger('ForwardFeature')
 
@@ -42,9 +43,17 @@ export const NON_RETRYABLE_SEND_ERRORS: readonly PairDegradedCause[] = [
   'PEER_ID_INVALID',
 ]
 
-/** 从任意错误形状里抠出不可重试码；可重试错误（FLOOD_WAIT / 网络 / 5xx）返回 null。 */
+/**
+ * 从任意错误形状里抠出不可重试码；可重试错误（FLOOD_WAIT / 网络 / 5xx）返回 null。
+ *
+ * 文本超长（Bot API 的 `TEXT_TOO_LONG` / mtcute 的 `MESSAGE_TOO_LONG`）单独识别：
+ * 它不是权限问题，重发和重新绑定都救不回来，只能靠发送侧切分（见 `splitTelegramText`）。
+ * 所以这里明确返回 null —— 绝不因为一条长消息把配对标成 degraded。
+ */
 export function classifySendFailure(error: unknown): PairDegradedCause | null {
   if (!error)
+    return null
+  if (isTextTooLongError(error))
     return null
   const text = (typeof error === 'string'
     ? error
@@ -53,6 +62,17 @@ export function classifySendFailure(error: unknown): PairDegradedCause | null {
     return null
   return NON_RETRYABLE_SEND_ERRORS.find(code => text.includes(code)) ?? null
 }
+
+/**
+ * 失败原因的**准确**文案：分类器只给「要不要降级」，回执要讲人话。
+ * 文本超长以前被当成权限问题（回执写「请检查 TG 侧权限或重新绑定」），误导。
+ */
+export function describeSendFailure(error: unknown): string | null {
+  if (isTextTooLongError(error))
+    return '消息过长（超过 Telegram 单条 4096 字符上限）'
+  return classifySendFailure(error)
+}
+
 
 /** handler 需要 `PairLifecycleService` 的那一个方法；结构化类型，不产生运行时依赖。 */
 export interface PairDegradedMarker {
@@ -413,6 +433,31 @@ export class TelegramMessageHandler {
     return 'text'
   }
 
+  /**
+   * TG 的 `@` 段 → QQ。
+   *
+   * `at` 段必须活着走到 QQ：以前它在过滤器里和被丢掉的 `reply` 段一起消失，
+   * `@张三 你看` 到 QQ 只剩「你看」。但 TG 的 `userId` 是 TG 用户 id / 用户名，
+   * **不是 QQ 号** —— 原样转发（`toNapCat` 见到数字就当 uin）会 ping 到陌生人，
+   * 所以按「有没有真 QQ 号」分两路：
+   * - 段里带 QQ 号（`data.qq`/`data.qqUin`，QQ 侧来源的段才有）→ 发真 at 段；
+   * - 其余一律降级成纯文本 `@名字`，至少让人看见被谁 @ 了。
+   */
+  private normalizeMentions(content: MessageContent[]): MessageContent[] {
+    return content.map((c) => {
+      if (c.type !== 'at')
+        return c
+      const data = (c.data ?? {}) as any
+      const rawQq = String(data.qq ?? data.qqUin ?? '').trim()
+      const name = String(data.userName ?? data.name ?? rawQq ?? '').trim().replace(/^@+/, '')
+      if (/^\d{5,12}$/.test(rawQq)) {
+        return { ...c, data: { ...data, userId: rawQq, userName: name || rawQq } } as MessageContent
+      }
+      const label = name || rawQq || String(data.userId ?? '').trim()
+      return { type: 'text', data: { text: label ? `@${label}` : '' } } as MessageContent
+    })
+  }
+
   private static failureText(error: unknown): string {
     if (!error)
       return ''
@@ -421,18 +466,22 @@ export class TelegramMessageHandler {
     return String((error as any)?.message ?? (error as any)?.error ?? error)
   }
 
-  /** 失败回执的文案：`❌ 图片发送失败（CHANNEL_PRIVATE）…`。 */
+  /**
+   * 失败回执的文案：`❌ 图片发送失败（CHANNEL_PRIVATE）…`。
+   * 第二参数收的是 `describeSendFailure()` 的准确原因（超长会写「消息过长」），
+   * 而不是分类器那个「要不要降级」的码 —— 回执是给人看的。
+   */
   private buildFailureText(
     kind: ForwardSendFailureKind,
-    cause: PairDegradedCause | null,
+    reason: string | null,
     detail: ForwardFailureDetail,
     degraded: boolean,
   ): string {
     const label = FAILURE_LABELS[kind] ?? '消息'
     const names = detail.names?.length ? `：${detail.names.join('、')}` : ''
-    const reason = cause ? `（${cause}）` : ''
+    const reasonText = reason ? `（${reason}）` : ''
     const tail = degraded ? '，配对已标记降级，请重新绑定或恢复权限' : ''
-    return `❌ ${label}发送失败${names}${reason}${tail}`
+    return `❌ ${label}发送失败${names}${reasonText}${tail}`
   }
 
   /** 失败降级：至少回一条文本，绝不静默丢弃整条消息。`unified` 缺失时也能拼出消息。 */
@@ -512,7 +561,7 @@ export class TelegramMessageHandler {
 
     // 不可重试的失败：每个 pair 只回执一次；可重试的失败逐条回执。
     if (first || !cause)
-      await this.sendFailureHint(pair, detail.unified, this.buildFailureText(kind, cause, detail, degraded))
+      await this.sendFailureHint(pair, detail.unified, this.buildFailureText(kind, describeSendFailure(detail.error), detail, degraded))
 
     return true
   }
@@ -557,23 +606,9 @@ export class TelegramMessageHandler {
           }]
         : []
 
-      // CRITICAL: Remove TG reply segments (contain TG message IDs like 637)
-      // We'll add our own QQ reply segment with QQ message ID instead
-      unified.content = unified.content.filter(c => c.type !== 'at' && c.type !== 'reply')
-
-      // Strip explicit @mention from the beginning of the text if present
-      const firstTextIndex = unified.content.findIndex(c => c.type === 'text')
-      if (firstTextIndex !== -1) {
-        const textData = unified.content[firstTextIndex].data as any
-        if (textData.text) {
-          const originalText = textData.text
-          // Remove @username or @userid at the start, allowing for whitespace
-          textData.text = textData.text.replace(/^\s*@\S+\s*/, '')
-          if (originalText !== textData.text) {
-            logger.debug(`Stripped mention from text: "${originalText}" -> "${textData.text}"`)
-          }
-        }
-      }
+      // CRITICAL: 只丢掉 TG 的 reply 段（里面是 TG message id，如 637）—— 我们自己会补 QQ reply 段。
+      // `at` 段必须留着：以前连它一起过滤，`@张三 你看` 到 QQ 就只剩「你看」。
+      unified.content = this.normalizeMentions(unified.content.filter(c => c.type !== 'reply'))
 
       // R12: TG 遮罩图片先单独发成「闪照」卡片，其余内容照旧走下面的直发路径。
       let receipt

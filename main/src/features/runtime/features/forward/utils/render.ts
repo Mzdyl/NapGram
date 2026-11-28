@@ -6,6 +6,95 @@ import { getQqFaceChannelLink } from './qfaceChannel.js'
 const qfaceNames = qface as unknown as Record<number, string>
 
 /**
+ * NapCat 有时把换行编码成字面量 `\n`（反斜杠 + n），直接发出去在 TG 里就是一串 `\n`。
+ * QQ→TG 的每条文本路径（文本渲染 / 富头 / 合并转发回退）都要过一遍，所以收敛在这里，
+ * 避免同一条正则在 4 个文件里各写一遍、改一处漏三处。
+ */
+export function unescapeLiteralNewlines(text: string): string {
+  return text.replace(/\\n/g, '\n')
+}
+
+/**
+ * Telegram 单条文本上限（UTF-16 码元）。超过就 400 `TEXT_TOO_LONG`，整条消息消失。
+ * mtcute 报的是 TL 侧的 `MESSAGE_TOO_LONG`，Bot API 那边叫 `TEXT_TOO_LONG`，两种都要认。
+ */
+export const TELEGRAM_TEXT_LIMIT = 4096
+
+/** 是否「文本太长」类错误：发送侧据此切分重发，分类器据此别把它当成权限问题。 */
+export function isTextTooLongError(error: unknown): boolean {
+  if (!error)
+    return false
+  const parts = typeof error === 'string'
+    ? [error]
+    : [
+        String((error as any)?.message ?? ''),
+        String((error as any)?.text ?? ''),
+        String((error as any)?.error ?? ''),
+      ]
+  const text = parts.join(' ').toUpperCase()
+  return text.includes('TEXT_TOO_LONG') || text.includes('MESSAGE_TOO_LONG')
+}
+
+/** 切分点候选：段落 > 换行 > 句读标点（中英文都算）。 */
+const TELEGRAM_SOFT_BREAKS = new Set(['。', '！', '？', '；', '，', '、', '.', '!', '?', ';', ','])
+
+/**
+ * 找 `[start, end)` 里最靠后的自然断点，返回**切点后一位**；找不到返回 `end`（硬切）。
+ * 断点只是「更好看」，所以不设最小长度：宁可在换行处切短一段，也不截断句子中间。
+ */
+function findSoftBreak(chars: string[], start: number, end: number): number {
+  for (let i = end - 1; i > start; i--) {
+    if (chars[i] === '\n' && chars[i - 1] === '\n')
+      return i + 1
+  }
+  for (let i = end - 1; i > start; i--) {
+    if (chars[i] === '\n')
+      return i + 1
+  }
+  for (let i = end - 1; i > start; i--) {
+    if (TELEGRAM_SOFT_BREAKS.has(chars[i]))
+      return i + 1
+  }
+  return end
+}
+
+/**
+ * 按 Telegram 单条上限切分文本，永不丢字。
+ *
+ * - 长度用 `Array.from` 按**码点**累加：emoji（代理对）不会被劈成两半；
+ * - 同时盯 UTF-16 码元数（TG 真正数的就是这个：4096 个 emoji = 8192 码元），
+ *   任一上限先到就切；
+ * - 断点优先级 `\n\n` → `\n` → 句读标点 → 硬切；
+ * - 返回的段拼回去必须等于原文（测试守着这条）。
+ */
+export function splitTelegramText(text: string, limit: number = TELEGRAM_TEXT_LIMIT): string[] {
+  const chars = Array.from(text)
+  if (chars.length === 0)
+    return []
+  const maxUnits = Math.max(1, limit)
+  const maxChars = Math.max(1, limit)
+  const chunks: string[] = []
+  let start = 0
+  while (start < chars.length) {
+    let end = start
+    let units = 0
+    while (end < chars.length) {
+      const size = chars[end].length
+      // 至少要吐出一个码点，否则单码点 > limit 时会死循环
+      if (end > start && (end - start >= maxChars || units + size > maxUnits))
+        break
+      units += size
+      end++
+    }
+    if (end < chars.length)
+      end = findSoftBreak(chars, start, end)
+    chunks.push(chars.slice(start, end).join(''))
+    start = end
+  }
+  return chunks
+}
+
+/**
  * 渲染 QQ 小黄脸。
  *
  * QQ 侧的名字自带斜杠（`/惊讶`），直接发出去在 TG 里像一条打坏的斜杠命令，
@@ -36,7 +125,7 @@ export function renderContent(content: MessageContent): string {
   switch (content.type) {
     case 'text':
       // NapCat sometimes encodes newlines as literal "\n"
-      return (content.data.text || '').replace(/\\n/g, '\n')
+      return unescapeLiteralNewlines(content.data.text || '')
     case 'image':
       return '[图片]'
     case 'video':
