@@ -45,13 +45,6 @@ mock.module('@napi-rs/image', () => ({
 mock.module('file-type', () => ({
   fileTypeFromBuffer: mock(),
 }))
-mock.module('../../capabilities/temp.js', () => ({
-  temp: {
-    TEMP_PATH: '/tmp',
-    createTempFile: mock(() => ({ path: '/tmp/test', cleanup: mock() })),
-  },
-}))
-
 mock.module('../../capabilities/logging.js', () => ({
   getLogger: mock(() => ({
     debug: mock(),
@@ -425,14 +418,6 @@ describe('mediaFeature', () => {
       it('checks if media is too large', () => {
         expect(mediaFeature.isMediaTooLarge(new Uint8Array(10), 5)).toBe(true)
         expect(mediaFeature.isMediaTooLarge(new Uint8Array(10), 100)).toBe(false)
-      })
-
-      it('creates temp file from buffer', async () => {
-        const buf = new TextEncoder().encode('temp')
-        const result = await mediaFeature.createTempFileFromUint8Array(buf, '.jpg')
-
-        // temp.createTempFile mock returns { path: '/tmp/test', cleanup: fn }
-        expect(result.path).toBe('/tmp/test')
       })
 
       it('destroys correctly', () => {

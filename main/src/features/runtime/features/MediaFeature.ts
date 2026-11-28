@@ -5,13 +5,11 @@ import type Telegram from '@napgram/telegram-client'
 import { Transformer } from '@napi-rs/image'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import { getLogger } from '../capabilities/logging.js'
-import { temp } from '../capabilities/temp.js'
 import {
   detectMediaType,
   downloadMediaBytes,
   fetchNapCatFileById,
   resolveQqMedia,
-  writeTempBytes,
 } from '../../../shared/media/index.js'
 
 const logger = getLogger('MediaFeature')
@@ -24,6 +22,11 @@ const logger = getLogger('MediaFeature')
  *   ② 把 `processImage|Video|Audio` 转给唯一入口 `resolveQqMedia`；
  *   ③ 保留历史公共方法签名（`downloadMedia` / `fetchFileById` / `compressImage` …），
  *      行为逐字不变 —— 旧调用点与测试都不用改。
+ *
+ * Phase 2 删掉了一个与 senders/base 重复的对外方法：`createTempFileFromUint8Array`
+ * （底包 `writeTempBytes` 是同一实现的唯一入口，且全仓无调用方 —— 只删这一个，
+ * `compressImage` / `getMediaSize` / `isMediaTooLarge` 在 senders 侧没有等价实现，
+ * 删掉等于删能力，保留）。
  *
  * 取字节的实现已经全部搬到 `shared/media/**`（HTTP 直连 / 临时文件 / NapCat 取字节 /
  * 格式探测）。这里**不再**出现 `get_file` / `get_record` / `fetch(` / 超时预算，
@@ -105,16 +108,6 @@ export class MediaFeature {
       fileIO: this.fileIO,
       logger,
       label: 'MediaFeature',
-    })
-  }
-
-  /**
-   * 创建临时文件
-   */
-  async createTempFileFromUint8Array(buffer: Uint8Array, extension: string = '.tmp') {
-    return await writeTempBytes(buffer, extension, {
-      createTempFile: temp.createTempFile,
-      fileIO: this.fileIO,
     })
   }
 

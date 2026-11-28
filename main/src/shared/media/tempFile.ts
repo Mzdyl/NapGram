@@ -1,7 +1,8 @@
 import type { BunFileIO } from '@napgram/runtime-kit'
 import type { PublishMediaOptions, TempFileCreator } from './types.js'
 import { runtimeFileIO } from '@napgram/runtime-kit'
-import { joinPath } from '../utils/path.js'
+import { basename, joinPath } from '../utils/path.js'
+import { createMediaCache } from './cache.js'
 
 /**
  * 临时文件能力（两个方向共用）。
@@ -27,9 +28,22 @@ export async function writeTempBytes(
   return tempFile
 }
 
+/** `/temp/<文件名>` 的发布地址：内部端点优先，其次公网端点，最后是历史默认值。 */
+function publishedUrl(filename: string, options: PublishMediaOptions): string {
+  if (options.internalWebEndpoint)
+    return `${options.internalWebEndpoint}/temp/${filename}`
+  if (options.webEndpoint)
+    return `${options.webEndpoint}/temp/${filename}`
+  return `http://napgram-dev:8080/temp/${filename}`
+}
+
 /**
  * 原 `ForwardMediaPreparer.ensureFilePath`：把字节落到 `DATA_DIR/temp/<时间戳>-<随机><ext>`，
  * 并（默认）返回可被 NapCat 访问的 URL；`forceLocal` 时返回本地路径。已存在的路径原样返回。
+ *
+ * 给了 `cacheKey` 时改走统一缓存（`shared/media/cache.ts`）：同一个键只落一份文件、
+ * 重复发布复用同一个文件名与 URL（并发只写一路）。这不影响「键怎么来」——键由调用方
+ * 按 TG 的稳定 fileId 算，与 gif 缓存共用同一条规则。
  */
 export async function publishMediaBytes(
   file: Uint8Array | string | undefined,
@@ -37,24 +51,25 @@ export async function publishMediaBytes(
 ): Promise<string | undefined> {
   if (!file)
     return undefined
-  const fileIO: BunFileIO = options.fileIO ?? runtimeFileIO
-  if (file instanceof Uint8Array) {
-    const filename = `${Date.now()}-${Math.random().toString(36).substring(7)}${options.ext || ''}`
-    const tempDir = joinPath(options.dataDir, 'temp')
-    await fileIO.mkdir(tempDir, { recursive: true })
-    const tempPath = joinPath(tempDir, filename)
-    await fileIO.write(tempPath, file)
+  // 已经是路径 / URL：原样返回，不复制、不落盘
+  if (!(file instanceof Uint8Array))
+    return file
 
-    if (!options.forceLocal) {
-      if (options.internalWebEndpoint) {
-        return `${options.internalWebEndpoint}/temp/${filename}`
-      }
-      if (options.webEndpoint) {
-        return `${options.webEndpoint}/temp/${filename}`
-      }
-      return `http://napgram-dev:8080/temp/${filename}`
-    }
-    return tempPath
+  const fileIO: BunFileIO = options.fileIO ?? runtimeFileIO
+  const tempDir = joinPath(options.dataDir, 'temp')
+
+  if (options.cacheKey) {
+    const cache = createMediaCache({ dir: tempDir, fileIO })
+    const published = await cache.store(options.cacheKey, options.ext, async () => file)
+    if (!published)
+      return undefined
+    return options.forceLocal ? published : publishedUrl(basename(published), options)
   }
-  return file
+
+  const filename = `${Date.now()}-${Math.random().toString(36).substring(7)}${options.ext || ''}`
+  await fileIO.mkdir(tempDir, { recursive: true })
+  const tempPath = joinPath(tempDir, filename)
+  await fileIO.write(tempPath, file)
+
+  return options.forceLocal ? tempPath : publishedUrl(filename, options)
 }

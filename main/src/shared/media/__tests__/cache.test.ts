@@ -1,0 +1,221 @@
+import type { BunFileIO } from '@napgram/runtime-kit'
+import { beforeEach, describe, expect, it, mock } from 'bun:test'
+
+/**
+ * 统一缓存的契约：键规则（老 gif 键必须仍然命中）+ 命中/未命中 + in-flight 合并 +
+ * `publishMediaBytes` 的 URL 形态。
+ *
+ * 这些不是「新功能测试」，而是把两套旧缓存（`convert.cachedGifPath` 的 `<key>.gif`、
+ * 发布临时文件的 `<时间戳>-<random>`）合并成一套之后，**必须保持不变**的那些行为。
+ */
+
+const fileIOMocks = {
+  readBytes: mock(),
+  readText: mock(),
+  write: mock(),
+  access: mock(),
+  stat: mock(),
+  mkdir: mock(),
+  readdir: mock(),
+  exists: mock(),
+  remove: mock(),
+  unlink: mock(),
+  rename: mock(),
+  copyFile: mock(),
+  mkdtemp: mock(),
+}
+
+mock.module('@napgram/runtime-kit', () => ({ runtimeFileIO: fileIOMocks }))
+
+const {
+  createMediaCache,
+  mediaCacheKey,
+  publishMediaBytes,
+  tgMediaCacheKey,
+  tgMediaStableId,
+} = await import('../index.js')
+const logger = { debug: mock(), info: mock(), warn: mock(), error: mock() }
+
+/** 内存文件系统：in-flight / 命中 / rename 的语义都按真实 fs 走。 */
+function memoryFileIO() {
+  const files = new Map<string, Uint8Array>()
+  const io = {
+    files,
+    writes: [] as string[],
+    write: async (path: string, data: any) => {
+      io.writes.push(path)
+      files.set(path, new Uint8Array(data))
+      return files.get(path)!.length
+    },
+    exists: async (path: string) => files.has(path),
+    mkdir: async () => {},
+    rename: async (from: string, to: string) => {
+      const data = files.get(from)
+      if (!data)
+        throw new Error(`ENOENT ${from}`)
+      files.delete(from)
+      files.set(to, data)
+    },
+    access: async (path: string) => {
+      if (!files.has(path))
+        throw new Error(`ENOENT ${path}`)
+    },
+    readBytes: async (path: string) => files.get(path)!,
+    stat: async (path: string) => ({ size: files.get(path)!.length }),
+    remove: async (path: string) => { files.delete(path) },
+    unlink: async (path: string) => { files.delete(path) },
+    readText: async () => '',
+    readdir: async () => [],
+    mkdtemp: async () => '/tmp/x',
+    copyFile: async (from: string, to: string) => { files.set(to, files.get(from)!) },
+  }
+  return io as typeof io & BunFileIO
+}
+
+describe('mediaCacheKey（一条键规则覆盖 gif 缓存与发布缓存）', () => {
+  it('普通 fileId 与老键逐字一致（已缓存的 gif 继续命中）', () => {
+    expect(mediaCacheKey('tg-gif', '3812345678901')).toBe('tg-gif-3812345678901')
+    expect(mediaCacheKey('tg-image', 'AgACAgIAAxkBAAI')).toBe('tg-image-AgACAgIAAxkBAAI')
+  })
+
+  it('会把路径分隔符与 URL 分隔符折掉（文件名要能进 /temp/<name>）', () => {
+    expect(mediaCacheKey('tg-file', 'a/b\\c')).toBe('tg-file-a_b_c')
+    expect(mediaCacheKey('tg-file', 'x?y#z%1')).toBe('tg-file-x_y_z_1')
+  })
+
+  it('超长 id 截断，避免超过文件名上限', () => {
+    expect(mediaCacheKey('tg-gif', 'a'.repeat(400)).length).toBe('tg-gif-'.length + 120)
+  })
+
+  it('tgMediaStableId 容忍 getter 抛错（mtcute 的 Video 上取 id 会算错）', () => {
+    const raw = {
+      get fileId(): string {
+        throw new Error('calc failed')
+      },
+    }
+    expect(tgMediaStableId(raw, logger, 'gif')).toBeUndefined()
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.any(Error),
+      '[gif] failed to read a stable file id, falling back to a one-shot cache key',
+    )
+  })
+
+  it('tgMediaStableId 依 fileId / uniqueFileId / id 顺序取值；字符串源不缓存', () => {
+    expect(tgMediaStableId({ fileId: 1, id: 2 })).toBe('1')
+    expect(tgMediaStableId({ uniqueFileId: 'u', id: 2 })).toBe('u')
+    expect(tgMediaStableId({ id: 0 })).toBe('0')
+    expect(tgMediaStableId({})).toBeUndefined()
+    expect(tgMediaCacheKey('tg-gif', 'https://x/y.gif')).toBeUndefined()
+    expect(tgMediaCacheKey('tg-gif', null)).toBeUndefined()
+  })
+})
+
+describe('createMediaCache（命中 / 落盘 / in-flight）', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+  })
+
+  it('未命中 → 写 staging 再 rename 到 <key><ext>；再查就命中', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+
+    expect(await cache.lookup('tg-gif-1', '.gif')).toBeUndefined()
+
+    const path = await cache.store('tg-gif-1', '.gif', async () => new Uint8Array([1, 2]))
+    expect(path).toBe('/cache/tg-gif-1.gif')
+    expect(fileIO.files.has('/cache/tg-gif-1.gif')).toBe(true)
+    // 只有最终文件留下，staging 已被 rename 掉
+    expect([...fileIO.files.keys()]).toEqual(['/cache/tg-gif-1.gif'])
+
+    expect(await cache.lookup('tg-gif-1', '.gif')).toBe('/cache/tg-gif-1.gif')
+  })
+
+  it('命中后不再调用 produce（0 下载 / 0 转码）', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO })
+    await cache.store('tg-gif-2', '.gif', async () => new Uint8Array([1]))
+
+    const produce = mock(async () => new Uint8Array([9, 9]))
+    await cache.store('tg-gif-2', '.gif', produce)
+    expect(produce).not.toHaveBeenCalled()
+  })
+
+  it('同一键并发只写一路，两个调用拿到同一路径', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO })
+    let calls = 0
+    const slowProduce = async () => {
+      calls++
+      await new Promise(r => setTimeout(r, 10))
+      return new Uint8Array([7])
+    }
+
+    const [a, b] = await Promise.all([
+      cache.store('tg-gif-3', '.gif', slowProduce),
+      cache.store('tg-gif-3', '.gif', slowProduce),
+    ])
+    expect(a).toBe('/cache/tg-gif-3.gif')
+    expect(b).toBe(a)
+    expect(calls).toBe(1)
+  })
+
+  it('produce 给的是路径/URL 时原样返回，不复制；空值返回 undefined', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO })
+    expect(await cache.store('k', '.gif', async () => '/already/there.gif')).toBe('/already/there.gif')
+    expect(await cache.store('k2', '.gif', async () => undefined)).toBeUndefined()
+    expect(fileIO.writes).toEqual([])
+  })
+
+  it('lookup 的 exists 抛错时当作未命中（缓存永远不是失败点）', async () => {
+    const fileIO = memoryFileIO()
+    fileIO.exists = (async () => {
+      throw new Error('EIO')
+    }) as any
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+    expect(await cache.lookup('tg-gif-4', '.gif')).toBeUndefined()
+  })
+})
+
+describe('publishMediaBytes 的缓存键（TG 临时文件 URL 的收敛点）', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+  })
+
+  it('同一键重复发布 → 同一个 URL，第二路不再写盘', async () => {
+    const fileIO = memoryFileIO()
+    const options = { dataDir: '/data', ext: '.jpg', fileIO, internalWebEndpoint: 'http://napgram:8080' }
+
+    const first = await publishMediaBytes(new Uint8Array([1]), { ...options, cacheKey: 'tg-image-abc' })
+    const writes = fileIO.writes.length
+    const second = await publishMediaBytes(new Uint8Array([1]), { ...options, cacheKey: 'tg-image-abc' })
+
+    expect(first).toBe('http://napgram:8080/temp/tg-image-abc.jpg')
+    expect(second).toBe(first)
+    expect(fileIO.writes.length).toBe(writes)
+  })
+
+  it('键 + forceLocal 返回本地路径；不带键仍是每次一个新名（历史行为）', async () => {
+    const fileIO = memoryFileIO()
+    const local = await publishMediaBytes(new Uint8Array([1]), {
+      dataDir: '/data',
+      ext: '.amr',
+      forceLocal: true,
+      fileIO,
+      cacheKey: 'tg-audio-1',
+    })
+    expect(local).toBe('/data/temp/tg-audio-1.amr')
+
+    const a = await publishMediaBytes(new Uint8Array([1]), { dataDir: '/data', ext: '.jpg', fileIO })
+    const b = await publishMediaBytes(new Uint8Array([1]), { dataDir: '/data', ext: '.jpg', fileIO })
+    expect(a).not.toBe(b)
+    expect(a).toMatch(/^http:\/\/napgram-dev:8080\/temp\/.+\.jpg$/)
+  })
+
+  it('字符串与空值照旧短路（不落盘、不建目录）', async () => {
+    const fileIO = memoryFileIO()
+    expect(await publishMediaBytes('/x/y.mp4', { dataDir: '/data', fileIO, cacheKey: 'tg-video-1' })).toBe('/x/y.mp4')
+    expect(await publishMediaBytes(undefined, { dataDir: '/data', fileIO, cacheKey: 'tg-video-1' })).toBeUndefined()
+    expect(fileIO.writes).toEqual([])
+  })
+})

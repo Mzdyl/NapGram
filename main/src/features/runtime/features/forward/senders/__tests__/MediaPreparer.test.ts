@@ -17,6 +17,8 @@ const fileIOMocks = {
   readdir: mock().mockResolvedValue([]),
   remove: mock().mockResolvedValue(undefined),
   unlink: mock().mockResolvedValue(undefined),
+  rename: mock().mockResolvedValue(undefined),
+  copyFile: mock().mockResolvedValue(undefined),
 }
 
 mock.module('@napgram/runtime-kit', () => ({
@@ -166,31 +168,13 @@ describe('forwardMediaPreparer', () => {
     expect(result).toEqual(bytesFromUtf8('fallback'))
   })
 
-  it('waitFileStable should check file size stability', async () => {
-    const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
-    fileIOMocks.stat
-      .mockResolvedValueOnce({ size: 10 } as any)
-      .mockResolvedValueOnce({ size: 10 } as any)
-
-    const result = await (preparer as any).waitFileStable('/some/file', 2, 1)
-    expect(result).toBe(true)
-  })
-
-  it('prepareAudioSource uses wav sibling when stable', async () => {
-    const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
-    spyOn(preparer as any, 'waitFileStable').mockResolvedValue(true)
-    const audioContent: any = { type: 'audio', data: { file: '/tmp/voice.amr' } }
-
-    const result = await preparer.prepareAudioSource(audioContent)
-    expect(result).toBe('/tmp/voice.amr.wav')
-  })
-
-  it('convertAudioToOgg detects SILK header in buffer', async () => {
-    const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
-    const silkBuf = bytesFromUtf8('#!SILK_V3x')
-
-    await preparer.convertAudioToOgg(silkBuf)
-    expect(silk.decode).toHaveBeenCalled()
+  // 语音能力已并入 `shared/media/audio.ts`（底包），不再挂在 preparer 上：
+  // 行为断言留在底包用例里，这里只钉「senders 侧不再有这两份实现」。
+  it('senders 不再暴露 prepareAudioSource / convertAudioToOgg', () => {
+    const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature) as any
+    expect(preparer.prepareAudioSource).toBeUndefined()
+    expect(preparer.convertAudioToOgg).toBeUndefined()
+    expect(preparer.waitFileStable).toBeUndefined()
   })
 
   it('ensureFilePath returns web endpoint url or local path', async () => {

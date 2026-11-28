@@ -3,6 +3,7 @@ import { joinPath } from '../../../../../../shared/utils/path.js'
 import { env } from '@napgram/env-kit'
 import { silk } from '@napgram/media-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { convertAudioToOgg } from '../../../../../../shared/media/audio.js'
 import { ForwardMediaPreparer } from '../MediaPreparer.js'
 
 const spawnFileMock = mock()
@@ -27,6 +28,12 @@ const runtimeFileIO = {
   },
   unlink: async (filePath: string) => {
     await Bun.$`rm -f ${filePath}`
+  },
+  rename: async (from: string, to: string) => {
+    await Bun.$`mv ${from} ${to}`
+  },
+  copyFile: async (from: string, to: string) => {
+    await Bun.$`cp ${from} ${to}`
   },
 }
 
@@ -118,11 +125,11 @@ describe('forwardMediaPreparer audio', () => {
     expect(msg.content[0].data.filename).toBe('audio.ogg')
   })
 
+  // `convertAudioToOgg` 已并入底包（`shared/media/audio.ts`），这里直接打它。
   it('uses silk decode when buffer has SILK header', async () => {
-    const preparer = new ForwardMediaPreparer(instance as any, media as any)
     const buffer = bytesFromUtf8('#!SILK_V3xx')
 
-    const result = await preparer.convertAudioToOgg(buffer)
+    const result = await convertAudioToOgg(buffer, { dataDir: env.DATA_DIR })
 
     expect(silkMock.decode).toHaveBeenCalled()
     expect(spawnFileMock).not.toHaveBeenCalled()
@@ -130,11 +137,10 @@ describe('forwardMediaPreparer audio', () => {
   })
 
   it('returns fallback path when ffmpeg and silk decode fail', async () => {
-    const preparer = new ForwardMediaPreparer(instance as any, media as any)
     spawnFileMock.mockRejectedValueOnce(new Error('ffmpeg failed'))
     silkMock.decode.mockRejectedValueOnce(new Error('silk failed'))
 
-    const result = await preparer.convertAudioToOgg(bytesFromUtf8('no-silk-data'))
+    const result = await convertAudioToOgg(bytesFromUtf8('no-silk-data'), { dataDir: env.DATA_DIR })
 
     expect(result.voicePath).toBeUndefined()
     expect(result.fallbackPath).toBeTruthy()

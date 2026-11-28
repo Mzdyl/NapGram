@@ -107,6 +107,13 @@ export interface TgMediaHost {
 export interface PublishMediaOptions {
   ext?: string
   forceLocal?: boolean
+  /**
+   * 统一缓存键（`shared/media/cache.ts` 的 `mediaCacheKey`）。
+   *
+   * 给出时同一份字节重复发布复用同一个文件名/URL；不给则保持历史行为
+   * （每次一个新时间戳名 —— `render.ts` 等调用方依赖这一点，别改）。
+   */
+  cacheKey?: string
   /** `env.DATA_DIR` */
   dataDir: string
   /** `env.INTERNAL_WEB_ENDPOINT` */
