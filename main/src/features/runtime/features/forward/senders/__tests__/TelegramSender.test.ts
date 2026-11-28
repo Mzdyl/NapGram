@@ -88,9 +88,13 @@ describe('telegramSender', () => {
       content: [{ type: 'text', data: { text: 'hello' } }],
     }
     await sender.sendToTelegram(mockChat, msg, { apiKey: 'key' }, undefined, '10')
+    // Rich header now rides on a web-page media descriptor (rendered small by
+    // Telegram) instead of a zero-width link inside the text.
     expect(mockChat.sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ text: expect.stringContaining('hello') }),
-      expect.any(Object),
+      expect.stringContaining('hello'),
+      expect.objectContaining({
+        media: expect.objectContaining({ type: 'webpage', size: 'small' }),
+      }),
     )
   })
 

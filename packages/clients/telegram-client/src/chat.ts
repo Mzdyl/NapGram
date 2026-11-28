@@ -16,6 +16,17 @@ export default class TelegramChat {
   }
 
   public async sendMessage(text: InputText, params?: Parameters<TelegramClient['sendText']>[2]) {
+    // `params.media` carries a web-page descriptor (used by the rich header).
+    // sendText() cannot express preview size, so route those through sendMedia,
+    // which maps `{ type: 'webpage', size: 'small' }` to forceSmallMedia.
+    const media = (params as any)?.media
+    if (media) {
+      const { media: _media, ...rest } = params as any
+      const caption = typeof text === 'string' ? text : (text as any)?.text
+      if (typeof caption === 'string' && caption.length <= 1000) {
+        return await this.client.sendMedia(this.id as any, media, { ...rest, caption: text })
+      }
+    }
     return await this.client.sendText(this.id as any, text, params)
   }
 

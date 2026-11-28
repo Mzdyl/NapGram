@@ -265,7 +265,9 @@ export class TelegramSender {
     let formattingParams: any = {}
 
     if (header) {
-      const { text, params } = this.richHeaderBuilder.applyRichHeader(header, richHeaderUsed ? richHeaderUrl : undefined)
+      // Media messages carry the header as a plain caption: attaching a web
+      // preview here merges into one oversized card, which is what Q2TG avoids.
+      const { text, params } = this.richHeaderBuilder.applyRichHeader(header, undefined)
       // mtcute InputText check: if string and empty, or TextWith Entities and text empty
       const isEmpty = typeof text === 'string' ? !text.trim() : !text.text.trim()
       if (!isEmpty) {

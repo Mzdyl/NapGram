@@ -1,5 +1,4 @@
 import type { InputText } from '@mtcute/core'
-import { html } from '@mtcute/bun'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { env } from '../../../capabilities/env.js'
 import { md5Hex } from '../../../capabilities/hashing.js'
@@ -29,20 +28,14 @@ export class RichHeaderBuilder {
     const params: any = {}
 
     if (richHeaderUrl) {
-      // HTML Mode with Rich Header
-      // Use mtcute html tag to avoid manual character escaping and ensure TextWithEntities is returned
-      // text arg originates from contentRenderer() which returns raw text
+      // Send the header as an explicit web-page media with forceSmallMedia so
+      // Telegram renders the compact (small thumbnail + title) layout.
+      // A plain link + invertMedia renders as a full-width preview card, which
+      // is far too large in a chat.
+      params.media = { type: 'webpage', url: richHeaderUrl, size: 'small', required: false }
+      params.invert = true
 
-      // \u200b is zero-width space
-      // NOTE: html tag automatic escaping handles & in url and text content
-
-      // We use the `html` tag from @mtcute/core
-      const messageText = html`<a href="${richHeaderUrl}">\u200B</a>${text.replace(/\\n/g, '\n')}`
-
-      params.invertMedia = true
-      params.linkPreview = { disable: false }
-
-      return { text: messageText, params }
+      return { text: text.replace(/\\n/g, '\n'), params }
     }
     else {
       // Plain text mode
