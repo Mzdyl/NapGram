@@ -6,6 +6,19 @@ import { fileTypeFromBuffer } from 'file-type'
 import { getLogger } from '../capabilities/logging.js'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import { temp } from '../capabilities/temp.js'
+import {
+  describeMediaSource,
+  errorMessage,
+  fetchQqMedia,
+  isQqMediaUrl,
+  MediaFetchError,
+  normalizeMediaUrl,
+  QQ_MEDIA_DIRECT_TIMEOUT_MS,
+  QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+  QQ_MEDIA_VIDEO_TIMEOUT_MS,
+  resolveNapCatFileId,
+  withTimeout,
+} from '../../../shared/utils/qqMediaFetch.js'
 
 const logger = getLogger('MediaFeature')
 
@@ -82,7 +95,11 @@ export class MediaFeature {
   }
 
   /**
-   * 通过 NapCat file_id 获取文件（兜底：naplink get_file / download_file）
+   * 通过 NapCat file_id 获取文件（兜底：naplink get_file / download_file）。
+   *
+   * 铁律：`get_file` 在 NapCat 侧会走 `downloadRichMedia`，NTEvent 卡死时单次要
+   * 33s、Naplink 还会重试 3 次（≈2 分钟）。这里强制 8s 预算 + 只调用 1 次，
+   * 超时就当失败交给调用方发占位，绝不让转发链路陪着卡。
    */
   async fetchFileById(fileId: string): Promise<{ buffer?: Uint8Array, url?: string, path?: string }> {
     const normalizedId = fileId.replace(/^\//, '')
@@ -90,10 +107,18 @@ export class MediaFeature {
     try {
       let res: any = null
       if (typeof qq.getFile === 'function') {
-        res = await qq.getFile(normalizedId)
+        res = await withTimeout(
+          Promise.resolve(qq.getFile(normalizedId, { timeoutMs: QQ_MEDIA_NAPCAT_TIMEOUT_MS, retries: 0 })),
+          QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+          `get_file(${normalizedId})`,
+        )
       }
       else if (typeof qq.callApi === 'function') {
-        res = await qq.callApi('get_file', { file: normalizedId }).catch(() => null)
+        res = await withTimeout(
+          Promise.resolve(qq.callApi('get_file', { file: normalizedId })).catch(() => null),
+          QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+          `get_file(${normalizedId})`,
+        )
       }
 
       if (res) {
@@ -102,7 +127,7 @@ export class MediaFeature {
           // http 直链：优先直接下载；失败再尝试 download_file（要求传入 url，而不是 file_id）
           if (/^https?:\/\//.test(fileUrl)) {
             try {
-              return { buffer: await this.downloadMedia(fileUrl), url: fileUrl }
+              return { buffer: await this.downloadDirect(fileUrl), url: fileUrl }
             }
             catch (error) {
               const downloaded
@@ -163,100 +188,128 @@ export class MediaFeature {
   }
 
   /**
-   * 处理图片
+   * 直连下载：QQ 系 CDN 走 8s 直连（403 补 Referer 再试一次），
+   * 其它地址（TG 一侧的临时文件 URL）保持原来的 30s 慢通道。
+   */
+  private async downloadDirect(url: string): Promise<Uint8Array> {
+    if (!isQqMediaUrl(url))
+      return await this.downloadMedia(url)
+    return await fetchQqMedia(url, {
+      timeoutMs: QQ_MEDIA_DIRECT_TIMEOUT_MS,
+      logger: logger as any,
+      label: 'MediaFeature',
+    })
+  }
+
+  /**
+   * QQ → TG 的媒体取字节顺序（图片 / 视频 / 语音共用）：
+   *   ① 段内公网直链 → fetch（8s），成功即完全绕过 NapCat
+   *   ② NapCat 与 NapGram 共卷时可读的本地路径
+   *   ③ NapCat `get_file`（8s 超时、只试 1 次）
+   *   ④ 放弃：抛 MediaFetchError，由上层发可见占位 + warn（绝不静默丢图）
+   */
+  private async resolveIncomingMedia(
+    content: { data?: Record<string, any> } & Record<string, any>,
+    kind: 'image' | 'video' | 'audio',
+  ): Promise<Uint8Array | string> {
+    const data = (content.data ?? {}) as Record<string, any>
+    const startedAt = Date.now()
+    const failures: string[] = []
+
+    if (data.file instanceof Uint8Array && data.file.length > 0)
+      return data.file
+
+    // 视频体积比图片大一个量级，直连预算放宽到 20s（图片/语音仍是 8s）
+    const directTimeoutMs = kind === 'video' ? QQ_MEDIA_VIDEO_TIMEOUT_MS : QQ_MEDIA_DIRECT_TIMEOUT_MS
+
+    // ① 段内公网直链（NapCat 容器内的 file 路径与本进程无关，直链才是通用解）
+    const directUrl = normalizeMediaUrl(data.url) ?? normalizeMediaUrl(data.file) ?? normalizeMediaUrl(data.path)
+    if (directUrl) {
+      try {
+        const buffer = await fetchQqMedia(directUrl, {
+          timeoutMs: directTimeoutMs,
+          logger: logger as any,
+          label: kind,
+        })
+        return buffer
+      }
+      catch (error) {
+        failures.push(`direct: ${errorMessage(error)}`)
+        logger.warn(
+          `[${kind}] direct download failed after ${Date.now() - startedAt}ms (${describeMediaSource(data)}), falling back to NapCat get_file`,
+        )
+      }
+    }
+
+    // NapCat 录音会生成 .amr 与 .amr.wav，优先用可读的 wav
+    if (kind === 'audio' && typeof data.file === 'string' && data.file.endsWith('.amr')) {
+      const wavPath = `${data.file}.wav`
+      try {
+        await this.fileIO.access(wavPath)
+        return wavPath
+      }
+      catch {
+        // ignore and continue
+      }
+    }
+
+    // ② 本地可读路径
+    if (typeof data.file === 'string' && data.file.startsWith('/')) {
+      try {
+        await this.fileIO.access(data.file)
+        return data.file
+      }
+      catch {
+        // fallback below
+      }
+    }
+
+    // ③ NapCat get_file（8s、1 次）
+    const fileId = resolveNapCatFileId(data)
+    if (fileId && fileId !== directUrl) {
+      const fetched = await this.fetchFileById(fileId)
+      if (fetched.buffer && fetched.buffer.length > 0)
+        return fetched.buffer
+      if (fetched.path)
+        return fetched.path
+      if (fetched.url) {
+        try {
+          return await this.downloadDirect(fetched.url)
+        }
+        catch (error) {
+          failures.push(`napcat-url: ${errorMessage(error)}`)
+        }
+      }
+      failures.push(`napcat get_file(${fileId}): no usable source`)
+    }
+
+    const elapsedMs = Date.now() - startedAt
+    const target = directUrl ?? fileId ?? describeMediaSource(data)
+    logger.warn(
+      `[${kind}] media source unavailable after ${elapsedMs}ms: ${target} (${failures.join(' | ') || 'no source'})`,
+    )
+    throw new MediaFetchError(`No ${kind} source available: ${target}`, { url: target, elapsedMs })
+  }
+
+  /**
+   * 处理图片（直连优先，见 resolveIncomingMedia）
    */
   async processImage(content: ImageContent): Promise<Uint8Array | string> {
-    // 优先使用可访问的 file 字段
-    if (content.data.file) {
-      if (content.data.file instanceof Uint8Array)
-        return content.data.file
-      if (typeof content.data.file === 'string') {
-        if (/^https?:\/\//.test(content.data.file)) {
-          return this.downloadMedia(content.data.file)
-        }
-        // 本地路径，尝试读取；失败则尝试 url 兜底
-        if (content.data.file.startsWith('/')) {
-          try {
-            await this.fileIO.access(content.data.file)
-            return content.data.file
-          }
-          catch {
-            // ignore, fallback below
-          }
-        }
-      }
-    }
-    if (content.data.url) {
-      return this.downloadMedia(content.data.url)
-    }
-    throw new Error('No image source available')
+    return await this.resolveIncomingMedia(content as any, 'image')
   }
 
   /**
-   * 处理视频
+   * 处理视频（直连优先，见 resolveIncomingMedia）
    */
   async processVideo(content: VideoContent): Promise<Uint8Array | string> {
-    if (content.data.file) {
-      if (content.data.file instanceof Uint8Array)
-        return content.data.file
-      if (typeof content.data.file === 'string') {
-        if (/^https?:\/\//.test(content.data.file)) {
-          return this.downloadMedia(content.data.file)
-        }
-        if (content.data.file.startsWith('/')) {
-          try {
-            await this.fileIO.access(content.data.file)
-            return content.data.file
-          }
-          catch {
-            // fallback to url below
-          }
-        }
-      }
-    }
-    if (content.data.url) {
-      return this.downloadMedia(content.data.url)
-    }
-    throw new Error('No video source available')
+    return await this.resolveIncomingMedia(content as any, 'video')
   }
 
   /**
-   * 处理音频
+   * 处理音频（直连优先，见 resolveIncomingMedia）
    */
   async processAudio(content: AudioContent): Promise<Uint8Array | string> {
-    if (content.data.file) {
-      if (content.data.file instanceof Uint8Array)
-        return content.data.file
-      if (typeof content.data.file === 'string') {
-        // NapCat 录音会生成 .amr 和 .amr.wav，优先使用可读的 wav
-        if (content.data.file.endsWith('.amr')) {
-          const wavPath = `${content.data.file}.wav`
-          try {
-            await this.fileIO.access(wavPath)
-            return wavPath
-          }
-          catch {
-            // ignore and continue
-          }
-        }
-        if (/^https?:\/\//.test(content.data.file)) {
-          return this.downloadMedia(content.data.file)
-        }
-        if (content.data.file.startsWith('/')) {
-          try {
-            await this.fileIO.access(content.data.file)
-            return content.data.file
-          }
-          catch {
-            // fallback to url below
-          }
-        }
-      }
-    }
-    if (content.data.url) {
-      return this.downloadMedia(content.data.url)
-    }
-    throw new Error('No audio source available')
+    return await this.resolveIncomingMedia(content as any, 'audio')
   }
 
   /**

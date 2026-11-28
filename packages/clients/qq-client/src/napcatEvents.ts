@@ -3,6 +3,7 @@ import type { NapLink } from '@naplink/naplink'
 import type { LoggerLike } from './deps.js'
 import type { RecallEvent } from './message.js'
 import { getQQClientDependencies } from './deps.js'
+import { hydrateIncomingMedia } from './mediaHydration.js'
 import { normalizeMediaIds } from './napcatReceipt.js'
 
 function getMessageConverter() {
@@ -56,7 +57,9 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
     try {
       const messageConverter = getMessageConverter()
       normalizeMediaIds(data.message)
-      await client.hydrateMessage(data.message)
+      // 已有公网直链的段不再问 NapCat（get_file → downloadRichMedia 会卡几十秒），
+      // 缺直链的段也最多等 8s：补全失败只 warn，绝不阻断消息本身。
+      await hydrateIncomingMedia(client, data.message, logger)
       const unifiedMsg = messageConverter.fromNapCat(data)
       emit('message', unifiedMsg)
     }

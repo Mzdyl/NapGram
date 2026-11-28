@@ -3,6 +3,13 @@ import type { FileNormalizer } from './FileNormalizer.js'
 import type { RichHeaderBuilder } from './RichHeaderBuilder.js'
 import { toTelegramAnimationMp4 } from '@napgram/media-kit'
 import { telegramSend } from '../../../../../shared/utils/index.js'
+import {
+  AUDIO_FETCH_FAILED_TEXT,
+  describeMediaSource,
+  IMAGE_FETCH_FAILED_TEXT,
+  errorMessage,
+  VIDEO_FETCH_FAILED_TEXT,
+} from '../../../../../shared/utils/qqMediaFetch.js'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 
@@ -81,6 +88,9 @@ export class MediaSender {
     }
 
     const mediaInputs: any[] = []
+    // 相册里单张失败以前是 `continue` —— 用户只看到「少了一张图」，日志里也只有一行 warn。
+    // 现在把失败项收起来，发完剩下的照片后补一条可见占位（绝不静默丢图）。
+    const failedItems: Array<{ content: MessageContent, reason: string }> = []
     const ttlSeconds = env.TG_MEDIA_TTL_SECONDS && env.TG_MEDIA_TTL_SECONDS > 0 ? env.TG_MEDIA_TTL_SECONDS : undefined
     const ttlAllowedTypes = new Set(['photo', 'video', 'voice', 'animation'])
 
@@ -98,7 +108,9 @@ export class MediaSender {
         let normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName)
 
         if (!normalized) {
-          this.logger.warn(`Skipping media in group: normalization failed`)
+          const reason = `normalization failed (${describeMediaSource((media as any).data)})`
+          this.logger.warn(`[Forward] media group item dropped for QQ msg ${qqMsgId || ''}: ${reason}`)
+          failedItems.push({ content: media, reason })
           continue
         }
 
@@ -133,11 +145,15 @@ export class MediaSender {
       }
       catch (err) {
         this.logger.warn(err, `Failed to process media item in group:`)
+        failedItems.push({ content: media, reason: errorMessage(err) })
       }
     }
 
+    const failureParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
+
     if (mediaInputs.length === 0) {
-      this.logger.warn('No valid media in group, skipping')
+      this.logger.warn(`No valid media in group (${failedItems.length} item(s) dropped) for QQ msg ${qqMsgId || ''}`)
+      await this.notifyDroppedMedia(chat, failedItems, failureParams, qqMsgId)
       return null
     }
 
@@ -180,6 +196,9 @@ export class MediaSender {
         }
       }
       this.logger.debug(`[Forward] QQ message ${qqMsgId || ''} -> TG Media Group (${sentMessages.length} items)${fullCaption ? ' with caption' : ''}`)
+      // 剩下的照片发出去了，但被丢掉的那几张必须补一句，否则用户只看到「相册少图」
+      if (failedItems.length > 0)
+        await this.notifyDroppedMedia(chat, failedItems, failureParams, qqMsgId)
       return sentMessages[0] // Return first message for consistency
     }
     catch (err) {
@@ -249,6 +268,33 @@ export class MediaSender {
 
     return await chat.client.sendMedia(chat.id, { type: 'dice', emoji }, params)
   }
+  /** 丢弃的媒体项 → 一条可见占位文本（图片用 `[图片获取失败]`，其余按类型给文案）。 */
+  private async notifyDroppedMedia(
+    chat: any,
+    failedItems: Array<{ content: MessageContent, reason: string }>,
+    params: any,
+    qqMsgId?: string,
+  ): Promise<void> {
+    if (failedItems.length === 0)
+      return
+    const placeholders = new Set(failedItems
+      .map(item => failedMediaText(item.content))
+      .filter((value): value is string => Boolean(value)))
+    const text = [...placeholders].join('\n')
+    if (!text)
+      return
+    this.logger.warn(
+      `[Forward] ${failedItems.length} media item(s) dropped for QQ msg ${qqMsgId || ''}: `
+      + failedItems.map(item => `${item.content.type}(${item.reason})`).join(' | '),
+    )
+    try {
+      await chat.sendMessage(text, params)
+    }
+    catch (err) {
+      this.logger.warn(err, 'Failed to send dropped-media placeholder:')
+    }
+  }
+
   /**
    * Turn a gif into the animated-video media mtcute actually understands.
    * Returns undefined when the conversion is not possible, so the caller can
@@ -273,4 +319,19 @@ export class MediaSender {
     }
   }
 
+}
+
+/** 媒体项拿不到时的可见占位文案（图片必须能看出「原本有图」）。 */
+export function failedMediaText(content: MessageContent): string | undefined {
+  switch (content?.type) {
+    case 'image':
+    case 'sticker':
+      return IMAGE_FETCH_FAILED_TEXT
+    case 'video':
+      return VIDEO_FETCH_FAILED_TEXT
+    case 'audio':
+      return AUDIO_FETCH_FAILED_TEXT
+    default:
+      return undefined
+  }
 }

@@ -6,6 +6,7 @@ import { NapLink } from '@naplink/naplink'
 import { getQQClientDependencies, resolveLoggerFactory } from './deps.js'
 import { napCatForwardMultiple } from './napcatConvert.js'
 import { setupNapCatEvents } from './napcatEvents.js'
+import { hydrateIncomingMedia } from './mediaHydration.js'
 import { buildReceipt, normalizeMediaIds, pickFirstDefined, unwrapApiResult } from './napcatReceipt.js'
 import { callWithRetry, DEFAULT_RETRY_ATTEMPTS } from './retryPolicy.js'
 
@@ -235,7 +236,7 @@ export class NapCatAdapter extends EventEmitter {
           return
 
         normalizeMediaIds(segments)
-        await this.client.hydrateMessage(segments)
+        await hydrateIncomingMedia(this.client, segments, this.logger)
       }))
 
       return napCatForwardMultiple(rawMessages)
@@ -246,9 +247,19 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
-  async getFile(fileId: string): Promise<any> {
+  async getFile(fileId: string, options?: { timeoutMs?: number, retries?: number }): Promise<any> {
     try {
       const normalizedId = fileId.replace(/^\//, '')
+      // NapLink 默认 api.timeout=30s / api.retries=3：get_file 撞上 NapCat 的
+      // downloadRichMedia 卡死时，一次调用会被放大成 33s × 4。调用方（QQ → TG
+      // 图片链路）可以显式收紧到 8s / 0 重试，这里把预算透传给底层 ApiClient。
+      const apiClient: any = (this.client as any)?.apiClient
+      if (options && typeof apiClient?.call === 'function') {
+        return await apiClient.call('get_file', { file: normalizedId }, {
+          timeout: options.timeoutMs,
+          retries: options.retries,
+        })
+      }
       return await this.client.getFile(normalizedId)
     }
     catch (e) {

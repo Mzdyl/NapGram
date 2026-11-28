@@ -47,7 +47,12 @@ export interface IQQClient extends EventEmitter {
 
   getForwardMsg: (messageId: string, fileName?: string) => Promise<ForwardMessage[]>
 
-  getFile?: (fileId: string) => Promise<any>
+  /**
+   * NapCat `get_file`。
+   * 第二个参数可以收紧预算：默认走 Naplink 的 `api.timeout`(30s) + `retries`(3)，
+   * 一旦 NapCat 的 `downloadRichMedia` 卡死就会被放大成 ~2 分钟。
+   */
+  getFile?: (fileId: string, options?: { timeoutMs?: number, retries?: number }) => Promise<any>
 
   callApi?: (method: string, params?: any) => Promise<any>
 

@@ -6,6 +6,12 @@ import type { MediaFeature } from '../../MediaFeature.js'
 import type { NormalizedFile } from './FileNormalizer.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
+import {
+  describeMediaSource,
+  IMAGE_FETCH_FAILED_TEXT,
+  isMediaFetchError,
+  MediaFetchError,
+} from '../../../../../shared/utils/qqMediaFetch.js'
 import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegramStickerWebp } from '@napgram/media-kit'
 import { db, schema } from '../../../capabilities/db.js'
 import { env, flags } from '../../../capabilities/env.js'
@@ -426,7 +432,7 @@ export class TelegramSender {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'image.jpg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'image.jpg')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Image source not available'))
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'image'), qqMsgId)
 
         const asGif = this.fileNormalizer.isGifMedia(normalized)
         // gif 与动图 webp 都是「会动的图」：TG 动图只认 TGS 贴纸，动画表情只能走 animation。
@@ -488,7 +494,7 @@ export class TelegramSender {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'video.mp4')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'video.mp4')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Video source not available'))
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId)
         chain.push({
           label: 'video',
           build: () => ({
@@ -505,7 +511,7 @@ export class TelegramSender {
           || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file).replace(/\.amr$/, '.ogg') : 'audio.ogg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'audio.ogg')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, new Error('Audio source not available'))
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'audio'), qqMsgId)
         chain.push({ label: 'voice', build: () => this.audioConverter.prepareVoiceMedia(normalized) })
       }
       else if (content.type === 'file') {
@@ -600,22 +606,26 @@ export class TelegramSender {
     }
     catch (e) {
       // 契约「失败降级」：媒体任一步失败都不许整条丢弃 → 降级成一条文本提示 + logger.warn
-      return await this.sendMediaFailureNotice(chat, content, commonParams, e)
+      return await this.sendMediaFailureNotice(chat, content, commonParams, e, qqMsgId)
     }
     return null
   }
 
-  /** 媒体降级提示文案（发不出去时用户至少能看到一句说明） */
-  private mediaFailureText(content: MessageContent): string {
+  /**
+   * 媒体降级提示文案（发不出去时用户至少能看到一句说明）。
+   * 「取不到原图」和「取到了但 TG 拒收」是两种故障，文案要能区分。
+   */
+  private mediaFailureText(content: MessageContent, reason?: unknown): string {
+    const fetchFailed = isMediaFetchError(reason)
     switch (content.type) {
       case 'image':
-        return '[图片发送失败]'
+        return fetchFailed ? IMAGE_FETCH_FAILED_TEXT : '[图片发送失败]'
       case 'video':
-        return '[视频发送失败]'
+        return fetchFailed ? '[视频获取失败]' : '[视频发送失败]'
       case 'audio':
-        return '[语音发送失败]'
+        return fetchFailed ? '[语音获取失败]' : '[语音发送失败]'
       case 'sticker':
-        return '[表情发送失败]'
+        return fetchFailed ? IMAGE_FETCH_FAILED_TEXT : '[表情发送失败]'
       case 'file':
         return `[文件不可用] ${(content as any).data?.filename || ''}`.trim()
       default:
@@ -623,9 +633,22 @@ export class TelegramSender {
     }
   }
 
-  private async sendMediaFailureNotice(chat: any, content: MessageContent, params: any, reason: unknown): Promise<null> {
-    const text = this.mediaFailureText(content)
-    this.logger.warn(reason, `[Forward] media send failed (type=${content.type}), degrade to text: ${text}`)
+  private async sendMediaFailureNotice(
+    chat: any,
+    content: MessageContent,
+    params: any,
+    reason: unknown,
+    qqMsgId?: string,
+  ): Promise<null> {
+    const text = this.mediaFailureText(content, reason)
+    const elapsedMs = isMediaFetchError(reason) && reason.elapsedMs > 0 ? reason.elapsedMs : undefined
+    // 失败必须可查：qqMsgId + 源地址 + 耗时，一个都不能少（以前这里只有一句 warn，图就没了）
+    this.logger.warn(
+      reason,
+      `[Forward] media unavailable (type=${content.type}, qqMsgId=${qqMsgId || '-'}, `
+      + `source=${describeMediaSource((content as any).data)}`
+      + `${elapsedMs !== undefined ? `, elapsed=${elapsedMs}ms` : ''}), degrade to text: ${text}`,
+    )
     try {
       await chat.sendMessage(text, params)
     }
@@ -682,4 +705,10 @@ export class TelegramSender {
       )
     }
   }
+}
+
+/** 媒体源彻底不可用 → 带源信息与耗时的 MediaFetchError（日志/占位都用它）。 */
+function mediaUnavailableError(content: MessageContent, kind: 'image' | 'video' | 'audio'): MediaFetchError {
+  const source = describeMediaSource((content as any)?.data)
+  return new MediaFetchError(`No ${kind} source available: ${source}`, { url: source })
 }

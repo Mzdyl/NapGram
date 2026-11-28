@@ -8,6 +8,12 @@ import { Transformer } from '@napi-rs/image'
 import { fileTypeFromBuffer } from 'file-type'
 import { getLogger } from '../../../capabilities/logging.js'
 import { temp } from '../../../capabilities/temp.js'
+import {
+  fetchQqMedia,
+  isQqMediaUrl,
+  normalizeMediaUrl,
+  QQ_MEDIA_DIRECT_TIMEOUT_MS,
+} from '../../../../../shared/utils/qqMediaFetch.js'
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return Boolean(value && typeof (value as any)[Symbol.asyncIterator] === 'function')
 }
@@ -30,11 +36,19 @@ export class FileNormalizer {
   /**
    * HTTP(S) 下载兜底：MediaFeature 是构建期快照，可能整个缺失或未注入。
    * 缺失时直接 fetch，调用方自行 catch（与 normalizeInputFile 原有写法一致）。
+   *
+   * QQ 系 CDN（multimedia.nt.qq.com.cn / gchat.qpic.cn …）走 8s 直连并还原
+   * `&amp;`：这些地址绕开 NapCat 才有意义，30s 慢通道只会把转发拖穿。
    */
   private async downloadHttp(url: string): Promise<Uint8Array> {
-    return this.media
-      ? await this.media.downloadMedia(url)
-      : new Uint8Array(await (await fetch(url)).arrayBuffer())
+    const target = normalizeMediaUrl(url) ?? url
+    if (this.media && !isQqMediaUrl(target))
+      return await this.media.downloadMedia(target)
+    return await fetchQqMedia(target, {
+      timeoutMs: QQ_MEDIA_DIRECT_TIMEOUT_MS,
+      logger: this.logger as any,
+      label: 'FileNormalizer',
+    })
   }
 
   /**
@@ -74,7 +88,7 @@ export class FileNormalizer {
           data = await this.downloadHttp(src)
         }
         catch (err) {
-          this.logger.warn(err, 'Failed to download media from url:')
+          this.logger.warn(err, `Failed to download media from url (8s budget): ${src}`)
           return undefined
         }
       }

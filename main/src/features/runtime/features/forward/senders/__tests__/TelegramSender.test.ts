@@ -1076,3 +1076,54 @@ describe('telegramSender', () => {
     expect(mockChat.client.sendMedia).toHaveBeenCalledWith(100, expect.objectContaining({ type: 'video', fileName: 'v.mp4' }), expect.any(Object))
   })
 })
+
+describe('telegramSender / 图片取不到时必须可见', () => {
+  const instance = {
+    id: 1,
+    flags: 0,
+    tgBot: { downloadMedia: mock() },
+  } as any
+  const chat = {
+    id: 100,
+    sendMessage: mock().mockResolvedValue({ id: 123 }),
+    client: { sendMedia: mock().mockResolvedValue({ id: 456 }) },
+  } as any
+
+  it('发送图片时源不可用 → 发 [图片获取失败] 占位，并 warn 带 qqMsgId + 源地址', async () => {
+    chat.sendMessage.mockReset()
+    chat.sendMessage.mockResolvedValue({ id: 123 })
+    chat.client.sendMedia.mockReset()
+
+    const sender = new TelegramSender(instance)
+    const content: any = {
+      type: 'image',
+      data: {
+        url: 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc.image',
+        file: '/app/napcat/tmp/abc.image',
+      },
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockRejectedValue(new Error('direct download failed'))
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue(undefined)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+
+    const result = await (sender as any).sendMediaToTG(
+      chat,
+      '',
+      content,
+      undefined,
+      {},
+      false,
+      undefined,
+      'qq-msg-42',
+    )
+
+    expect(chat.sendMessage).toHaveBeenCalledWith('[图片获取失败]', expect.any(Object))
+    expect(chat.client.sendMedia).not.toHaveBeenCalled()
+    expect(result).toBeNull()
+
+    const warnText = warnSpy.mock.calls.map((call: any[]) => call.map(String).join(' ')).join(' | ')
+    expect(warnText).toContain('qqMsgId=qq-msg-42')
+    expect(warnText).toContain('multimedia.nt.qq.com.cn')
+    expect(warnText).toContain('[图片获取失败]')
+  })
+})

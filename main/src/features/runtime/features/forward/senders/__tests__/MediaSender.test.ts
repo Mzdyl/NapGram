@@ -451,3 +451,83 @@ describe('mediaSender', () => {
     expect(sendParams.replyTo).toBe(7)
   })
 })
+
+describe('mediaSender / 相册里有图取不到时不许静默', () => {
+  it('组内全部图片取不到 → 发一条 [图片获取失败] 占位，而不是直接跳过', async () => {
+    const fileNormalizer = {
+      normalizeInputFile: mock().mockResolvedValue(undefined),
+      isGifMedia: mock().mockReturnValue(false),
+      ensureTelegramPhotoCompatible: mock(async (input: any) => input),
+    }
+    const richHeaderBuilder = {
+      applyRichHeader: mock(),
+      buildReplyTo: mock().mockReturnValue(undefined),
+    }
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = {
+      id: 100,
+      client: { sendMediaGroup: mock().mockResolvedValue([{ id: 1 }]) },
+      sendMessage: mock().mockResolvedValue({ id: 2 }),
+    }
+
+    const result = await sender.sendMediaGroup(
+      chat as any,
+      [
+        { type: 'image', data: { url: 'https://gchat.qpic.cn/a.jpg' } } as any,
+        { type: 'image', data: { url: 'https://gchat.qpic.cn/b.jpg' } } as any,
+      ],
+      '',
+      undefined,
+      {},
+      '',
+      false,
+      undefined,
+      'qq-msg-7',
+    )
+
+    expect(result).toBeNull()
+    expect(chat.client.sendMediaGroup).not.toHaveBeenCalled()
+    // 两张都失败也只提示一次（同一类占位去重）
+    expect(chat.sendMessage).toHaveBeenCalledWith('[图片获取失败]', expect.any(Object))
+    expect(chat.sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('组内部分成功 → 剩下的照发，丢掉的补一条占位', async () => {
+    const fileNormalizer = {
+      normalizeInputFile: mock()
+        .mockResolvedValueOnce({ data: new Uint8Array([1]), fileName: 'ok.jpg' })
+        .mockResolvedValueOnce(undefined),
+      isGifMedia: mock().mockReturnValue(false),
+      ensureTelegramPhotoCompatible: mock(async (input: any) => input),
+    }
+    const richHeaderBuilder = {
+      applyRichHeader: mock(),
+      buildReplyTo: mock().mockReturnValue(undefined),
+    }
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = {
+      id: 100,
+      client: { sendMediaGroup: mock().mockResolvedValue([{ id: 1 }]) },
+      sendMessage: mock().mockResolvedValue({ id: 2 }),
+    }
+
+    const result = await sender.sendMediaGroup(
+      chat as any,
+      [
+        { type: 'image', data: { url: 'https://gchat.qpic.cn/ok.jpg' } } as any,
+        { type: 'image', data: { url: 'https://gchat.qpic.cn/gone.jpg' } } as any,
+      ],
+      '',
+      undefined,
+      {},
+      '',
+      false,
+      undefined,
+      'qq-msg-8',
+    )
+
+    expect(result).toEqual({ id: 1 })
+    expect(chat.client.sendMediaGroup).toHaveBeenCalledTimes(1)
+    expect(chat.sendMessage).toHaveBeenCalledWith('[图片获取失败]', expect.any(Object))
+  })
+})

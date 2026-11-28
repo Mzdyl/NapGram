@@ -1,0 +1,251 @@
+/**
+ * QQ 入站媒体（QQ → TG）的取字节策略。
+ *
+ * 实证（80 分钟窗口，log-audit）：NapCat 的 `get_file` → `downloadRichMedia`
+ * 在 NTEvent 上会卡死几十秒（Naplink 侧 `api.timeout = 30s`、`api.retries = 3`
+ * → 单次调用最坏 ~33s × 4），而且跑在消息事件里，会把整条转发拖住两分钟。
+ *
+ * 但 OneBot 事件里的图片/视频段通常**同时**带公网直链
+ * （`https://multimedia.nt.qq.com.cn/...` / `https://gchat.qpic.cn/...`），
+ * 直连不需要经过 NapCat，也就不会踩 NTEvent。
+ *
+ * 所以固定顺序：
+ *   1. 段内 http(s) 直链 → 直接 fetch（8s）
+ *   2. NapCat `get_file` → 8s 超时、只试 1 次
+ *   3. 放弃 → 发可见占位文本 + `logger.warn`（绝不静默）
+ */
+
+/** 直连下载预算：8s（超过就当失败，回退 NapCat）。 */
+export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 8_000
+/** 视频直连预算：体积比图片大一个量级，给 20s（仍远小于原来的 30s × 4）。 */
+export const QQ_MEDIA_VIDEO_TIMEOUT_MS = 20_000
+/** NapCat `get_file` 预算：8s，且只调用 1 次（不再重试）。 */
+export const QQ_MEDIA_NAPCAT_TIMEOUT_MS = 8_000
+
+/** 图片彻底拿不到时发给 TG 的占位文案（用户必须看得出来「这里原本有图」）。 */
+export const IMAGE_FETCH_FAILED_TEXT = '[图片获取失败]'
+export const VIDEO_FETCH_FAILED_TEXT = '[视频获取失败]'
+export const AUDIO_FETCH_FAILED_TEXT = '[语音获取失败]'
+
+/** QQ 图片/视频 CDN 的常见域名后缀（这些地址只走 8s 直连，不进 30s 慢通道）。 */
+const QQ_MEDIA_HOST_SUFFIXES = ['qq.com', 'qq.com.cn', 'qpic.cn', 'gtimg.cn', 'gtimg.com', 'qlogo.cn']
+
+const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+/** 部分 QQ CDN 在裸请求下回 403，带上 QQ 自己的 Referer 即可。 */
+const QQ_MEDIA_HEADERS: Record<string, string> = {
+  'Referer': 'https://im.qq.com/',
+  'User-Agent': DEFAULT_UA,
+}
+
+export interface MediaFetchLogger {
+  warn?: (...args: any[]) => void
+  debug?: (...args: any[]) => void
+}
+
+/** 媒体源彻底不可用时的错误类型，调用方据此决定发哪种可见占位。 */
+export class MediaFetchError extends Error {
+  readonly url?: string
+  readonly elapsedMs: number
+
+  constructor(message: string, options: { url?: string, elapsedMs?: number, cause?: unknown } = {}) {
+    super(message)
+    this.name = 'MediaFetchError'
+    this.url = options.url
+    this.elapsedMs = options.elapsedMs ?? 0
+    if (options.cause !== undefined)
+      (this as any).cause = options.cause
+  }
+}
+
+export function isMediaFetchError(error: unknown): error is MediaFetchError {
+  return error instanceof MediaFetchError
+}
+
+/**
+ * 把 OneBot 段里的地址归一成可 fetch 的 http(s) URL：
+ * - 去掉首尾空白
+ * - `&amp;` 还原成 `&`（CQ 码 / XML 转义过的参数很常见，不还原则签名对不上）
+ * - 协议相对地址 `//host/path` 补成 https
+ */
+export function normalizeMediaUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string')
+    return undefined
+  const trimmed = raw.trim().replace(/&amp;/g, '&')
+  if (!trimmed)
+    return undefined
+  if (/^https?:\/\//i.test(trimmed))
+    return trimmed
+  if (trimmed.startsWith('//'))
+    return `https:${trimmed}`
+  return undefined
+}
+
+/** 是否 QQ 系 CDN（决定能不能走 8s 直连，而不是 MediaFeature 的 30s 慢通道）。 */
+export function isQqMediaUrl(url: string): boolean {
+  const host = hostOf(url)
+  if (!host)
+    return false
+  return QQ_MEDIA_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`))
+}
+
+/**
+ * 从 content.data 里挑出可以交给 NapCat `get_file` 的 file id。
+ * 图片段里 `file` 可能就是公网 URL（converter 会把 url 写进 file），这种不要再问 NapCat。
+ */
+export function resolveNapCatFileId(data: Record<string, any> | undefined): string | undefined {
+  if (!data)
+    return undefined
+  for (const key of ['file_id', 'fileId', 'file', 'path'] as const) {
+    const value = data[key]
+    if (typeof value !== 'string')
+      continue
+    const trimmed = value.trim()
+    if (!trimmed)
+      continue
+    // http(s) / data: / file:// 都不是 file id
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed))
+      continue
+    return trimmed
+  }
+  return undefined
+}
+
+/** 日志用的源描述（截断，避免把签名整段刷进日志）。 */
+export function describeMediaSource(data: Record<string, any> | undefined, limit = 120): string {
+  if (!data)
+    return 'none'
+  const parts: string[] = []
+  for (const key of ['url', 'file', 'file_id', 'path'] as const) {
+    const value = data[key]
+    if (typeof value === 'string' && value)
+      parts.push(`${key}=${truncate(value, limit)}`)
+  }
+  return parts.length > 0 ? parts.join(' ') : 'none'
+}
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error)
+    return error.message
+  return String(error)
+}
+
+/** 给一个 Promise 加超时（不会取消底层调用，只是不再等它）。 */
+export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+    return promise
+
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new MediaFetchError(`${label} timed out after ${timeoutMs}ms`)), timeoutMs)
+    ;(timer as any)?.unref?.()
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+export interface FetchQqMediaOptions {
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+  logger?: MediaFetchLogger
+  /** 便于日志定位（qqMsgId 之类）。 */
+  label?: string
+}
+
+/**
+ * 直连下载媒体字节。
+ * 403/401 时补一次 QQ Referer + UA 重试（同一条 URL，同 8s 预算），其余错误直接失败。
+ */
+export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions = {}): Promise<Uint8Array> {
+  const url = normalizeMediaUrl(rawUrl)
+  if (!url)
+    throw new MediaFetchError(`unsupported media url: ${truncate(String(rawUrl), 120)}`, { url: String(rawUrl) })
+
+  const timeoutMs = options.timeoutMs ?? QQ_MEDIA_DIRECT_TIMEOUT_MS
+  const fetchImpl = options.fetchImpl ?? fetch
+  const startedAt = Date.now()
+  const label = options.label ? ` ${options.label}` : ''
+
+  let response: Response | undefined
+  let lastError: unknown
+  let attempt = 0
+
+  for (const headers of [undefined, QQ_MEDIA_HEADERS]) {
+    attempt += 1
+    try {
+      // AbortSignal.timeout 负责真正中断请求；withTimeout 兜住「fetch 不认 signal」的实现，
+      // 保证 8s 预算在调用方一定成立。
+      response = await withTimeout(
+        Promise.resolve(fetchImpl(url, {
+          signal: AbortSignal.timeout(timeoutMs),
+          ...(headers ? { headers } : {}),
+        })),
+        timeoutMs,
+        `fetch(${truncate(url, 80)})`,
+      )
+    }
+    catch (error) {
+      lastError = error
+      // 超时/网络错误不再用同一份预算重试
+      break
+    }
+    if (response.ok)
+      break
+    lastError = new Error(`Download failed: ${response.status} ${response.statusText}`)
+    // 只有鉴权类拒绝值得补 Referer 再试一次
+    if (response.status !== 401 && response.status !== 403)
+      break
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  if (!response || !response.ok) {
+    options.logger?.warn?.(
+      `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)): ${truncate(url, 160)} — ${errorMessage(lastError)}`,
+    )
+    throw new MediaFetchError(
+      `direct download failed after ${elapsedMs}ms: ${truncate(url, 160)} (${errorMessage(lastError)})`,
+      { url, elapsedMs, cause: lastError },
+    )
+  }
+
+  let buffer: Uint8Array
+  try {
+    buffer = new Uint8Array(await response.arrayBuffer())
+  }
+  catch (error) {
+    throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncate(url, 160)}`, {
+      url,
+      elapsedMs: Date.now() - startedAt,
+      cause: error,
+    })
+  }
+
+  if (buffer.length === 0) {
+    throw new MediaFetchError(`direct download returned empty body: ${truncate(url, 160)}`, {
+      url,
+      elapsedMs: Date.now() - startedAt,
+    })
+  }
+
+  options.logger?.debug?.(`[qq-media] direct download ok${label}: ${buffer.length} bytes in ${Date.now() - startedAt}ms`)
+  return buffer
+}
+
+function hostOf(url: string): string | undefined {
+  try {
+    return new URL(url).hostname.toLowerCase()
+  }
+  catch {
+    return undefined
+  }
+}
+
+function truncate(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, limit)}…`
+}

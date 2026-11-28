@@ -367,9 +367,26 @@ describe('napCatAdapter', () => {
       triggerClientEvent('message', rawMsg)
       await waitTick()
 
-      expect(mockNapLinkInstance.hydrateMessage).toHaveBeenCalled()
+      // 纯文本消息没有可补全的媒体段 → 不再白调一次 get_file（NapCat 会卡几十秒）
+      expect(mockNapLinkInstance.hydrateMessage).not.toHaveBeenCalled()
       expect(mockMessageConverter.fromNapCat).toHaveBeenCalledWith(rawMsg)
       expect(onMessage).toHaveBeenCalledWith({ id: 'msg1', content: 'hello' })
+    })
+
+    it('only hydrates media segments without a public url', async () => {
+      const onMessage = mock()
+      adapter.on('message', onMessage)
+      const needsHydration = { type: 'image', data: { file: 'img.png' } }
+      const hasUrl = { type: 'image', data: { url: 'https://gchat.qpic.cn/a.jpg', file: 'a.png' } }
+      const rawMsg: any = { message: [needsHydration, hasUrl] }
+      mockMessageConverter.fromNapCat.mockReturnValue({ id: 'msg2' })
+
+      triggerClientEvent('message', rawMsg)
+      await waitTick()
+
+      expect(mockNapLinkInstance.hydrateMessage).toHaveBeenCalledTimes(1)
+      expect(mockNapLinkInstance.hydrateMessage.mock.calls[0][0]).toEqual([needsHydration])
+      expect(onMessage).toHaveBeenCalledWith({ id: 'msg2' })
     })
 
     it('should normalize media IDs in message', async () => {
@@ -394,10 +411,31 @@ describe('napCatAdapter', () => {
     })
 
     it('should handle message processing error', async () => {
+      // 媒体补全失败只 warn（不再让事件消失）；这里换成转换器抛错，验证外层仍然 log.error
+      mockMessageConverter.fromNapCat.mockImplementation(() => {
+        throw new Error('convert failed')
+      })
+      try {
+        triggerClientEvent('message', {})
+        await waitTick()
+        expect(mockLogger.error).toHaveBeenCalledWith(expect.stringContaining('Failed to handle message event'), expect.any(Error))
+      }
+      finally {
+        mockMessageConverter.fromNapCat.mockReset()
+      }
+    })
+
+    it('hydration failure only warns and still emits the message', async () => {
+      const onMessage = mock()
+      adapter.on('message', onMessage)
       mockNapLinkInstance.hydrateMessage.mockRejectedValue(new Error('Hydrate failed'))
-      triggerClientEvent('message', {})
+      mockMessageConverter.fromNapCat.mockReturnValue({ id: 'msg3' })
+
+      triggerClientEvent('message', { message: [{ type: 'image', data: { file: 'img.png' } }] })
       await waitTick()
-      expect(mockLogger.error).toHaveBeenCalledWith(expect.stringContaining('Failed to handle message event'), expect.any(Error))
+
+      expect(onMessage).toHaveBeenCalledWith({ id: 'msg3' })
+      expect(mockLogger.warn).toHaveBeenCalled()
     })
   })
 
