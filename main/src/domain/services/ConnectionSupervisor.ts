@@ -11,9 +11,12 @@ import { telemetry } from '@napgram/logger-kit'
 import { messageConverter } from '@napgram/message-kit'
 import { getEventPublisher } from '@napgram/plugin-kit'
 import {
+  AUTH_CONNECT_MAX_ATTEMPTS,
+  classifyConnectError,
   describeConnectError,
-  isPermanentConnectError,
   nextConnectRetryDelay,
+  redactWsUrl,
+  RUNTIME_RECONNECT_BACKOFF,
   sleep as defaultSleep,
   STARTUP_CONNECT_RETRY,
   STARTUP_RECONNECT_INTERVAL_MS,
@@ -23,6 +26,7 @@ import { telegramClientFactory } from '../../infrastructure/clients/telegram'
 import { bridgeQQEvents } from '../models/services/QQEventBridge.js'
 import { createQQClientRouter } from '../models/services/QQClientRouter.js'
 import { enableQQMediaDownloadDiagnostics } from '../models/services/QQMediaDiagnostics.js'
+import { QQAccountHealthMonitor, type AccountHealthMonitorOptions } from './QQAccountHealthMonitor.js'
 
 export interface ConnectionSupervisorHost {
   readonly id: number
@@ -40,6 +44,10 @@ export interface ConnectionSupervisorHost {
   mediaFeature?: MediaFeature
   commandsFeature?: CommandsFeature
   forwardFeature?: ForwardFeature
+  /** TG owner（账号掉线时私聊他）。`Instance` 上有同名 getter。 */
+  readonly owner?: number
+  /** 实例功能位掩码（`DISABLE_OFFLINE_NOTICE` 等）。`Instance` 上有同名 getter。 */
+  readonly flags?: number
   isInit: boolean
   isSetup: boolean
   status: InstanceLifecycleStatus
@@ -67,6 +75,8 @@ export interface ConnectionSupervisorOptions {
   backgroundReconnect?: boolean
   /** 可注入的等待实现，测试用零延迟避免真实等待。 */
   sleep?: (ms: number) => Promise<void>
+  /** QQ 账号健康巡检（`get_status` 轮询）；默认开启，测试可关掉或注入时钟。 */
+  accountHealth?: AccountHealthMonitorOptions
 }
 
 export class ConnectionSupervisor {
@@ -76,6 +86,10 @@ export class ConnectionSupervisor {
   private backgroundAttempt?: Promise<void>
   private disposed = false
   private napcatClient?: IQQClient
+  /** 连续认证失败次数（401 / token 不匹配）：达到 {@link AUTH_CONNECT_MAX_ATTEMPTS} 就停手。 */
+  private authFailureCount = 0
+  /** QQ 账号健康巡检（NapCat 活着但 QQ 掉线时唯一能发现问题的路径）。 */
+  private readonly accountHealth: QQAccountHealthMonitor
 
   private readonly maxAttempts: number
   private readonly retryDelaysMs: readonly number[]
@@ -93,11 +107,17 @@ export class ConnectionSupervisor {
     this.reconnectIntervalMs = options.reconnectIntervalMs ?? STARTUP_RECONNECT_INTERVAL_MS
     this.backgroundReconnect = options.backgroundReconnect !== false
     this.sleep = options.sleep ?? defaultSleep
+    this.accountHealth = new QQAccountHealthMonitor(this.host, options.accountHealth)
   }
 
   /** 当前连接阶段，供诊断/测试观察（不参与 web 契约）。 */
   get connectionPhase(): ConnectPhase {
     return this.connectPhase
+  }
+
+  /** QQ 账号健康巡检实例，供诊断/测试观察。 */
+  get healthMonitor(): QQAccountHealthMonitor {
+    return this.accountHealth
   }
 
   async login(botToken?: string) {
@@ -150,7 +170,9 @@ export class ConnectionSupervisor {
           type: 'napcat',
           wsUrl,
           ...(wsToken ? { token: wsToken } : {}),
-          reconnect: { maxAttempts: 3, interval: 5000 },
+          // `interval` 只是首次退避；适配器按 5s→10s→20s→40s→60s 指数退避（封顶 60s），
+          // 不再把 backoff 压平成"每 5 秒刷一条 warn"。
+          reconnect: { maxAttempts: 3, interval: RUNTIME_RECONNECT_BACKOFF.initialMs },
         })
         this.napcatClient = napcatClient
       }
@@ -225,6 +247,10 @@ export class ConnectionSupervisor {
         if (this.connectPhase === 'connected') {
           this.host.log.info('Instance ✓ 初始化完成')
         }
+        else if (this.authFailureCount >= AUTH_CONNECT_MAX_ATTEMPTS) {
+          // 认证失败已经停手（不再每 60s 重连），别在这里暗示"稍后自愈"。
+          this.host.log.error('Instance 初始化完成，但 NapCat 认证失败且已停止重连：请检查 wsToken 后重新启动实例')
+        }
         else {
           this.host.log.info(`Instance ✓ 初始化完成（NapCat 连接失败，后台每 ${Math.round(this.reconnectIntervalMs / 1000)}s 重连）`)
         }
@@ -250,10 +276,18 @@ export class ConnectionSupervisor {
    * 返回 `true` 表示已连上；返回 `false` 表示 5 次全部失败——此时**不抛异常**，
    * 实例继续保持存活并转入后台重连（抛异常会让 `Instance.start()` 直接销毁实例，
    * 这正是"晚到的成功连接被丢弃"的根因）。
+   *
+   * 三类失败分开处理（见 `connection-retry.ts`）：
+   * - 配置类（`未配置`）：直接抛，重试没意义；
+   * - 认证类（401 / `Unauthorized` / token 不匹配 / 握手被拒）：试
+   *   {@link AUTH_CONNECT_MAX_ATTEMPTS} 次就停，打一条"检查 wsToken"的 error，
+   *   **不进入后台重连**（否则就是每 5 秒刷一条 warn 的死循环）；
+   * - 其它按 3s/6s/12s/24s 退避；全败后交给后台每 60s 重连。
    */
   private async connectNapcat(client: IQQClient): Promise<boolean> {
     this.connectPhase = 'connecting'
     let lastError: unknown
+    let authFailures = 0
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       if (this.disposed) {
@@ -262,6 +296,7 @@ export class ConnectionSupervisor {
       try {
         await client.login()
         this.connectPhase = 'connected'
+        this.authFailureCount = 0
         if (attempt > 1) {
           this.host.log.info(`NapCat 第 ${attempt}/${this.maxAttempts} 次连接成功`)
         }
@@ -269,9 +304,25 @@ export class ConnectionSupervisor {
       }
       catch (error) {
         lastError = error
-        if (isPermanentConnectError(error)) {
+        const kind = classifyConnectError(error)
+
+        if (kind === 'config') {
           throw error
         }
+
+        if (kind === 'auth') {
+          authFailures += 1
+          this.authFailureCount = authFailures
+          if (authFailures >= AUTH_CONNECT_MAX_ATTEMPTS) {
+            // 认证类：退避重试换不来授权，停手并给出可操作的提示。
+            await this.reportAuthFailure(error)
+            return false
+          }
+          this.host.log.warn(
+            `NapCat 连接被拒（认证类，第 ${authFailures}/${AUTH_CONNECT_MAX_ATTEMPTS} 次）：${describeConnectError(error)}`,
+          )
+        }
+
         if (attempt >= this.maxAttempts) {
           break
         }
@@ -285,6 +336,31 @@ export class ConnectionSupervisor {
 
     await this.markConnectFailed(lastError, client)
     return false
+  }
+
+  /**
+   * 认证类失败：打一条明确的 error（提示检查 `wsToken`），把实例标成 `error`，
+   * 并且**不安排**后台重连——401 重试一万次还是 401。
+   */
+  private async reportAuthFailure(error: unknown) {
+    this.connectPhase = 'failed'
+    this.host.status = 'error'
+    const detail = describeConnectError(error)
+    const wsUrl = redactWsUrl(this.host.qq?.wsUrl || env.NAPCAT_WS_URL)
+    this.host.log.error(
+      `NapCat 认证失败（${detail}），连续 ${AUTH_CONNECT_MAX_ATTEMPTS} 次被拒，已停止自动重连：`
+      + `请检查 qqBot.wsToken / NAPCAT_WS_TOKEN 是否与 NapCat 端配置的 token 一致（${wsUrl}），修正后重启实例`,
+    )
+    try {
+      await getEventPublisher().publishInstanceStatus({
+        instanceId: this.host.id,
+        status: 'error',
+        error: error instanceof Error ? error : new Error(detail),
+      })
+    }
+    catch (publishError) {
+      this.host.log.warn('Failed to publish instance error status:', publishError)
+    }
   }
 
   /** 启动阶段重试全部失败：标记失败，但保留客户端并转入后台重连。 */
@@ -334,11 +410,27 @@ export class ConnectionSupervisor {
       this.host.log.info('后台重连 NapCat（重试启动阶段失败的连接）')
       try {
         await client.login()
+        this.authFailureCount = 0
         // 启动阶段没连上时不会走到这里，媒体诊断得在真正连上之后补上（函数内部幂等）。
         enableQQMediaDownloadDiagnostics(client, this.host.log)
         await this.markRunning('reconnected')
       }
       catch (error) {
+        const kind = classifyConnectError(error)
+        if (kind === 'auth') {
+          this.authFailureCount += 1
+          if (this.authFailureCount >= AUTH_CONNECT_MAX_ATTEMPTS) {
+            // 401 不会因为多等 60s 就变成 200：停掉重连，把原因讲清楚。
+            await this.reportAuthFailure(error)
+            return
+          }
+          this.host.log.warn(
+            `后台重连被拒（认证类，第 ${this.authFailureCount}/${AUTH_CONNECT_MAX_ATTEMPTS} 次）：${describeConnectError(error)}`,
+          )
+        }
+        else {
+          this.authFailureCount = 0
+        }
         this.host.log.info(`后台重连仍然失败：${describeConnectError(error)}`)
         this.scheduleBackgroundReconnect(client)
       }
@@ -381,6 +473,9 @@ export class ConnectionSupervisor {
     catch (error) {
       this.host.log.warn('Failed to publish instance running status:', error)
     }
+
+    // 连接就绪才开始账号巡检：WS 都断了的时候由连接事件负责报警，巡检只看"WS 活着但 QQ 掉线"。
+    this.accountHealth.start()
   }
 
   /**
@@ -508,6 +603,7 @@ export class ConnectionSupervisor {
   async disposeRuntimeResources() {
     this.disposed = true
     this.clearReconnectTimer()
+    this.accountHealth.stop()
     this.connectPhase = 'idle'
     this.napcatClient = undefined
 

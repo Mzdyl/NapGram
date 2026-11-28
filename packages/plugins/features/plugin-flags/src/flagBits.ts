@@ -22,15 +22,17 @@ export interface FlagBit {
 
 /**
  * 目前**没有读取点**的位（`grep` 全仓只有枚举定义 + 测试）。
- * 分三类原因：
+ * 分两类原因：
  * - `DISABLE_QUOTE_PIN`：TG→QQ 的 pin 行为本身未实现。
  * - `DISABLE_SEAMLESS`：无缝转发模式本身未实现。
- * - `DISABLE_OFFLINE_NOTICE`：离线提醒未实现（断线只有日志，不通知用户）。
+ *
+ * `DISABLE_OFFLINE_NOTICE` 已从这张表移除：QQ 账号健康巡检
+ * （`main/src/domain/services/QQAccountHealthMonitor.ts`）现在真的读它——
+ * 置位时账号掉线 / 恢复都不私聊 owner，只按原样打 warn 日志。
  */
 const UNUSED_BITS = new Set<string>([
     'DISABLE_QUOTE_PIN',
     'DISABLE_SEAMLESS',
-    'DISABLE_OFFLINE_NOTICE',
 ])
 
 const isNumericKey = (key: string) => /^\d+$/.test(key)

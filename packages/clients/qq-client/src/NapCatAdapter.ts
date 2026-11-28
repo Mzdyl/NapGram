@@ -695,8 +695,32 @@ export class NapCatAdapter extends EventEmitter {
     return this.client.api.getImage(file)
   }
 
-  async getRecord(file: string, outFormat?: string): Promise<any> {
-    return this.client.api.getRecord(file, outFormat)
+  async getRecord(file: string, outFormat?: string, options?: { timeoutMs?: number, retries?: number }): Promise<any> {
+    const normalizedId = file.replace(/^\//, '')
+    // 与 get_file 同样的预算控制：`get_record` 在没有 `out_format` 时同样会走
+    // `downloadRichMedia`（NapCat 侧单次几十秒），调用方必须能把它收进 8s。
+    // 带 `out_format`（如 mp3）时 NapCat 会解码 + 转码后**一定**回 `base64`，
+    // 这是语音唯一的「不挂载也能拿到字节」的通道。
+    const apiClient: any = (this.client as any)?.apiClient
+    if (options && typeof apiClient?.call === 'function') {
+      return await apiClient.call(
+        'get_record',
+        outFormat ? { file: normalizedId, out_format: outFormat } : { file: normalizedId },
+        { timeout: options.timeoutMs, retries: options.retries },
+      )
+    }
+    return this.client.api.getRecord(normalizedId, outFormat)
+  }
+
+  /**
+   * 带预算的 OneBot 调用（`get_file` / `get_record` 这类可能卡死的媒体接口）。
+   * 抛错（带 NapCat 的原始 message），由调用方决定是否降级 —— 不在这里吞掉原因。
+   */
+  async callApiWithOptions(method: string, params?: any, options?: { timeoutMs?: number, retries?: number }): Promise<any> {
+    const apiClient: any = (this.client as any)?.apiClient
+    if (options && typeof apiClient?.call === 'function')
+      return await apiClient.call(method, params ?? {}, { timeout: options.timeoutMs, retries: options.retries })
+    return this.client.callApi(method, params)
   }
 
 
