@@ -31,6 +31,13 @@ describe('telegramMessage utils', () => {
     expect(getTelegramThreadId({ raw: { replyTo: { topicId: 202 } } })).toBe(202n)
   })
 
+  it('does not mistake an ordinary reply for a forum topic', () => {
+    // replyToMsgId is the replied-to message, present on every reply in a group.
+    expect(getTelegramThreadId({ replyTo: { replyToMsgId: 66085 } })).toBeUndefined()
+    expect(getTelegramThreadId({ replyToMsgId: 66086 })).toBeUndefined()
+    expect(getTelegramThreadId({ raw: { replyTo: { replyToMsgId: 66087 } } })).toBeUndefined()
+  })
+
   it('detects reply semantics and can exclude forum topic context', () => {
     expect(hasTelegramReply({ replyTo: { replyToMsgId: 1 } })).toBe(true)
     expect(hasTelegramReply({ replyToMessage: { id: 2, sender: { id: 1 } } })).toBe(true)

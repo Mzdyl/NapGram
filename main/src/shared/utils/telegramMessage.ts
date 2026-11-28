@@ -61,14 +61,16 @@ export function getTelegramThreadId(raw: any): bigint | undefined {
     return undefined
 
   const replyTo = raw.replyTo
+  // Only genuine topic pointers belong here. `replyTo.replyToMsgId` is the id of
+  // the message being replied to, which is set for *every* ordinary reply in a
+  // group; treating it as a thread id made every reply resolve to a non-existent
+  // topic and get dropped as "no QQ mapping".
   const candidates = [
     replyTo?.replyToTopId,
     raw.replyToTopId,
     replyTo?.forumTopicId,
     replyTo?.topicId,
     replyTo?.replyToTopicId,
-    replyTo?.replyToMsgId,
-    raw.replyToMsgId,
     raw.topicId,
     raw.forumTopicId,
     raw.threadId,
@@ -81,7 +83,6 @@ export function getTelegramThreadId(raw: any): bigint | undefined {
     const tlReplyTo = raw.raw.replyTo
     candidates.push(
       tlReplyTo?.replyToTopId,
-      tlReplyTo?.replyToMsgId,
       tlReplyTo?.forumTopicId,
       tlReplyTo?.topicId,
       raw.raw.replyToTopId,
