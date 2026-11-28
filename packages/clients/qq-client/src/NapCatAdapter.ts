@@ -369,32 +369,54 @@ export class NapCatAdapter extends EventEmitter {
   }
 
   async login(): Promise<void> {
-    try {
+    if (this.params.reconnect === false) {
       await this.client.connect()
+      return
     }
-    catch (error) {
-      if (this.params.reconnect === false) {
-        throw error
+
+    // 监听必须先挂上，再发起连接：NapLink 的内部重连可能和 connect() 的 reject 同时发生，
+    // 旧实现是 `await connect()` 失败之后才 `once('connect')`，这个空窗里连上的连接会被永久丢弃
+    // （启动竞争的根因之一）。这里先订阅，成功和"失败的回收"两条路径都覆盖。
+    let settled = false
+    let cleanup = () => {}
+    let initialError: unknown
+    const waitForConnect = new Promise<void>((resolve, reject) => {
+      const onConnect = () => {
+        if (settled)
+          return
+        settled = true
+        cleanup()
+        resolve()
+      }
+      const onConnectionLost = () => {
+        if (settled)
+          return
+        settled = true
+        cleanup()
+        reject(initialError ?? new Error('NapCat WebSocket 连接失败（NapLink 重连次数已用尽）'))
       }
 
-      this.logger.warn('Initial NapCat connection failed; waiting for NapLink reconnect', error)
-      await new Promise<void>((resolve, reject) => {
-        const cleanup = () => {
-          this.client.off('connect', handleConnect)
-          this.client.off('connection:lost', handleConnectionLost)
-        }
-        const handleConnect = () => {
-          cleanup()
-          resolve()
-        }
-        const handleConnectionLost = () => {
-          cleanup()
-          reject(error)
-        }
+      cleanup = () => {
+        this.client.off('connect', onConnect)
+        this.client.off('connection:lost', onConnectionLost)
+      }
 
-        this.client.once('connect', handleConnect)
-        this.client.once('connection:lost', handleConnectionLost)
-      })
+      this.client.once('connect', onConnect)
+      this.client.once('connection:lost', onConnectionLost)
+    })
+    // connect() 成功时没人 await 这个 promise，先兜住 rejection，避免 unhandled rejection
+    void waitForConnect.catch(() => {})
+
+    try {
+      await this.client.connect()
+      settled = true
+      cleanup()
+      return
+    }
+    catch (error) {
+      initialError = error
+      this.logger.warn('Initial NapCat connection failed; waiting for NapLink reconnect', error)
+      await waitForConnect
     }
   }
 

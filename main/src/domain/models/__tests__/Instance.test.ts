@@ -1174,21 +1174,39 @@ describe('instance', () => {
   it('handles publish error when instance init fails', async () => {
     dbMocks.query.instance.findFirst.mockResolvedValue(configuredInstance())
 
-    // The lower-level client owns retries, so the supervisor calls login once.
+    // 新契约：启动阶段连接失败不再判死（旧实现会 reject → Instance.start 的 catch
+    // 销毁 runtime 资源 + instanceRegistry.remove → 实例永久 stopped）。
+    // 现在重试 5 次全失败后实例仍是 error，qqClient 保留，可被后台重连/连接事件重新拉起。
     qqMocks.client.login.mockRejectedValue(new Error('init fail'))
 
-    // Make publishInstanceStatus throw to cover catch block
-    eventPublisherMocks.publishInstanceStatus.mockRejectedValueOnce(new Error('publish err'))
+    // 让「发布 error 状态」这一步本身失败，覆盖 markConnectFailed 里的 catch 分支
+    eventPublisherMocks.publishInstanceStatus.mockImplementation(async (payload: any) => {
+      if (payload?.status === 'error')
+        throw new Error('publish err')
+    })
 
     loggerMocks.warn.mockClear()
 
-    await expect(Instance.start(107, 'token')).rejects.toThrow('init fail')
+    // 注入零延迟 sleep：真实退避是 3/6/12/24s（合计 45s），测试里不能真等
+    const instance = await Instance.start(107, 'token', {
+      sleep: async () => {},
+      backgroundReconnect: false,
+    })
 
-    // Floating promise catch takes a tick
+    // 错误状态的发布是异步旁路，让它的 catch 先跑完
     await new Promise(resolve => setImmediate(resolve))
 
+    expect(instance.status).toBe('error')
+    expect(instance.qqClient).toBeDefined()
+    expect(qqMocks.client.login).toHaveBeenCalledTimes(5)
+    expect(instanceRegistryMocks.remove).not.toHaveBeenCalled()
     expect(loggerMocks.warn).toHaveBeenCalledWith('Failed to publish instance error status:', expect.any(Error))
-    expect(qqMocks.client.login).toHaveBeenCalledTimes(1)
+
+    // 最终失败要打 error，并带上最后一次错误
+    const errorMessages = loggerMocks.error.mock.calls.map((call: any[]) => String(call[0]))
+    expect(errorMessages.some(message => message.includes('重试全部失败') && message.includes('init fail'))).toBe(true)
+
+    eventPublisherMocks.publishInstanceStatus.mockReset()
   })
 
 describe('instance remaining paths', () => {

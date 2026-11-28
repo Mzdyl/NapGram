@@ -7,6 +7,7 @@ import type { InstanceLifecycleStatus, PersonalModeDiagnostics, PersonalUserBotS
 import { db, eq, schema } from '@napgram/db-kit'
 import { getLogger } from '@napgram/logger-kit'
 import { getEventPublisher } from '@napgram/plugin-kit'
+import type { ConnectionSupervisorOptions } from '../services/ConnectionSupervisor.js'
 import { instanceRegistry } from '../../features/runtime/instance-registry'
 import { ConnectionSupervisor } from '../services/ConnectionSupervisor.js'
 import { PersonalUserBotService } from '../services/PersonalUserBotService.js'
@@ -43,10 +44,19 @@ export default class Instance {
   public status: InstanceLifecycleStatus = 'stopped'
   public eventPublisher?: { publishMessageCreated: (...args: any[]) => Promise<void> }
 
-  private constructor(public readonly id: number) {
+  private constructor(
+    public readonly id: number,
+    /**
+     * 连接重试策略注入口（可选）。
+     *
+     * 生产路径不传，保持 {@link ConnectionSupervisor} 的默认值（5 次 / 3-6-12-24s）；
+     * 测试可以借此注入零延迟 sleep，不必真的等 45s 退避。
+     */
+    supervisorOptions?: ConnectionSupervisorOptions,
+  ) {
     this.log = getLogger(`Instance - ${this.id}`)
     this.personalUserBotService = new PersonalUserBotService(this)
-    this.connectionSupervisor = new ConnectionSupervisor(this, this.personalUserBotService)
+    this.connectionSupervisor = new ConnectionSupervisor(this, this.personalUserBotService, supervisorOptions)
   }
 
   private dbRetry<T>(action: () => Promise<T>, context: string) {
@@ -111,8 +121,8 @@ export default class Instance {
     await this.init(botToken)
   }
 
-  public static async start(instanceId: number, botToken?: string) {
-    const instance = new this(instanceId)
+  public static async start(instanceId: number, botToken?: string, supervisorOptions?: ConnectionSupervisorOptions) {
+    const instance = new this(instanceId, supervisorOptions)
     instanceRegistry.add(instance as any)
     try {
       await instance.login(botToken)
