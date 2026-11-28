@@ -89,6 +89,10 @@ const configParsed = z.object({
   UI_PATH: z.preprocess(processUiPath, z.string().optional()).optional(),
   UI_PROXY: z.preprocess(emptyStringToUndefined, z.string().url().optional()).optional(),
   WEB_ENDPOINT: z.preprocess(emptyStringToUndefined, z.string().url().optional()).optional(),
+  // Telegram 小程序（Mini App）深链根地址，形如 `https://t.me/<bot>/<app>`
+  // （对应 Q2TG 的 CRV_VIEWER_APP）。配了「📃查看」按钮就指到这里并追加 `?startapp=<id>`，
+  // 没配则回退 `${WEB_ENDPOINT}/chatRecord?tgWebAppStartParam=<id>`。
+  TG_MINIAPP_URL: z.preprocess(emptyStringToUndefined, z.string().url().optional()).optional(),
   RICH_HEADER_VERSION: z.preprocess(emptyStringToUndefined, z.string().optional()).optional(),
   INTERNAL_WEB_ENDPOINT: z.preprocess(emptyStringToUndefined, z.string().url().optional()).optional(),
 

@@ -208,9 +208,9 @@ export class TelegramSender {
     // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
     // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
     const senderLabel = formatSenderLabel(msg.sender.name, msg.sender.id)
-    // 昵称头有两种落地形态，互斥：
-    // - 富头卡片可用（见 sendHeaderCard）：卡片单独一条，媒体的 caption 里不再带名字；
-    // - 卡片不可用（没配 WEB_ENDPOINT / 配对被关掉 / 取不到名字）：退回 caption 的纯文本前缀。
+    // 昵称头**只允许**一种落地形态：网页预览卡片（见 sendHeaderCard）。
+    // 这里的 pendingLabel 只是「卡片压根发不出去」时的兜底文字头 —— 不进主路径，
+    // 主路径上媒体的 caption / 合并转发简报里永远看不到 `🔴昵称:`。
     let pendingLabel = showQQToTGNickname && senderLabel ? `${senderLabel}:` : ''
     let textParts: string[] = []
 
@@ -240,15 +240,29 @@ export class TelegramSender {
     const mediaBatch: MessageContent[] = []
 
     /**
-     * 取出「昵称 + 待发文本」并把两者消费掉：一条 QQ 消息只带一次昵称，
-     * 卡片 URL 一并消费，避免后面的气泡把人名再重复一遍。
+     * 头部状态机：**一条 QQ 消息最多一张卡片**，卡片落地后昵称就只属于那张卡片。
      *
-     * 富头卡片成功发出时昵称已经在卡片上（sendHeaderCard 已清空 pendingLabel），
-     * 这里返回的就只剩用户自己的正文；卡片没发出去时才退回 `🔴昵称:` 前缀。
+     * 以前这里靠「发完卡片顺手把 pendingLabel 清空」——只要哪个分支忘了清、或者
+     * 先取 caption 再补卡片，`🔴昵称:` 就会又跑进媒体的 caption（用户实测到的
+     * 「卡片 + caption 里还有昵称」）。现在把「卡片是否已落地」做成显式状态：
+     * 文字头只在卡片**压根发不出去**时才允许出现，任何分支都改不动这条规则。
      */
-    const takeCaption = (): string => {
+    let headerCardDelivered = false
+    /** 卡片尝试过就不再试：一条 QQ 消息最多一张卡，失败也只退回文字头 */
+    let headerCardTried = false
+
+    /**
+     * 取媒体 / 位置 / 合并转发要用的正文。
+     *
+     * **先发卡片、再取正文**：顺序焊死在这个函数里，任何调用点都不可能「先拿 caption
+     * 再补卡片」——那正是「卡片 + `🔴昵称:`」的成因。
+     * 卡片成功 → 昵称已经由卡片承担，返回值只剩用户自己的正文；
+     * 卡片失败（或压根没配富头）→ `🔴昵称:` 作为文字头退回，身份信息不丢。
+     */
+    const takeCaption = async (): Promise<string> => {
+      await sendHeaderCard()
       const body = textParts.join(' ').trim()
-      const label = pendingLabel
+      const label = headerCardDelivered ? '' : pendingLabel
       textParts = []
       pendingLabel = ''
       richHeaderUrl = undefined
@@ -279,27 +293,31 @@ export class TelegramSender {
     }
 
     /**
-     * 昵称头单独一条（带网页预览卡片），只在「本条 QQ 消息接下来要发媒体」时用。
+     * 昵称头**唯一**的落地形态：一条带网页预览卡片的独立文本消息。
      *
      * 为什么单独一条：网页预览卡片（小字站点名 + 大字昵称 + 方头像）是用户唯一认可的观感，
      * 而 caption 只放纯文本、塞不进卡片 —— 硬塞会变成一张超大卡片。
-     * 所以带媒体时恢复两条：卡片承担身份，媒体的 caption 里不再有 `🔴昵称:`。
+     * 所以带媒体时固定两条：卡片承担身份，媒体的 caption 里不再有 `🔴昵称:`。
      *
-     * 卡片自己消费 pendingLabel / richHeaderUrl：发过之后后面的媒体/文本不会再重复一次昵称。
-     * 失败隔离：卡片发不出去只 warn，昵称退回媒体 caption，媒体照发（绝不让身份信息一起消失）。
+     * 幂等：`headerCardTried` 保证一条 QQ 消息只发一张卡，后面无论还有几张图/几段语音
+     * 都不会再补一张。成功时置 `headerCardDelivered` —— 这个标记是「昵称还能不能出现在
+     * caption / 正文里」的唯一真相，不依赖某个分支记得清变量。
+     * 失败隔离：卡片发不出去只 warn，昵称退回文字头，媒体照发（绝不让身份信息一起消失）。
      */
     const sendHeaderCard = async (): Promise<void> => {
       const card = richHeaderUrl
-      if (!card || !pendingLabel)
-        return
       const label = pendingLabel
+      if (headerCardTried || !card || !label)
+        return
+      headerCardTried = true
       richHeaderUrl = undefined
       try {
         await sendPlainText(label, card)
+        headerCardDelivered = true
         pendingLabel = ''
       }
       catch (e) {
-        this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回媒体 caption，媒体继续发送')
+        this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回文字头（caption / 正文），媒体继续发送')
       }
     }
 
@@ -312,23 +330,41 @@ export class TelegramSender {
     const flushPending = async (): Promise<void> => {
       if (mediaBatch.length === 0) {
         const body = textParts.join(' ').trim()
+        const card = richHeaderUrl
         if (!body && !pendingLabel)
           return
-        const card = richHeaderUrl
-        const label = pendingLabel
         textParts = []
+        // 纯文本：卡片就挂在这一条上（正文在上、预览卡在下）→ 总共 1 个气泡
+        if (card && pendingLabel) {
+          const label = pendingLabel
+          headerCardTried = true
+          pendingLabel = ''
+          richHeaderUrl = undefined
+          try {
+            await sendPlainText(body || label, card)
+            headerCardDelivered = true
+            return
+          }
+          catch (e) {
+            // 卡片和正文是同一条消息：卡片挂了正文不能跟着丢，退回「文字头 + 正文」再发一次
+            this.logger.warn(e, '[Forward] 昵称卡片发送失败，正文退回纯文本（昵称改用文字头），1 条不丢')
+            headerCardDelivered = true
+            await sendPlainText([label, body].filter(Boolean).join('\n'))
+            return
+          }
+        }
+        // 没有卡片（没配 WEB_ENDPOINT / 富头被关掉 / 已经发过卡片）：只剩用户正文
+        const label = pendingLabel
         pendingLabel = ''
         richHeaderUrl = undefined
-        // 有富头卡片时人名由卡片承担，同一条消息里不再重复
-        await sendPlainText(card ? (body || label) : [label, body].filter(Boolean).join('\n'), card)
+        await sendPlainText([label, body].filter(Boolean).join('\n'))
         return
       }
 
       const items = mediaBatch.splice(0, mediaBatch.length)
-      // 卡片先落地，媒体后发：await 串行，Telegram 不保证并发请求的落地顺序。
+      // 卡片先落地，媒体后发：takeCaption 内部保证这个顺序（await 串行，TG 不保证并发落地顺序）。
       // 卡片成功即消费掉昵称 → 下面的 caption 只剩用户自己的正文。
-      await sendHeaderCard()
-      const { caption, overflow } = splitCaption(takeCaption())
+      const { caption, overflow } = splitCaption(await takeCaption())
       // 单张也走 sendMediaGroup：它内部会把单张转给 sendMediaToTG（caption 一路传下去），
       // 保证「1 张」和「1 组」是同一条代码路径，不会各自漂移。
       const sent = await this.mediaSender.sendMediaGroup(
@@ -412,15 +448,16 @@ export class TelegramSender {
             await flushPending()
           }
           // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
-          await sendHeaderCard()
-          lastSent = (await this.sendMediaToTG(chat, takeCaption(), content, replyToMsgId, pair, false, undefined, msg.id)) || lastSent
+          // （takeCaption 内部先发卡片，卡片成功就不会把昵称写进 caption）
+          lastSent = (await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, false, undefined, msg.id)) || lastSent
           break
 
         case 'forward': {
           if (mediaBatch.length > 0) {
             await flushPending()
           }
-          const caption = takeCaption()
+          // 合并转发同样走卡片头：卡片 1 条 + 简报（带按钮）1 条，简报里不再有 `🔴昵称:`
+          const caption = await takeCaption()
           lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '', false)) || lastSent
           break
         }
@@ -430,15 +467,17 @@ export class TelegramSender {
             await flushPending()
           }
           // 位置卡片支持 caption + invert（文字在上、地图在下）；身份同理走卡片
-          await sendHeaderCard()
-          lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, takeCaption())) || lastSent
+          lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, await takeCaption())) || lastSent
           break
 
         case 'dice':
-          // 骰子没有 caption 通道：有正文就先落一条（顺序优先）；只有昵称时不再多一条气泡
+          // 骰子没有 caption 通道：有正文就先落一条（顺序优先）
           if (mediaBatch.length > 0 || textParts.length > 0) {
             await flushPending()
           }
+          // 身份只能靠卡片；卡片发不出去时宁可不显示昵称，也不额外发一条只有
+          // `🔴昵称:` 的气泡（用户明确要求去掉文字头，骰子这条没有地方挂它）。
+          await sendHeaderCard()
           pendingLabel = ''
           lastSent = (await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '', false, undefined, pair)) || lastSent
           break
@@ -931,6 +970,13 @@ export class TelegramSender {
     }
   }
 
+  /**
+   * 合并转发：一条简报 + 一个「查看」按钮。
+   *
+   * `header` 是**卡片发不出去时**才非空的文字头（调用方 `takeCaption` 产出的
+   * `🔴昵称:` / 正文）。正常路径身份已经在那张网页预览卡片上，这里只发简报，
+   * 所以简报第一行永远是「转发的消息记录」，不会再多一行昵称。
+   */
   private async sendForwardToTG(chat: any, content: MessageContent, pair: any, replyToMsgId?: number, header: string = '', richHeaderUsed?: boolean) {
     // 诊断用：NapCat 的真实段结构是 `data: { id: msg.msgId }`（4.5.20 的
     // multiForwardMsgElement），`parseMultMsg` 打开时还会带 `data.content`（节点数组）。
@@ -944,9 +990,11 @@ export class TelegramSender {
 
     if (content.type !== 'forward' || !content.data.id) {
       // 合并转发摊出来的简报可能很长：走切分出口，别在 4096 处整条丢
+      const rendered = unescapeLiteralNewlines(this.contentRenderer(content))
       return await this.sendTextChunked(
         chat,
-        unescapeLiteralNewlines(this.contentRenderer(content)),
+        // 正常路径 header 为空（身份在卡片上）；只有卡片发不出去时才带着文字头进来
+        header ? `${header}${rendered}` : rendered,
         {},
         this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId),
       )
@@ -956,28 +1004,39 @@ export class TelegramSender {
     const forwardMessages = await this.ensureForwardMessages(content)
 
     // 正文先定死：简报（或占位）跟 db / 按钮无关，任何一步挂了都不能把它带走。
+    // `header` 只在**卡片发不出去**时才非空：那时它是 `🔴昵称:` 文字头（外加用户正文）；
+    // 卡片成功时调用方已经把它消费掉，这里拿到的就只剩简报 —— 用户要的是「卡片 + 简报」。
     const forwardText = formatForwardBrief(forwardMessages) ?? FORWARD_PLACEHOLDER_TEXT
     let messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
     const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
-
-    // 「查看合并转发」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。
+    // 「📃查看」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。
     const webEntryId = await this.recordForwardEntry(content, pair)
     const baseUrl = env.WEB_ENDPOINT
-    const webAppUrl = webEntryId && baseUrl
-      ? `${baseUrl}/chatRecord?tgWebAppStartParam=${webEntryId}&uuid=${webEntryId}`
-      : ''
+    // Q2TG 的做法（q2tg main/src/services/ForwardService.ts:197）：**普通 url 按钮**，
+    // 「小程序」靠 URL 深链表达 —— `${CRV_VIEWER_APP}?startapp=${hash}`。
+    // 这里对应 TG_MINIAPP_URL（形如 https://t.me/<bot>/<app>）：配了就用深链，
+    // 没配就回退本站 /chatRecord?tgWebAppStartParam=<id>（现状）。
+    // 不要用 `type:'webview'`：Bot API 的 `web_app` 只在私聊 + https 可用，群聊必被拒。
+    const miniAppUrl = String(env.TG_MINIAPP_URL ?? '').trim()
+    const viewUrl = !webEntryId
+      ? ''
+      : miniAppUrl
+        ? `${miniAppUrl}?startapp=${webEntryId}`
+        : baseUrl
+          ? `${baseUrl}/chatRecord?tgWebAppStartParam=${webEntryId}&uuid=${webEntryId}`
+          : ''
 
-    if (!baseUrl) {
+    if (!baseUrl && !miniAppUrl) {
       this.logger.warn('[Forward] WEB_ENDPOINT is not set, sending the brief without the "查看合并转发" button.')
       messageText += '\n(未配置 WEB_ENDPOINT，无法生成查看按钮)'
     }
 
-    // mtcute 0.32 的 inline 按钮是**判别联合**：必须写 `type: 'url'`。
+    // mtcute 0.32 的 inline 按钮是**判别联合**，`type` 必须写全。
     // 只写 `{ text, url }` 会落到 `_toInlineButton()` 的 default 分支，
     // 抛 `MtArgumentError: "undefined" buttons can only be used in reply keyboards`
     // —— 这里以前就是这么抛的，于是整个 sendMessage 失败、简报被下面的 catch 吞成 `[转发消息xN]`。
-    const buttons = webAppUrl
-      ? [[{ type: 'url' as const, text: '查看合并转发', url: webAppUrl }]]
+    const buttons = viewUrl
+      ? [[{ type: 'url' as const, text: '📃查看', url: viewUrl }]]
       : null
 
     const send = async (markup: any) => await chat.sendMessage(messageText, telegramSend.applyTelegramReplyTo(markup, replyTo))
@@ -989,7 +1048,7 @@ export class TelegramSender {
     }
     catch (e) {
       // 第一跳失败（按钮格式 / TG 侧拒绝 markup）时，简报必须还在：去掉按钮重试一次。
-      this.logger.warn(e, `[Forward] sendMessage with inline button failed (url=${webAppUrl || '-'}), retrying as plain text`)
+      this.logger.warn(e, `[Forward] sendMessage with inline button failed (url=${viewUrl || '-'}), retrying as plain text`)
       try {
         return await send({ linkPreview: { disable: true } })
       }

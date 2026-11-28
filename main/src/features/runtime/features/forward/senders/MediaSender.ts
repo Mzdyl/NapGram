@@ -34,9 +34,11 @@ export class MediaSender {
    * @param caption - Caption text for the first media
    * @param replyToMsgId - Message ID to reply to
    * @param pair - Pair object
-   * @param header - Header text (usually nickname)
-   * @param richHeaderUsed - Whether rich header is used
-   * @param richHeaderUrl - Rich header URL
+   * @param header - **卡片发不出去时的文字头**（`🔴昵称:`）。卡片路径必须传空串：
+   *   身份已经在那条网页预览卡片上，相册 caption 里再写一遍就是用户实测到的
+   *   「卡片 + `🔴昵称:` + 图片」。
+   * @param richHeaderUsed - 仅为兼容老调用点保留，不再表示「卡片已经发过了」
+   * @param richHeaderUrl - 同上，仅为兼容老调用点保留
    * @param qqMsgId - QQ message ID for logging
    * @param sendMediaToTG - Function to send single media (fallback for single item)
    */
@@ -200,6 +202,9 @@ export class MediaSender {
 
   /**
    * Send location or venue to Telegram
+   *
+   * `header` 是媒体 caption（文字在上、地图在下）。昵称由调用方那张卡片承担，
+   * 所以正常路径这里只拿到用户正文；只有卡片发不出去时才会以 `🔴昵称:` 开头。
    */
   async sendLocationToTG(chat: any, content: MessageContent, replyTo?: number, messageThreadId?: number, header?: string, _richHeaderUsed?: boolean, _richHeaderUrl?: string) {
     const loc = (content as any).data || {}
@@ -237,6 +242,9 @@ export class MediaSender {
 
   /**
    * Send dice/emoji to Telegram
+   *
+   * 骰子没有 caption 通道：身份只能由调用方那张卡片承担，正常路径 `header` 传空串。
+   * 只有卡片发不出去时，不支持的骰子（石头剪刀布）才退回 `🔴昵称:` + 文案的文字头。
    */
   async sendDiceToTG(chat: any, content: MessageContent, replyTo?: number, messageThreadId?: number, header?: string, richHeaderUsed?: boolean, richHeaderUrl?: string, _pair?: any) {
     const dice = (content as any).data || {}

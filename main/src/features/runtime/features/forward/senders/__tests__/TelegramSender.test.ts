@@ -216,10 +216,13 @@ describe('telegramSender', () => {
     expect(qqClient.getForwardMsg).toHaveBeenCalledTimes(1)
   })
 
-  it('attaches a real mtcute inline url button to the brief', async () => {
+  it('points the "📃查看" button at the mini app deep link when TG_MINIAPP_URL is set', async () => {
     // 用户实测：只有 `[转发消息xN]`、没有按钮、没有简报。
     // 根因是按钮写成 `{ text, url }`——mtcute 0.32 的 inline 按钮是判别联合，
     // 缺 `type` 会落到 `_toInlineButton()` 的 default 分支直接抛，整条 sendMessage 失败。
+    //
+    // Q2TG 的做法（ForwardService.ts:197）：普通 url 按钮 + 小程序深链
+    // `${CRV_VIEWER_APP}?startapp=${hash}`；群里也能用，因为只是普通链接。
     const sender = new TelegramSender(mockInstance)
     const content: any = {
       type: 'forward',
@@ -233,20 +236,69 @@ describe('telegramSender', () => {
       },
     }
 
-    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+    const prevMini = (env as any).TG_MINIAPP_URL
+    ;(env as any).TG_MINIAPP_URL = 'https://t.me/qq2tg_bot/record'
+    try {
+      await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+    }
+    finally {
+      ;(env as any).TG_MINIAPP_URL = prevMini
+    }
 
     const [text, params] = mockChat.sendMessage.mock.calls[0]
     expect(text).toBe('转发的消息记录\n张三: 明天几点集合\n李四: 我带相机\n王五: [图片]\n共 3 条')
     const button = params.replyMarkup.buttons[0][0]
+    // 判别式必须写全，缺了会抛 MtArgumentError
     expect(button.type).toBe('url')
-    expect(button.text).toBe('查看合并转发')
+    expect(button.url).toBe('https://t.me/qq2tg_bot/record?startapp=1')
+  })
+
+  it('falls back to the local chatRecord url when TG_MINIAPP_URL is not configured', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const content: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-fallback',
+        messages: [{ sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] }],
+      },
+    }
+
+    const prevMini = (env as any).TG_MINIAPP_URL
+    ;(env as any).TG_MINIAPP_URL = undefined
+    try {
+      await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+    }
+    finally {
+      ;(env as any).TG_MINIAPP_URL = prevMini
+    }
+
+    expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
+    const button = mockChat.sendMessage.mock.calls[0][1].replyMarkup.buttons[0][0]
+    expect(button.type).toBe('url')
     expect(button.url).toBe('http://napgram-dev:8080/chatRecord?tgWebAppStartParam=1&uuid=1')
   })
 
-  it('keeps the brief when the inline button send throws', async () => {
+  it('labels the button "📃查看" like Q2TG', async () => {
     const sender = new TelegramSender(mockInstance)
-    // 第一跳带 markup → 抛；第二跳去按钮 → 成功
-    mockChat.sendMessage.mockRejectedValueOnce(new Error('MT_BUTTON_INVALID'))
+    const content: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-label',
+        messages: [{ sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] }],
+      },
+    }
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    const button = mockChat.sendMessage.mock.calls[0][1].replyMarkup.buttons[0][0]
+    expect(button.text).toBe('📃查看')
+  })
+
+  it('keeps the brief when both button attempts throw', async () => {
+    // 三跳降级：url 按钮 → 无按钮 → 切分简报。前两跳都失败也要把简报发出去。
+    const sender = new TelegramSender(mockInstance)
+    mockChat.sendMessage
+      .mockRejectedValueOnce(new Error('MT_BUTTON_INVALID'))
+      .mockRejectedValueOnce(new Error('MT_BUTTON_INVALID'))
 
     const content: any = {
       type: 'forward',
@@ -257,8 +309,9 @@ describe('telegramSender', () => {
     }
     await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
 
-    // 第二次调用（无 replyMarkup）必须是简报，而不是 `[转发消息x1]`
-    const [text, params] = mockChat.sendMessage.mock.calls[1]
+    // 第 1 跳 url 按钮被拒、第 2 跳无按钮被拒、第 3 跳切分简报接管
+    expect(mockChat.sendMessage).toHaveBeenCalledTimes(3)
+    const [text, params] = mockChat.sendMessage.mock.calls[2]
     expect(text).toBe('转发的消息记录\n张三: 明天几点集合\n共 1 条')
     expect(params.replyMarkup).toBeUndefined()
   })
@@ -1616,14 +1669,21 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
     expect(mediaParams().caption).toBeUndefined()
   })
 
-  it('合并转发 → 1', async () => {
+  it('合并转发 → 2（卡片 + 带按钮的简报，简报里没有昵称头）', async () => {
     await sender.sendToTelegram(chat, {
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'forward', data: { id: 'f1', messages: ['m1'] } }],
     } as any, groupPair, undefined, mode)
 
-    expect(bubbles()).toBe(1)
-    expect(String(chat.sendMessage.mock.calls[0][0])).toContain('QQUser:')
+    // 身份在卡片那条上，简报只放「转发的消息记录 …」
+    expect(bubbles()).toBe(2)
+    expect(chat.sendMessage).toHaveBeenCalledTimes(2)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(`${forwardColorEmoji('q1')}QQUser:`)
+    expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+    const brief = String(chat.sendMessage.mock.calls[1][0])
+    expect(brief).toContain('转发的消息记录')
+    expect(brief).not.toContain(`${forwardColorEmoji('q1')}QQUser:`)
+    expect(chat.sendMessage.mock.calls[1][1].replyMarkup.buttons[0][0].text).toBe('📃查看')
   })
 
   it('表情包 → 2（卡片 + 媒体；无 caption 时直接发原生贴纸）', async () => {
@@ -1792,5 +1852,176 @@ describe('telegramSender / 带媒体消息恢复「卡片 + 媒体」两条', ()
     expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
     // 卡片没落地 → 昵称退回 caption（身份信息不丢）
     expect(String(chat.client.sendMedia.mock.calls[0][2].caption)).toBe(`${label()}\n正文`)
+  })
+})
+
+/**
+ * 头部统一矩阵（用户验收口径）：QQ→TG 方向只要昵称开启，头部**只允许**一种形态 ——
+ * 网页预览卡片（`sendMessage(昵称, {media:{type:'webpage', size:'small'}})`）。
+ *
+ *   纯文本              → 1 条（卡片挂在正文那一条上）
+ *   图片/视频/语音/文件  → 2 条（卡片 1 + 媒体 1）
+ *   相册（多图）         → 2 条（卡片 1 + 相册 1）
+ *   合并转发            → 2 条（卡片 1 + 简报/按钮 1）
+ *
+ * 除纯文本外，媒体的 caption 和合并转发简报里都**不许**出现 `🔴昵称:`：
+ * 用户截图里的「卡片已经单独发了一条，下面又冒出一行 🔴若木:」就是这条被破坏的后果。
+ */
+describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字头', () => {
+  const pngBytes = Uint8Array.from(atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  ), char => char.charCodeAt(0))
+
+  const instance = { id: 1, flags: 0, tgBot: { downloadMedia: mock() } } as any
+  const groupPair = { id: 1, flags: 0, qqChatType: 'group' } as any
+  const mode = '10'
+  const label = () => `${forwardColorEmoji('q1')}QQUser:`
+
+  let chat: any
+  let sender: TelegramSender
+
+  const bubbles = () =>
+    chat.sendMessage.mock.calls.length
+    + chat.client.sendMedia.mock.calls.length
+    + chat.client.sendMediaGroup.mock.calls.length
+  const cardText = () => String(chat.sendMessage.mock.calls[0]?.[0] ?? '')
+  const cardParams = () => chat.sendMessage.mock.calls[0]?.[1]
+  const mediaCaption = () => {
+    if (chat.client.sendMedia.mock.calls.length > 0)
+      return String(chat.client.sendMedia.mock.calls[0][2].caption ?? '')
+    const items = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
+    return String(items[0].caption ?? '')
+  }
+  /** 卡片那条之外的所有文本（后续文本消息 + 媒体 caption）：昵称不许出现在这里 */
+  const nonCardTexts = (): string[] => {
+    const out: string[] = []
+    for (let i = 1; i < chat.sendMessage.mock.calls.length; i++)
+      out.push(String(chat.sendMessage.mock.calls[i][0]))
+    for (const call of chat.client.sendMedia.mock.calls)
+      out.push(String(call[2].caption ?? ''))
+    for (const call of chat.client.sendMediaGroup.mock.calls)
+      for (const item of call[1])
+        out.push(String((item as any).caption ?? ''))
+    return out
+  }
+
+  beforeEach(() => {
+    chat = {
+      id: 100,
+      sendMessage: mock().mockResolvedValue({ id: 1 }),
+      client: {
+        sendMedia: mock().mockResolvedValue({ id: 2 }),
+        sendMediaGroup: mock().mockResolvedValue([{ id: 3 }]),
+      },
+    }
+    sender = new TelegramSender(instance)
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue(pngBytes)
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: pngBytes, fileName: 'a.png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+    spyOn((sender as any).fileNormalizer, 'ensureTelegramPhotoCompatible').mockImplementation(async (input: any) => input)
+    spyOn((sender as any).audioConverter, 'prepareVoiceMedia').mockResolvedValue({ type: 'voice', file: bytesFromUtf8('v') })
+  })
+
+  const forwardContent = () => ({
+    type: 'forward',
+    data: {
+      id: 'res-card',
+      messages: [{ sender: { id: '2', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] }],
+    },
+  })
+
+  const matrix: Array<[string, any[], number]> = [
+    ['纯文本', [{ type: 'text', data: { text: 'hello' } }], 1],
+    ['图片', [{ type: 'image', data: { file: pngBytes } }], 2],
+    ['视频', [{ type: 'video', data: { file: pngBytes } }], 2],
+    ['语音', [{ type: 'audio', data: { file: '/tmp/a.amr' } }], 2],
+    ['文件', [{ type: 'file', data: { file: pngBytes, filename: 'doc.pdf' } }], 2],
+    ['相册', [
+      { type: 'image', data: { file: pngBytes } },
+      { type: 'image', data: { file: pngBytes } },
+      { type: 'image', data: { file: pngBytes } },
+    ], 2],
+    ['合并转发', [forwardContent()], 2],
+  ]
+
+  for (const [name, content, expected] of matrix) {
+    it(`${name} → ${expected} 条，头部只有卡片`, async () => {
+      await sender.sendToTelegram(chat, { sender: { id: 'q1', name: 'QQUser' }, content } as any, groupPair, undefined, mode)
+
+      expect(bubbles()).toBe(expected)
+
+      if (expected === 1) {
+        // 纯文本：卡片和正文同一条，1 个气泡
+        expect(cardText()).toContain('hello')
+        expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+        return
+      }
+
+      // 其余形态：第一条必须是卡片，身份只在那里出现
+      expect(cardText()).toBe(label())
+      expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+      for (const text of nonCardTexts()) {
+        expect(text).not.toContain(forwardColorEmoji('q1'))
+        expect(text).not.toContain('QQUser')
+      }
+    })
+  }
+
+  it('同一人的「文字 + 图片」两条消息：各自一张卡片，图片 caption 里没有昵称', async () => {
+    // 用户截图里的形态：卡片单独一条 + 下面又一行 `🔴若木:`；这里把两条消息都跑一遍
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: '第一张' } }],
+    } as any, groupPair, undefined, mode)
+    expect(bubbles()).toBe(1)
+
+    chat.sendMessage.mockClear()
+    chat.client.sendMedia.mockClear()
+    chat.client.sendMediaGroup.mockClear()
+
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: pngBytes } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(2)
+    expect(cardText()).toBe(label())
+    expect(mediaCaption()).toBe('')
+    expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
+  })
+
+  it('骰子：先卡片再骰子，没有 caption 通道也不补文字头', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'dice', data: { emoji: '🎲' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(2)
+    expect(cardText()).toBe(label())
+    expect(chat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'dice' }))
+  })
+
+  it('卡片发不出去才退文字头：合并转发简报回到「🔴昵称:」+ 简报', async () => {
+    chat.sendMessage.mockRejectedValueOnce(new Error('card boom'))
+
+    await sender.sendToTelegram(chat, { sender: { id: 'q1', name: 'QQUser' }, content: [forwardContent()] } as any, groupPair, undefined, mode)
+
+    const brief = String(chat.sendMessage.mock.calls[1][0])
+    expect(brief.startsWith(label())).toBe(true)
+    expect(brief).toContain('转发的消息记录')
+  })
+
+  it('纯文本卡片发失败 → 正文退回「文字头 + 正文」再发一次，一个字都不丢', async () => {
+    chat.sendMessage
+      .mockRejectedValueOnce(new Error('card boom'))
+      .mockResolvedValueOnce({ id: 9 })
+
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: 'hello' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(chat.sendMessage).toHaveBeenCalledTimes(2)
+    expect(String(chat.sendMessage.mock.calls[1][0])).toBe(`${label()}\nhello`)
   })
 })
