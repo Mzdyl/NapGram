@@ -530,15 +530,44 @@ export default async function (fastify: FastifyInstance) {
     }
   })
 
+  /**
+   * 登录流程状态机（同一个 Map 承载两种登录方式）
+   *   phone: waiting-code → waiting-password → done
+   *   qr   : waiting-qr  → waiting-password → ready     (也可能扫描后直接 ready)
+   * `done` 保留给手机号登录，`ready` 是二维码登录的终态，避免改动既有手机号路径的返回值。
+   */
+  type PendingLoginStatus = 'waiting-code' | 'waiting-qr' | 'waiting-password' | 'done' | 'ready' | 'error'
+
   interface PendingLogin {
-    phone: string
-    status: 'waiting-code' | 'waiting-password' | 'done' | 'error'
+    phone?: string
+    status: PendingLoginStatus
+    mode?: 'phone' | 'qr'
     error?: string
+    /** 当前二维码内容：`tg://login?token=...`，前端自行渲染成图片 */
+    qrUrl?: string | null
+    /** 当前二维码 token 的过期时间（ISO 字符串，mtcute 每次刷新都会更新） */
+    qrExpiresAt?: string | null
+    /** 用于中断上一次（已过期/被顶掉）的交互式登录 */
+    abort?: AbortController
     resolveCode?: (code: string) => void
     resolvePassword?: (password: string) => void
   }
 
   const pendingLogins = new Map<number, PendingLogin>()
+
+  /** 二维码登录终态是 `ready`；`done` 为手机号登录的终态 */
+  const isLoginSettled = (status: PendingLoginStatus) => status === 'ready' || status === 'done'
+
+  /** 轮询等待第一个二维码（mtcute 拿到 token 才会回调 qrCodeHandler） */
+  const waitForQr = async (state: PendingLogin, timeoutMs = 20_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (state.qrUrl || state.status === 'error' || isLoginSettled(state.status)) {
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
 
   /**
    * POST /api/admin/instances/:id/userbot/login
@@ -625,6 +654,116 @@ export default async function (fastify: FastifyInstance) {
   })
 
   /**
+   * POST /api/admin/instances/:id/userbot/login/qr
+   * 用二维码（mtcute qr-login 流程）发起 TG UserBot 登录
+   *
+   * 响应里的 `qrUrl` 形如 `tg://login?token=...`，前端用任意二维码库渲染即可，
+   * 服务端不出图。二维码过期由 mtcute 自动轮换，轮换后新的 url 会写回 state，
+   * 前端轮询 `GET .../login/status` 取最新的 `qrUrl` 即可。
+   */
+  fastify.post('/api/admin/instances/:id/userbot/login/qr', {
+    preHandler: requirePermission('instances:write'),
+  }, async (request, reply) => {
+    const instanceId = Number((request.params as any).id)
+
+    const instances = await db.select().from(schema.instance).where(eq(schema.instance.id, instanceId)).limit(1)
+    const instance = instances[0]
+    if (!instance) {
+      return reply.code(404).send(ApiResponse.error('Instance not found'))
+    }
+
+    if (instance.workMode !== 'personal') {
+      return reply.code(400).send(ApiResponse.error('Instance is not in personal mode'))
+    }
+
+    let userSessionId = instance.userSessionId
+    if (!userSessionId) {
+      const sessionArr = await db.insert(schema.session).values({
+        dcId: Number(env.TG_INITIAL_DCID ?? 2),
+        serverAddress: env.TG_INITIAL_SERVER ?? '149.154.167.50',
+      }).returning()
+      userSessionId = sessionArr[0].id
+      await db.update(schema.instance).set({ userSessionId }).where(eq(schema.instance.id, instanceId))
+    }
+
+    // 顶掉上一次未完成的登录（手机号或二维码），并中断它正在等待的流程
+    const existing = pendingLogins.get(instanceId)
+    if (existing) {
+      existing.abort?.abort(new Error('Login superseded by a new QR login'))
+      if (existing.resolveCode) existing.resolveCode('')
+      if (existing.resolvePassword) existing.resolvePassword('')
+      pendingLogins.delete(instanceId)
+    }
+
+    const controller = new AbortController()
+    const state: PendingLogin = {
+      status: 'waiting-qr',
+      mode: 'qr',
+      qrUrl: null,
+      qrExpiresAt: null,
+      abort: controller,
+    }
+    pendingLogins.set(instanceId, state)
+
+    const runQrLogin = async () => {
+      try {
+        const { default: TelegramClient } = await import('@napgram/telegram-client')
+        await TelegramClient.connectWithQr({
+          sessionId: userSessionId!,
+          appName: 'NapGram User',
+          // 每次 token 轮换（首次 / 过期刷新 / 扫描后重取）都会回调，只保留最新一份
+          qrCodeHandler: (url: string, expires: Date) => {
+            state.qrUrl = url
+            state.qrExpiresAt = expires.toISOString()
+            if (state.status !== 'waiting-password' && !isLoginSettled(state.status)) {
+              state.status = 'waiting-qr'
+            }
+          },
+          password: () => new Promise<string>((resolve, reject) => {
+            if (controller.signal.aborted) {
+              reject(controller.signal.reason ?? new Error('Login aborted'))
+              return
+            }
+            state.status = 'waiting-password'
+            state.resolvePassword = resolve
+            const timer = setTimeout(() => reject(new Error('Login timed out waiting for 2FA password')), 300_000)
+            // 被新的登录请求顶掉时立刻结束这一次的等待，避免旧流程一直挂着
+            controller.signal.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(controller.signal.reason ?? new Error('Login aborted'))
+            }, { once: true })
+          }),
+          abortSignal: controller.signal,
+        })
+
+        state.status = 'ready'
+        state.abort = undefined
+
+        // 与手机号登录保持一致：拉起来即可用
+        await runtimeContext.startUserBot(instanceId)
+      }
+      catch (error: any) {
+        state.status = 'error'
+        state.error = error?.message || String(error)
+        state.abort = undefined
+      }
+    }
+
+    void runQrLogin()
+
+    await waitForQr(state)
+
+    return {
+      success: true,
+      status: state.status,
+      mode: 'qr',
+      qrUrl: state.qrUrl ?? null,
+      qrExpiresAt: state.qrExpiresAt ?? null,
+      error: state.status === 'error' ? (state.error ?? null) : null,
+    }
+  })
+
+  /**
    * POST /api/admin/instances/:id/userbot/login/code
    * 提交登录验证码
    */
@@ -684,7 +823,9 @@ export default async function (fastify: FastifyInstance) {
 
   /**
    * GET /api/admin/instances/:id/userbot/login/status
-   * 查询登录状态
+   * 查询登录状态（手机号登录与二维码登录共用）
+   *
+   * qr 登录：`waiting-qr`（qrUrl 可直接渲染）→ `waiting-password`（扫码后需要 2FA）→ `ready`
    */
   fastify.get('/api/admin/instances/:id/userbot/login/status', {
     preHandler: requirePermission('instances:read'),
@@ -696,12 +837,19 @@ export default async function (fastify: FastifyInstance) {
       return {
         success: true,
         status: 'idle',
+        mode: null,
+        qrUrl: null,
+        qrExpiresAt: null,
+        error: null,
       }
     }
 
     return {
       success: true,
       status: state.status,
+      mode: state.mode ?? 'phone',
+      qrUrl: state.qrUrl ?? null,
+      qrExpiresAt: state.qrExpiresAt ?? null,
       error: state.error || null,
     }
   })

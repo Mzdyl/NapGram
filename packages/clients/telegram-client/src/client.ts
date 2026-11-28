@@ -31,6 +31,22 @@ export interface TelegramConnectOptions {
   phone?: string | (() => string | Promise<string>)
   code?: string | (() => string | Promise<string>)
   password?: string | (() => string | Promise<string>)
+  /**
+   * QR 登录（mtcute `start({ qrCodeHandler })`）。
+   * 传入后走 https://core.telegram.org/api/qr-login 流程，每次 token 轮换都会回调,
+   * `url` 形如 `tg://login?token=...`，由前端渲染成二维码。
+   */
+  qrCodeHandler?: (url: string, expires: Date) => void
+  /** 中断进行中的交互式登录（QR 登录重试时用来释放上一次的等待） */
+  abortSignal?: AbortSignal
+}
+
+export interface TelegramConnectWithQrOptions {
+  sessionId: number
+  appName?: string
+  qrCodeHandler: (url: string, expires: Date) => void
+  password?: string | (() => string | Promise<string>)
+  abortSignal?: AbortSignal
 }
 
 function normalizeAuthMode(mode: unknown): TelegramAuthMode {
@@ -239,8 +255,18 @@ export default class Telegram {
   }
 
   public static async connect(sessionId: number, appName = 'NapGram', botTokenOrOptions?: string | TelegramConnectOptions) {
+    const options = typeof botTokenOrOptions === 'object' ? botTokenOrOptions : undefined
+    const qrCodeHandler = options?.qrCodeHandler
+    const abortSignal = options?.abortSignal
+
     if (this.existedBots[sessionId]) {
-      return this.existedBots[sessionId]
+      const cached = this.existedBots[sessionId]
+      // QR 登录意味着要重新走一遍授权：只有已经真正登录成功的缓存实例才可以直接复用,
+      // 否则上一次失败/中断的实例会让重试永远拿不到新的二维码。
+      if (!qrCodeHandler || cached.isOnline) {
+        return cached
+      }
+      delete this.existedBots[sessionId]
     }
     const deps = getTelegramClientDependencies()
     const session = deps.sessionFactory(sessionId)
@@ -271,6 +297,8 @@ export default class Telegram {
         ...(phoneOpt ? { phone: phoneOpt } : {}),
         ...(codeOpt ? { code: codeOpt } : {}),
         ...(passwordOpt ? { password: passwordOpt } : {}),
+        ...(qrCodeHandler ? { qrCodeHandler } : {}),
+        ...(abortSignal ? { abortSignal } : {}),
       })
       bot.logger.info(authMode === 'user' ? 'TG User 登录成功' : 'TG Bot 登录成功')
       const sessionStr = await bot.client.exportSession()
@@ -278,10 +306,34 @@ export default class Telegram {
     }
     catch (err) {
       bot.logger.error(authMode === 'user' ? 'TG User 登录失败' : 'TG Bot 登录失败', err)
+      if (qrCodeHandler) {
+        // 二维码流程失败/中断时释放掉这个半登录实例，避免它占着 sqlite 句柄、
+        // 也避免下一次 QR 登录命中一个尚未授权的缓存实例。
+        if (session.dbId !== undefined && Telegram.existedBots[session.dbId] === bot) {
+          delete Telegram.existedBots[session.dbId]
+        }
+        await bot.client.destroy().catch(() => {})
+      }
       throw err
     }
     await bot.config()
     return bot
+  }
+
+  /**
+   * 用二维码登录 UserBot（mtcute `start({ qrCodeHandler })`）。
+   *
+   * `qrCodeHandler` 会在每次登录 token 变化时被调用（首次 + 每次过期自动刷新）,
+   * `url` 是 `tg://login?token=...`，交给前端渲染二维码，服务端不生成图片。
+   * 扫码后如果账号开了两步验证，`password` 回调会被调用。
+   */
+  public static async connectWithQr(options: TelegramConnectWithQrOptions) {
+    return this.connect(options.sessionId, options.appName ?? 'NapGram User', {
+      authMode: 'user',
+      qrCodeHandler: options.qrCodeHandler,
+      ...(options.password ? { password: options.password } : {}),
+      ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+    })
   }
 
   private async config() {
