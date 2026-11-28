@@ -1,6 +1,7 @@
 import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
 import type { IQQClient } from '../../../runtime-types.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { withTimeout } from '../../../../../shared/utils/promise.js'
 
 /**
  * QQ 闪照（阅后即焚图片）在 NapCat 里的实际形态。
@@ -262,25 +263,4 @@ function normalizeHttpUrl(value: unknown): string | undefined {
   if (trimmed.startsWith('//'))
     return `https:${trimmed}`
   return undefined
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
-    return promise
-
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs)
-    // 超时后不让计时器拖住进程（bun/node 都支持 unref）。
-    ;(timer as any)?.unref?.()
-    promise.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      },
-    )
-  })
 }

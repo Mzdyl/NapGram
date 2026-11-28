@@ -10,7 +10,7 @@
  * | `MEDIA_TYPES` | image video record audio file animation sticker flash mface | 全部媒体段词汇（断言/遍历用） | 本文件 | — |
  * | `ALBUM_MEDIA_TYPES` | image video animation sticker | 允许进 TG 相册合并的媒体 | `handlers/MediaGroupHandler.ts` | 已引用 |
  * | `SPLIT_MEDIA_TYPES` | audio image animation video | 可拆成独立一次发送的媒体 | `handlers/TelegramMessageHandler.ts` | 已引用 |
- * | `QQ_HYDRATABLE_MEDIA_TYPES` | image video record audio file | 缺细链、值得问 NapCat 水合的段 | `@napgram/qq-client` `mediaHydration.ts` | 已引用 |
+ * | `QQ_HYDRATABLE_MEDIA_TYPES` | image video record audio file | 缺直链、值得问 NapCat 水合的段 | `@napgram/qq-client` `mediaHydration.ts` | 已引用 |
  * | `QQ_FILE_CODE_MEDIA_TYPES` | record audio video file | 需要保住 NapCat 文件码的段（image 自带直链，不动） | `@napgram/qq-client` `mediaSegments.ts` | 已引用 |
  * | `QQ_MATERIALIZED_MEDIA_TYPES` | image video audio file | 发往 QQ 前需要落成本地文件的段 | `@napgram/sdk-utils` `prepareForwardSegment` | 已引用 |
  * | `QQ_MEDIA_TYPES` | image video record audio file | QQ 侧媒体契约（水合∪文件码） | 本文件（下游按需引用） | — |

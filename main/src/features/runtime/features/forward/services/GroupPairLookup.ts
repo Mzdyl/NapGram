@@ -1,17 +1,11 @@
 import type { ForwardMap, ForwardPairRecord, Instance } from '../../../runtime-types.js'
+import { toAbsBigInt } from '../../../../../shared/utils/bigintIds.js'
 
-/** 群号可能是正数（旧数据）也可能是负数（`Pair.qqRoomId` 对群取负），统一按绝对值比较。 */
-export function toAbsBigInt(value: string | number | bigint | null | undefined): bigint | undefined {
-  if (value === null || value === undefined || value === '')
-    return undefined
-  try {
-    const raw = BigInt(typeof value === 'string' ? value.trim() : value)
-    return raw < BigInt(0) ? -raw : raw
-  }
-  catch {
-    return undefined
-  }
-}
+/**
+ * 群号可能是正数（旧数据）也可能是负数（`Pair.qqRoomId` 对群取负），统一按绝对值比较。
+ * 实现在 `shared/utils/bigintIds.js`（唯一实现），这里再导出保持调用方 import 不变。
+ */
+export { toAbsBigInt }
 
 /**
  * 一个 QQ 群在本实例上的所有绑定。

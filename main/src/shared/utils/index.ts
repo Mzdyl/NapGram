@@ -1,10 +1,13 @@
 import { pagination } from './arrays.js'
+import * as bigintIds from './bigintIds.js'
 import * as cache from './cache.js'
 import * as date from './date.js'
 import * as flagControl from './flagControl.js'
 import * as hashing from './hashing.js'
 import * as highLevel from './highLevelFunctions.js'
+import * as mediaTypes from './mediaTypes.js'
 import { upload } from './pastebin.js'
+import * as promise from './promise.js'
 import processNestedForward from './processNestedForward.js'
 import random from './random.js'
 import * as telegramMessage from './telegramMessage.js'
@@ -19,4 +22,4 @@ export { convert, emoji } from '@napgram/media-kit'
 
 export const arrays = { pagination }
 export const pastebin = { upload }
-export { cache, date, flagControl, hashing, highLevel, processNestedForward, random, telegramMessage, telegramSend, urls }
+export { bigintIds, cache, date, flagControl, hashing, highLevel, mediaTypes, processNestedForward, promise, random, telegramMessage, telegramSend, urls }

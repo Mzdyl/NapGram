@@ -3,19 +3,10 @@ import type { UnifiedMessage } from '@napgram/message-kit'
 import type { Instance, IQQClient } from '../../../runtime-types.js'
 import { messageConverter } from '@napgram/message-kit'
 import { getLogger } from '../../../capabilities/logging.js'
+import { ALBUM_MEDIA_TYPES } from '../../../../../shared/utils/mediaTypes.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
 
 const logger = getLogger('MediaGroupHandler')
-
-/**
- * R13 · 相册（TG media group）里允许进合并的媒体类型。
- *
- * 旧白名单只有 `image/video`：TG 动图（GIF / 无声 mp4 的 animation）是 `animation` 段，
- * 被整条过滤掉且**没有任何占位**，相册里发一张 GIF 就像消息消失了一样。`sticker` 同理
- * （打包成相册的贴纸 / message-kit 的 sticker 内容半途进入相册路径时不再静默）。
- * 这些类型 `messageConverter.toNapCat` 都能转成 NapCat 段（animation → image+gif 路径）。
- */
-const MEDIA_CONTENT_TYPES = ['image', 'video', 'animation', 'sticker']
 
 /**
  * R13 · 可转发媒体判定。
@@ -25,7 +16,7 @@ const MEDIA_CONTENT_TYPES = ['image', 'video', 'animation', 'sticker']
  * 避免在这里 import 一个可能还不存在的字面量类型。
  */
 function isForwardableMedia(content: any): boolean {
-  return MEDIA_CONTENT_TYPES.includes(String(content?.type))
+  return ALBUM_MEDIA_TYPES.includes(String(content?.type))
 }
 
 /**

@@ -2,6 +2,7 @@ import type { AppLogger } from '@napgram/logger-kit'
 import type Telegram from '@napgram/telegram-client'
 import type { IQQClient } from '../../infrastructure/clients/qq'
 import { describeConnectError } from '../../features/runtime/connection-retry.js'
+import { withTimeout } from '../../shared/utils/promise.js'
 import { normalizeTelegramChatId } from '../../shared/utils/telegramSend.js'
 import flags from '../constants/flags.js'
 
@@ -119,28 +120,6 @@ export function normalizeAccountStatus(raw: unknown): ProbeStatus {
   return { online: false, recognized: false, detail: 'get_status 回包缺少 online 字段' }
 }
 
-/** 给不认超时的探测兜一个预算（`Promise.race`，不取消底层请求）。 */
-function withTimeout<T>(task: Promise<T>, timeoutMs: number): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return task
-  }
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`QQ 账号探测超过 ${timeoutMs}ms 未返回`))
-    }, timeoutMs)
-    ;(timer as { unref?: () => void })?.unref?.()
-    task.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      },
-    )
-  })
-}
 
 export class QQAccountHealthMonitor {
   /** 巡检周期（毫秒）。 */
@@ -277,7 +256,10 @@ export class QQAccountHealthMonitor {
   /** 探测一次账号状态：优先 `getStatus()`，读不出 `online` 再回退 `isOnline()`。 */
   private async probeAccount(client: IQQClient): Promise<{ online: boolean, reason?: string }> {
     try {
-      return await withTimeout(this.readAccountStatus(client), this.probeTimeoutMs)
+      return await withTimeout(this.readAccountStatus(client), this.probeTimeoutMs, {
+        // 文案是中文，与收口前的实现逐字一致（用户会在告警里看到这句）。
+        timeoutMessage: `QQ 账号探测超过 ${this.probeTimeoutMs}ms 未返回`,
+      })
     }
     catch (error) {
       return { online: false, reason: describeConnectError(error) || '探测失败' }

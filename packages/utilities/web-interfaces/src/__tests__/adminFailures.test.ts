@@ -126,6 +126,25 @@ describe('GET /api/admin/failures', () => {
     expect(garbage.body.limit).toBe(50)
   })
 
+  it('sorts by day file desc and then by ts desc, the same rule as the writer side', async () => {
+    fakeFiles.set(`${DIR}/2026-11-27.jsonl`, line({ ts: '2026-11-27T09:00:00.000Z', summary: 'd1' }))
+    fakeFiles.set(`${DIR}/2026-11-28.jsonl`, [
+      line({ ts: '2026-11-28T09:00:00.000Z', summary: 'd2-old' }),
+      line({ ts: '2026-11-28T11:00:00.000Z', summary: 'd2-new' }),
+      line({ ts: '2026-11-28T10:00:00.000Z', summary: 'd2-mid' }),
+    ].join(''))
+
+    const { body } = await request()
+    expect(body.data.map((record: any) => record.summary)).toEqual(['d2-new', 'd2-mid', 'd2-old', 'd1'])
+  })
+
+  it('passes the writer side suppressed counter through', async () => {
+    fakeFiles.set(`${DIR}/2026-11-28.jsonl`, line({ suppressed: 4 }))
+
+    const { body } = await request()
+    expect(body.data[0].suppressed).toBe(4)
+  })
+
   it('filters by since', async () => {
     fakeFiles.set(`${DIR}/2026-11-28.jsonl`, [
       line({ ts: '2026-11-28T08:00:00.000Z', summary: 'old' }),
