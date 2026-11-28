@@ -82,20 +82,46 @@ describe('renderContent', () => {
     expect(result).toBe('@67890')
   })
 
-  it('renders face with text', () => {
+  it('renders face with text as bracketed label plus qq_face link', () => {
     const content = { type: 'face', data: { text: '😊', id: 1 } }
 
     const result = renderContent(content as any)
 
-    expect(result).toBe('😊')
+    expect(result).toBe('[😊] https://t.me/qq_face/5')
   })
 
-  it('renders face with id but no text', () => {
+  it('renders qq face text with brackets and channel link', () => {
+    // NapCat 上报的 faceText 自带斜杠，裸发在 TG 里像坏掉的斜杠命令
+    const content = { type: 'face', data: { text: '/惊讶', id: 0 } }
+
+    const result = renderContent(content as any)
+
+    expect(result).toBe('[/惊讶] https://t.me/qq_face/3')
+  })
+
+  it('renders face with id but no text via qface table', () => {
     const content = { type: 'face', data: { id: 5 } }
 
     const result = renderContent(content as any)
 
-    expect(result).toBe('[QQ表情5]')
+    expect(result).toBe('[/流泪] https://t.me/qq_face/433')
+  })
+
+  it('renders face without channel mapping as bracketed text only', () => {
+    // 376 有名字但 t.me/qq_face 没有对应帖子
+    const content = { type: 'face', data: { id: 376 } }
+
+    const result = renderContent(content as any)
+
+    expect(result).toBe('[/跺脚]')
+  })
+
+  it('does not double-bracket an already bracketed face', () => {
+    const content = { type: 'face', data: { text: '[/惊讶]', id: 0 } }
+
+    const result = renderContent(content as any)
+
+    expect(result).toBe('[/惊讶] https://t.me/qq_face/3')
   })
 
   it('renders face without text or id', () => {
