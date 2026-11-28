@@ -297,6 +297,106 @@ describe('telegramMessageHandler', () => {
     expect(performanceMocks.recordError).toHaveBeenCalled()
   })
 
+  // ── 失败回执：文本/图片/视频/文件/贴纸都要让用户看见 ──────────────────────
+
+  function makeHandlerWithLifecycle(markPairDegraded: any) {
+    return new TelegramMessageHandler(
+      deps.qqClient,
+      deps.mediaGroupHandler as any,
+      deps.replyResolver as any,
+      deps.prepareMediaForQQ,
+      deps.renderContent,
+      deps.getNicknameMode,
+      undefined,
+      undefined,
+      { markPairDegraded },
+    )
+  }
+
+  function unifiedWith(content: any[]) {
+    return {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content,
+    } as any
+  }
+
+  /** 第 1 次正文失败，第 2 次（回执）成功，方便断言回执文本。 */
+  function failThenSucceed(error: string) {
+    deps.qqClient.sendMessage
+      .mockResolvedValueOnce({ success: false, messageId: '', error })
+      .mockResolvedValue({ success: true, messageId: 'hint-ok' })
+  }
+
+  function hintTexts() {
+    return deps.qqClient.sendMessage.mock.calls
+      .map((call: any[]) => call[1]?.content?.[0]?.data?.text)
+      .filter((text: any) => typeof text === 'string' && text.includes('发送失败'))
+  }
+
+  it('marks the pair degraded once and warns once for CHANNEL_PRIVATE', async () => {
+    const markPairDegraded = mock().mockResolvedValue(true)
+    const owned = makeHandlerWithLifecycle(markPairDegraded)
+    failThenSucceed('CHANNEL_PRIVATE: the channel is private')
+
+    await owned.handleTGMessage(makeTgMsg({ id: 1 }), makePair({ id: 10 }))
+    await owned.handleTGMessage(makeTgMsg({ id: 2 }), makePair({ id: 10 }))
+
+    // 不可重试 → 标记 + 一次告警 + 一条回执（不是 50 条）
+    expect(markPairDegraded).toHaveBeenCalledTimes(1)
+    expect(markPairDegraded).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 10 }),
+      'CHANNEL_PRIVATE',
+      expect.stringContaining('CHANNEL_PRIVATE'),
+    )
+    expect(logMocks.warn.mock.calls.filter((call: any[]) => String(call[1]).includes('发送失败'))).toHaveLength(1)
+    expect(hintTexts()).toHaveLength(1)
+    expect(hintTexts()[0]).toContain('文本发送失败')
+    expect(hintTexts()[0]).toContain('CHANNEL_PRIVATE')
+    expect(hintTexts()[0]).toContain('降级')
+  })
+
+  it('does not mark the pair for retryable errors but still receipts every lost message', async () => {
+    const markPairDegraded = mock().mockResolvedValue(true)
+    const owned = makeHandlerWithLifecycle(markPairDegraded)
+    deps.qqClient.sendMessage.mockResolvedValue({ success: false, messageId: '', error: 'FLOOD_WAIT_30' })
+
+    await owned.handleTGMessage(makeTgMsg({ id: 1 }), makePair({ id: 10 }))
+    await owned.handleTGMessage(makeTgMsg({ id: 2 }), makePair({ id: 10 }))
+
+    expect(markPairDegraded).not.toHaveBeenCalled()
+    expect(hintTexts()).toHaveLength(2)
+    expect(hintTexts()[0]).not.toContain('降级')
+  })
+
+  it.each([
+    ['image', [{ type: 'image', data: { file: 'a.jpg' } }], '图片发送失败'],
+    ['sticker', [{ type: 'image', data: { file: 's.webp', isSticker: true } }], '贴纸发送失败'],
+    ['video', [{ type: 'video', data: { file: 'v.mp4' } }], '视频发送失败'],
+  ])('receipts a lost %s with its own label', async (_kind, content, expected) => {
+    deps.qqClient.sendGroupForwardMsg = mock().mockResolvedValue({ success: false, messageId: '', error: 'media rejected' })
+    deps.qqClient.sendMessage.mockResolvedValue({ success: false, messageId: '', error: 'media rejected' })
+
+    await handler.handleTGMessage(makeTgMsg(), makePair(), unifiedWith(content as any[]))
+
+    const texts = hintTexts()
+    expect(texts.length).toBeGreaterThan(0)
+    expect(texts.some((text: string) => text.includes(expected))).toBe(true)
+  })
+
+  it('receipts a file that neither uploads nor merges, naming the file', async () => {
+    deps.qqClient.uploadGroupFile = undefined
+    deps.qqClient.sendGroupForwardMsg = mock().mockResolvedValue({ success: false, messageId: '', error: 'PEER_ID_INVALID' })
+    failThenSucceed('PEER_ID_INVALID')
+
+    await handler.handleTGMessage(makeTgMsg(), makePair(), unifiedWith([{ type: 'file', data: { file: 'f.bin', filename: '报告.pdf' } }]))
+
+    const texts = hintTexts()
+    expect(texts.some((text: string) => text.includes('文件发送失败') && text.includes('报告.pdf'))).toBe(true)
+  })
+
   // ── R12: TG 遮罩图 → QQ「闪照」卡片 ──────────────────────────────────────
 
   function spoilerUnified(content: any[]) {
@@ -405,6 +505,41 @@ describe('telegramMessageHandler', () => {
     const sent = deps.qqClient.sendMessage.mock.calls[0][1]
     expect(sent.content.some((seg: any) => seg.data?.text === 'caption')).toBe(true)
     expect(sent.content.some((seg: any) => seg.type === 'image')).toBe(false)
+  })
+
+  it('prepends the QQ_HEADER_IMAGE png instead of a second text bubble', async () => {
+    deps.getNicknameMode.mockReturnValue('11')
+    const headerPng = new Uint8Array([7, 7, 7])
+    ;(handler as any).qqHeaderImage = { render: mock(async () => headerPng) }
+
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair({ flags: 524288 }),
+      spoilerUnified([{ type: 'image', data: { file: 'photo.jpg' } }]),
+    )
+
+    // 头像头 + 图片在**同一条**消息里，不再先发「名字：发来一张图片」文本气泡
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    expect(sent.content).toEqual([
+      { type: 'image', data: { file: headerPng, mimeType: 'image/png' } },
+      { type: 'image', data: { file: 'photo.jpg' } },
+    ])
+    expect(sent.content.some((seg: any) => seg.type === 'text')).toBe(false)
+  })
+
+  it('falls back to the text header when the header image cannot be rendered', async () => {
+    deps.getNicknameMode.mockReturnValue('11')
+    ;(handler as any).qqHeaderImage = { render: mock(async () => undefined) }
+
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair({ flags: 524288 }),
+      spoilerUnified([{ type: 'image', data: { file: 'photo.jpg' } }]),
+    )
+
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(2)
+    expect(String(deps.qqClient.sendMessage.mock.calls[0][1].content[0].data.text)).toContain('发来一张图片')
   })
 
   it('leaves plain images on the direct path', async () => {

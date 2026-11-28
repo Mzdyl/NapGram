@@ -1,14 +1,70 @@
 import type { Message } from '@mtcute/core'
 import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
 import type { Instance, IQQClient } from '../../../runtime-types.js'
+import type { PairDegradedCause } from '../services/PairLifecycleService.js'
 import type { ReplyResolver } from '../services/ReplyResolver.js'
 import type { MediaGroupHandler } from './MediaGroupHandler.js'
 import { messageConverter } from '@napgram/message-kit'
+import flags from '../../../../../domain/constants/flags.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { performanceMonitor } from '../../../capabilities/observability.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
+import { QQHeaderImage } from '../senders/QQHeaderImage.js'
 
 const logger = getLogger('ForwardFeature')
+
+/**
+ * 「刚才没发出去的是什么」—— 失败回执的统一文案前缀。
+ * 文本 / 图片 / 视频 / 文件 / 贴纸 全部走同一套，不再只有 file/video 分支有提示。
+ */
+export type ForwardSendFailureKind = 'text' | 'image' | 'video' | 'audio' | 'file' | 'sticker' | 'forward' | 'unknown'
+
+const FAILURE_LABELS: Record<ForwardSendFailureKind, string> = {
+  text: '文本',
+  image: '图片',
+  video: '视频',
+  audio: '语音',
+  file: '文件',
+  sticker: '贴纸',
+  forward: '合并转发',
+  unknown: '消息',
+}
+
+/**
+ * 重试、等待、重发都救不回来的错误码 —— 只有重新绑定或恢复权限才能好。
+ * 命中就把配对标成 degraded（`PairLifecycleService.markPairDegraded`）。
+ */
+export const NON_RETRYABLE_SEND_ERRORS: readonly PairDegradedCause[] = [
+  'CHANNEL_PRIVATE',
+  'CHAT_WRITE_FORBIDDEN',
+  'USER_BANNED',
+  'PEER_ID_INVALID',
+]
+
+/** 从任意错误形状里抠出不可重试码；可重试错误（FLOOD_WAIT / 网络 / 5xx）返回 null。 */
+export function classifySendFailure(error: unknown): PairDegradedCause | null {
+  if (!error)
+    return null
+  const text = (typeof error === 'string'
+    ? error
+    : String((error as any)?.message ?? (error as any)?.error ?? '')).toUpperCase()
+  if (!text)
+    return null
+  return NON_RETRYABLE_SEND_ERRORS.find(code => text.includes(code)) ?? null
+}
+
+/** handler 需要 `PairLifecycleService` 的那一个方法；结构化类型，不产生运行时依赖。 */
+export interface PairDegradedMarker {
+  markPairDegraded: (pair: any, cause: string, detail?: string) => Promise<boolean> | boolean
+}
+
+export interface ForwardFailureDetail {
+  unified?: UnifiedMessage
+  error?: unknown
+  tgId?: string | number
+  /** 文件失败时列出来的文件名。 */
+  names?: string[]
+}
 
 /**
  * Handles Telegram->QQ message forwarding
@@ -28,11 +84,86 @@ export class TelegramMessageHandler {
      * 靠它下载别的实例的贴纸必然拿到 FILE_REFERENCE_EXPIRED（file reference 绑定账号）。
      */
     private readonly instance?: Instance,
+    /**
+     * 配对生命周期服务（只用到 `markPairDegraded`）。不可重试的发送失败要落到
+     * `ForwardPair.flags` 上，让「这个绑定废了」变成持久事实，而不是一行日志。
+     * 传结构化接口而不是类，是为了让 handler 不依赖服务实现（测试里给个 stub 就行）。
+     */
+    private readonly pairLifecycle?: PairDegradedMarker,
   ) { }
+
+  /** 已经喊过的「pair+种类+错误码」：50 条 CHANNEL_PRIVATE 只留一条告警和一条回执。 */
+  private readonly warnedFailures = new Set<string>()
 
   /** 传给 converter 的下载上下文：钉住当前实例，不让贴纸下载回落到全局单例。 */
   private get convertCtx() {
     return this.instance ? { instance: this.instance } : undefined
+  }
+
+  /**
+   * QQ_HEADER_IMAGE 的渲染器（Q2TG 的「头像头」）。放在 handler 上是为了让
+   * 「同一个人发很多图」共用一份 PNG 缓存；测试可以整体替换成 stub。
+   */
+  readonly qqHeaderImage = new QQHeaderImage()
+
+  /** 头像头只在群会话生效：好友配对里 QQ 侧就是机器人直发，头没有信息量。 */
+  private useQQHeaderImage(pair: any): boolean {
+    if (this.getQqChatType(pair) !== 'group')
+      return false
+    const pairFlags = Number(pair?.flags ?? 0)
+    const instanceFlags = Number(this.instance?.flags ?? 0)
+    return ((pairFlags | instanceFlags) & flags.QQ_HEADER_IMAGE) !== 0
+  }
+
+  /** 取 TG 发送者头像；拿不到就是 undefined（头像头会退回文本头，不影响消息本身）。 */
+  private async downloadSenderAvatar(unified: UnifiedMessage): Promise<Uint8Array | undefined> {
+    const telegram = this.instance?.tgBot as any
+    const senderId = Number(unified.sender?.id)
+    if (!telegram || typeof telegram.downloadProfilePhoto !== 'function' || !Number.isFinite(senderId))
+      return undefined
+    try {
+      const avatar = await telegram.downloadProfilePhoto(senderId)
+      return avatar?.length ? avatar : undefined
+    }
+    catch (e) {
+      logger.debug('[Forward][TG->QQ] download sender avatar failed:', e)
+      return undefined
+    }
+  }
+
+  /**
+   * 生成「头像头」图片段：QQ_HEADER_IMAGE 打开时插在消息最前面，
+   * 与后续媒体同一条消息 —— 不再像原来那样先发一条「名字：发来一张图片」文本气泡。
+   * 任何一步失败都返回 undefined，调用方保持原来的文本头。
+   */
+  private async buildQQHeaderSegment(
+    pair: any,
+    unified: UnifiedMessage,
+  ): Promise<{ type: string, data: any } | undefined> {
+    if (!this.useQQHeaderImage(pair))
+      return undefined
+    try {
+      const png = await this.qqHeaderImage.render({
+        name: unified.sender?.name || String(unified.sender?.id ?? ''),
+        uin: String(unified.sender?.id ?? ''),
+        avatarProvider: () => this.downloadSenderAvatar(unified),
+      })
+      if (!png?.length)
+        return undefined
+
+      // 走 converter 的图片通路落一个临时文件：NapCat 只认本地路径 / URL，
+      // 不能把 Buffer 直接塞进 OneBot 段的 `file` 里。
+      const segments = await messageConverter.toNapCat({
+        ...unified,
+        content: [{ type: 'image', data: { file: png, mimeType: 'image/png' } }],
+      } as UnifiedMessage, this.convertCtx)
+      const segment = segments.find(s => String(s.type) === 'image')
+      return segment ? { type: String(segment.type), data: segment.data } : undefined
+    }
+    catch (e) {
+      logger.warn('[Forward][TG->QQ] header image segment failed, falling back to text header:', e)
+      return undefined
+    }
   }
 
   private getQqChatType(pair: any): 'private' | 'group' | 'channel' {
@@ -258,19 +389,136 @@ export class TelegramMessageHandler {
     }
   }
 
-  /** 失败降级：至少回一条文本，绝不静默丢弃整条消息。 */
-  private async sendFailureHint(pair: any, unified: UnifiedMessage, text: string): Promise<void> {
+  /**
+   * 从内容推断「没发出去的是什么」，只用于文案。
+   * 贴纸在 message-kit 里是带 `isSticker` 的 image/animation，所以先认它。
+   */
+  private inferFailureKind(unified?: UnifiedMessage): ForwardSendFailureKind {
+    const contents = (unified?.content ?? []) as MessageContent[]
+    if (!contents.length)
+      return 'unknown'
+    if (contents.some(c => c.type === 'file'))
+      return 'file'
+    if (contents.some(c => c.type === 'video'))
+      return 'video'
+    if (contents.some(c => (c.type === 'sticker') || ((c.type === 'image' || c.type === 'animation') && c.data?.isSticker === true)))
+      return 'sticker'
+    if (contents.some(c => c.type === 'audio'))
+      return 'audio'
+    if (contents.some(c => c.type === 'image' || c.type === 'animation'))
+      return 'image'
+    if (contents.some(c => c.type === 'forward'))
+      return 'forward'
+    return 'text'
+  }
+
+  private static failureText(error: unknown): string {
+    if (!error)
+      return ''
+    if (typeof error === 'string')
+      return error
+    return String((error as any)?.message ?? (error as any)?.error ?? error)
+  }
+
+  /** 失败回执的文案：`❌ 图片发送失败（CHANNEL_PRIVATE）…`。 */
+  private buildFailureText(
+    kind: ForwardSendFailureKind,
+    cause: PairDegradedCause | null,
+    detail: ForwardFailureDetail,
+    degraded: boolean,
+  ): string {
+    const label = FAILURE_LABELS[kind] ?? '消息'
+    const names = detail.names?.length ? `：${detail.names.join('、')}` : ''
+    const reason = cause ? `（${cause}）` : ''
+    const tail = degraded ? '，配对已标记降级，请重新绑定或恢复权限' : ''
+    return `❌ ${label}发送失败${names}${reason}${tail}`
+  }
+
+  /** 失败降级：至少回一条文本，绝不静默丢弃整条消息。`unified` 缺失时也能拼出消息。 */
+  private async sendFailureHint(pair: any, unified: UnifiedMessage | undefined, text: string): Promise<void> {
     try {
-      const segments = [{ type: 'text', data: { text } }]
-      await this.qqClient.sendMessage(String(pair.qqRoomId), this.createQqMessage(unified, pair, segments))
+      const segments = [{ type: 'text', data: { text } }] as any[]
+      const message = unified
+        ? this.createQqMessage(unified, pair, segments)
+        : {
+            id: `failure-${Date.now()}`,
+            platform: 'qq',
+            sender: {
+              id: String((this.qqClient as any)?.uin ?? ''),
+              name: String((this.qqClient as any)?.nickname ?? 'Bot'),
+              isBot: true,
+            },
+            chat: { id: String(pair?.qqRoomId), type: this.getQqChatType(pair) },
+            content: segments,
+            timestamp: Date.now(),
+          } as unknown as UnifiedMessage
+      await this.qqClient.sendMessage(String(pair.qqRoomId), message)
     }
     catch (e) {
       logger.warn(`[Forward][TG->QQ] failed to send failure hint "${text}"`, e)
     }
   }
 
+  /**
+   * 所有发送失败路径的唯一出口（文本 / 图片 / 视频 / 语音 / 文件 / 贴纸 / 合并转发）。
+   *
+   * 1. 用户可见回执：往 QQ 那条会话回一句 `❌ …发送失败（原因）`；
+   * 2. 不可重试码（CHANNEL_PRIVATE 等）→ `markPairDegraded` 落 flags；
+   * 3. 告警去重：同一 pair + 同类内容 + 同一错误码只 warn 一次、也只回执一次，
+   *    可重试错误仍然逐条回执 —— 那一条确实没发出去。
+   *
+   * 返回 true 表示这次失败已经给过用户/日志一个出口，调用方据此避免二次提示。
+   */
+  private async notifyFailure(
+    pair: any,
+    kind: ForwardSendFailureKind,
+    detail: ForwardFailureDetail = {},
+  ): Promise<boolean> {
+    const cause = classifySendFailure(detail.error)
+    const errorText = TelegramMessageHandler.failureText(detail.error)
+    const key = `${pair?.id ?? pair?.qqRoomId}:${kind}:${cause ?? 'transient'}`
+    const first = !this.warnedFailures.has(key)
+    if (first)
+      this.warnedFailures.add(key)
+
+    let degraded = false
+    if (cause && this.pairLifecycle) {
+      try {
+        degraded = Boolean(await this.pairLifecycle.markPairDegraded(pair, cause, errorText || undefined))
+      }
+      catch (e) {
+        logger.warn({ pairId: pair?.id, cause, error: e }, '[Forward][TG->QQ] markPairDegraded failed (ignored)')
+      }
+    }
+
+    if (first) {
+      logger.warn(
+        {
+          pairId: pair?.id,
+          qqRoomId: pair?.qqRoomId?.toString?.() ?? pair?.qqRoomId,
+          tgChatId: pair?.tgChatId?.toString?.() ?? pair?.tgChatId,
+          tgMsgId: detail.tgId !== undefined ? String(detail.tgId) : undefined,
+          kind,
+          cause: cause ?? undefined,
+          retryable: !cause,
+          degraded,
+          error: errorText || undefined,
+        },
+        `[Forward][TG->QQ] ${FAILURE_LABELS[kind]}发送失败${cause ? `（${cause}，重发不会成功）` : '，将按可重试处理'}`,
+      )
+    }
+
+    // 不可重试的失败：每个 pair 只回执一次；可重试的失败逐条回执。
+    if (first || !cause)
+      await this.sendFailureHint(pair, detail.unified, this.buildFailureText(kind, cause, detail, degraded))
+
+    return true
+  }
+
   async handleTGMessage(tgMsg: Message, pair: any, preUnified?: UnifiedMessage): Promise<void> {
     const startTime = Date.now()
+    // 是否已经确认送达：catch 里据此判断要不要再补一条失败回执。
+    let delivered = false
     try {
       // Check if this is a Media Group message
       const isMediaGroup = await this.mediaGroupHandler.handleMediaGroup(tgMsg, pair)
@@ -328,11 +576,21 @@ export class TelegramMessageHandler {
       // R12: TG 遮罩图片先单独发成「闪照」卡片，其余内容照旧走下面的直发路径。
       let receipt
       let handledBySpoilerCard = false
+      // 失败出口只走一次：每个分支失败时置 true，末尾兜底就不会再重复回执一遍。
+      let failureNotified = false
       const spoilerImages = unified.content.filter(
         c => String(c.type) === 'image' && c.data?.isSpoiler === true,
       )
       if (spoilerImages.length > 0) {
         receipt = await this.sendSpoilerCard(pair, unified, spoilerImages, tgMsg.id)
+        if (receipt && receipt.success === false) {
+          // 卡片失败且下面的直发路径可能救回来，但这一张图确实没送到 —— 先记账。
+          failureNotified = await this.notifyFailure(pair, 'image', {
+            unified,
+            error: receipt.error,
+            tgId: tgMsg.id,
+          })
+        }
         const remaining = unified.content.filter(c => !spoilerImages.includes(c))
         if (remaining.length === 0) {
           // 纯图片消息：卡片已经是全部内容，不再重复直发一次普通图。
@@ -420,10 +678,12 @@ export class TelegramMessageHandler {
 
           // 连回退的合并转发都失败：文件真的没送到，回一条文本而不是静默丢弃。
           if (receipt && receipt.success === false) {
-            const hintText = notUploaded
-              .map(c => `[文件发送失败: ${c.data?.filename || 'file'}]`)
-              .join('\n')
-            await this.sendFailureHint(pair, unified, hintText)
+            failureNotified = await this.notifyFailure(pair, 'file', {
+              unified,
+              error: receipt.error,
+              tgId: tgMsg.id,
+              names: notUploaded.map(c => String(c.data?.filename || 'file')),
+            })
           }
         }
       }
@@ -439,7 +699,14 @@ export class TelegramMessageHandler {
             actionText = '发来一个视频'
         }
 
-        const headerText = showTGToQQNickname
+        // QQ_HEADER_IMAGE：把「圆头像 + bold45 彩色名」合成 450×150 PNG，插到**同一条消息**
+        // 的最前面（Q2TG 的 avatar/brief 做法）。命中以后不再单发「名字：\n发来一张图片」文本气泡，
+        // 于是「一张图」从两条气泡变成一条。失败返回 undefined → 继续走原来的文本头。
+        const headerImageSegment = showTGToQQNickname
+          ? await this.buildQQHeaderSegment(pair, unified)
+          : undefined
+
+        const headerText = showTGToQQNickname && !headerImageSegment
           ? (actionText ? `${this.senderLabel(unified)}：\n${actionText}` : `${this.senderLabel(unified)}：\n`)
           : ''
         const splitMediaTypes = ['audio', 'image', 'animation', 'video']
@@ -448,7 +715,10 @@ export class TelegramMessageHandler {
           && !(c.type === 'text' && !c.data.text),
         )
 
-        const hasContentToSend = headerText || textSegments.length > 0 || replySegment.length > 0
+        // 有 text 内容时仍然单发一条文本气泡，reply 段跟着它走；纯媒体消息在
+        // 头像头模式下只发一条（头像图 + 媒体），reply 就挂到这条上。
+        const hasTextBubble = Boolean(headerText) || textSegments.length > 0
+        const hasContentToSend = hasTextBubble || (replySegment.length > 0 && !headerImageSegment)
 
         if (hasContentToSend) {
           // Convert text segments to NapCat format first
@@ -467,17 +737,28 @@ export class TelegramMessageHandler {
           const headerMsg = this.createQqMessage(unified, pair, headerSegments)
 
           // 发送 Header
-          await this.qqClient.sendMessage(String(pair.qqRoomId), headerMsg)
+          const headerReceipt = await this.qqClient.sendMessage(String(pair.qqRoomId), headerMsg)
+          // 头像头/文本头自己失败也算丢东西（媒体可能随后发成功），单独记一笔。
+          if (headerReceipt && headerReceipt.success === false)
+            failureNotified = await this.notifyFailure(pair, 'text', { unified, error: headerReceipt.error, tgId: tgMsg.id })
         }
 
         // 2. 发送媒体 (Audio, Image, Animation, Video)
         const mediaSegments = unified.content.filter(c =>
           ['audio', 'image', 'animation', 'video'].includes(String(c.type)),
         )
+        // 头像头是这条消息的第一个段：和图片/视频同一条气泡，reply 在没有文本气泡时也挂到这里。
+        const mediaMsgContent: any[] = headerImageSegment
+          ? [
+              ...(hasTextBubble ? [] : replySegment.map(r => ({ type: r.type, data: r.data }))),
+              headerImageSegment,
+              ...mediaSegments,
+            ]
+          : mediaSegments
         const mediaMsg: UnifiedMessage = {
           ...unified,
           chat: { ...unified.chat, id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
-          content: mediaSegments,
+          content: mediaMsgContent,
         }
 
         receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), mediaMsg)
@@ -496,12 +777,24 @@ export class TelegramMessageHandler {
             receipt = { success: false, messageId: '', error: (e as any)?.message ?? String(e) }
           }
           if (receipt && receipt.success === false)
-            await this.sendFailureHint(pair, unified, '[视频发送失败]')
+            failureNotified = await this.notifyFailure(pair, 'video', { unified, error: receipt.error, tgId: tgMsg.id })
+        }
+        else if (receipt && receipt.success === false) {
+          // 图片 / 动图 / 语音 / 贴纸被 QQ 拒：以前这里只有末尾一行 warn，用户看不到任何东西。
+          failureNotified = await this.notifyFailure(pair, this.inferFailureKind(unified), {
+            unified,
+            error: receipt.error,
+            tgId: tgMsg.id,
+          })
         }
       }
       else {
-        // 普通文本消息，保持原样
-        const headerText = showTGToQQNickname ? `${this.senderLabel(unified)}:\n` : ''
+        // 普通文本消息，保持原样；QQ_HEADER_IMAGE 打开时头像头就是第一个段，
+        // 不再额外塞一行「名字：」（否则同一条消息里会同时有图头和文字头）。
+        const headerImageSegment = showTGToQQNickname
+          ? await this.buildQQHeaderSegment(pair, unified)
+          : undefined
+        const headerText = showTGToQQNickname && !headerImageSegment ? `${this.senderLabel(unified)}:\n` : ''
         // Convert to NapCat segments first, then add reply
         const baseSegments = await messageConverter.toNapCat(unified, this.convertCtx)
 
@@ -509,6 +802,7 @@ export class TelegramMessageHandler {
 
         const segments = [
           ...replySegment.map(r => ({ type: r.type, data: r.data })),
+          ...(headerImageSegment ? [headerImageSegment] : []),
           { type: 'text', data: { text: headerText } },
           ...baseSegments,
         ]
@@ -530,11 +824,12 @@ export class TelegramMessageHandler {
             receipt = { success: false, messageId: '', error: (e as any)?.message ?? String(e) }
           }
           if (receipt && receipt.success === false)
-            await this.sendFailureHint(pair, unified, '[视频发送失败]')
+            failureNotified = await this.notifyFailure(pair, 'video', { unified, error: receipt.error, tgId: tgMsg.id })
         }
       }
 
-      if (receipt.success) {
+      if (receipt?.success) {
+        delivered = true
         const msgId = receipt.messageId || (receipt as any).data?.message_id || (receipt as any).id
         logger.info(`[Forward][TG->QQ] message ${tgMsg.id} -> QQ ${pair.qqRoomId} (seq: ${msgId})`)
         // 📊 记录成功 - 计算处理延迟
@@ -543,14 +838,24 @@ export class TelegramMessageHandler {
 
         await this.mapper.saveTgToQqMapping(unified, tgMsg, receipt, pair)
       }
-      else if (receipt.error) {
-        logger.warn(`TG message ${tgMsg.id} forwarded to QQ ${pair.qqRoomId} failed: ${receipt.error}`)
+      else if (receipt?.success === false && !failureNotified) {
+        // 兜底：任何分支走到这里都说明用户什么都没收到（文本 / 贴纸 / 未知内容都算）。
+        // 只有明确的 success:false 才算失败 —— 群里合并转发返回的是 NapCat 原始回执，
+        // 没有 success 字段，不能当成丢包去吓用户。
+        failureNotified = await this.notifyFailure(pair, this.inferFailureKind(unified), {
+          unified,
+          error: receipt.error,
+          tgId: tgMsg.id,
+        })
       }
     }
     catch (error) {
       // 📊 记录错误
       performanceMonitor.recordError()
       logger.error('Failed to forward TG message:', error)
+      // 抛异常同样等于「没送到」：已送达的不补提示，没送达的必须给回执（回执自身失败不再抛）。
+      if (!delivered)
+        await this.notifyFailure(pair, 'unknown', { error, tgId: tgMsg.id })
     }
   }
 }
