@@ -11,13 +11,18 @@ import { configureQQClient } from '../deps.js'
  */
 
 const debugLogs: any[][] = []
+const warnLogs: any[][] = []
 
 const silentLogger = {
   debug: (...args: any[]) => {
     debugLogs.push(args)
   },
   info: () => {},
-  warn: () => {},
+  // 空段守卫的日志已经从 debug 提到 warn：「转换后为空」是内容丢失，不是「没东西可发」，
+  // 必须带出原始内容类型，否则整条消息静默消失、日志里连线索都没有。
+  warn: (...args: any[]) => {
+    warnLogs.push(args)
+  },
   error: () => {},
   trace: () => {},
 }
@@ -73,6 +78,7 @@ describe('napCatAdapter 空段守卫', () => {
     segments = []
     sendCalls = []
     debugLogs.length = 0
+    warnLogs.length = 0
     adapter = new NapCatAdapter({ type: 'napcat', wsUrl: 'ws://127.0.0.1:1', reconnect: false } as any)
   })
 
@@ -84,7 +90,24 @@ describe('napCatAdapter 空段守卫', () => {
     expect(sendCalls).toHaveLength(0)
     expect(receipt.success).toBe(true)
     expect(receipt.messageId).toBe('')
-    expect(debugLogs.some(args => String(args[1]).includes('nothing to send'))).toBe(true)
+    expect(warnLogs.some(args => String(args[1]).includes('nothing to send'))).toBe(true)
+  })
+
+  // 「转换后为空」= 某类 media 在 fromTelegram 里没覆盖。守卫照旧不发、照旧 success:true
+  // （否则群里刷「消息发送失败」），但必须 warn 并带出**原始内容类型**，让漏掉的分支可定位。
+  it('转换后为空时 warn 带上原始内容类型，方便定位漏掉的 media 分支', async () => {
+    segments = [{ type: 'text', data: { text: ' ' } }]
+
+    const receipt = await adapter.sendMessage('100', {
+      chat: { type: 'group' },
+      content: [{ type: 'poll', data: {} }],
+    } as any)
+
+    expect(sendCalls).toHaveLength(0)
+    expect(receipt.success).toBe(true)
+    const guardLog = warnLogs.find(args => String(args[1]).includes('nothing to send'))
+    expect(guardLog).toBeDefined()
+    expect((guardLog as any[])[0]).toMatchObject({ chatId: '100', contentTypes: ['poll'] })
   })
 
   it('裸空数组同样跳过', async () => {

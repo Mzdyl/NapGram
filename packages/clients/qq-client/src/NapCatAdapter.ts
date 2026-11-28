@@ -130,6 +130,17 @@ function hasNothingToSend(segments: any): boolean {
 }
 
 /**
+ * 空段守卫的日志证据：这条 `UnifiedMessage` 原本带了哪些内容类型。
+ *
+ * 「转换后为空」时唯一的线索就是它 —— 段已经空了，原始类型只剩 content 里还能看到
+ * （例如 `['poll']`），据此能直接定位到 `fromTelegram` 里漏掉的 media 分支。
+ */
+function describeContentTypes(message: any): string[] {
+  const content = Array.isArray(message?.content) ? message.content : []
+  return content.map((item: any) => String(item?.type ?? 'unknown'))
+}
+
+/**
  * 把 `get_status` 的原始回包压成 {@link NapCatAccountStatus}。
  *
  * OneBot 11 规范只保证 `online` / `good` 两个布尔值；NapLink 直接把原始 JSON 交回来，
@@ -315,9 +326,20 @@ export class NapCatAdapter extends EventEmitter {
     // `[{ type: 'text', data: { text: '' } }]`；NapCat 的 `send_msg` 对空消息一律报错，
     // QQ 群里就冒一条 `❌ 消息发送失败`，改一次标题刷一次。入口已经按 mtcute 的 `isService`
     // 挡过一次，这里兜住任何别的调用方漏进来的空段。
-    // 返回 success: true —— 本来就没内容可发，不该走失败回执那条路。
+    //
+    // 这里的「空」有两种来源，必须分清：
+    //   1) service message —— 入口已按 `isService` 挡过，正常到不了；
+    //   2) **转换后为空** —— 某类 media 在 `fromTelegram` 里没有分支，`content` 直接是空数组。
+    //      这是内容丢失，不是「没东西可发」，所以必须 warn 并带出**原始类型**，否则整条消息
+    //      静默消失、日志里连线索都没有。
+    //
+    // 仍然返回 success: true —— 空消息不该触发「消息发送失败」回执刷屏；调用方
+    // （`TelegramMessageHandler`）据此**跳过消息映射**，不给撤回 / 编辑留下指向不存在消息的指针。
     if (hasNothingToSend(segments)) {
-      this.logger.debug?.({ chatId, segments }, 'Skip sending empty message: nothing to send')
+      this.logger.warn?.(
+        { chatId, contentTypes: describeContentTypes(message), segments },
+        'Skip sending empty message: nothing to send (converted content is empty — check media coverage)',
+      )
       return { messageId: '', timestamp: Date.now(), success: true }
     }
 
