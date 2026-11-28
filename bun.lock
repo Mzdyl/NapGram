@@ -401,6 +401,10 @@
     "packages/plugins/features/plugin-flags": {
       "name": "@napgram/plugin-flags",
       "version": "2.0.0",
+      "dependencies": {
+        "@napgram/db-kit": "workspace:*",
+        "@napgram/env-kit": "workspace:*",
+      },
       "devDependencies": {
         "@napgram/sdk": "workspace:*",
         "@typescript/native": "npm:typescript@7.1.0-dev.20261118.1",

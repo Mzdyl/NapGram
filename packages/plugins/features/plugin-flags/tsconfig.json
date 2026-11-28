@@ -15,6 +15,12 @@
     ],
     "references": [
         {
+            "path": "../../../core/db-kit"
+        },
+        {
+            "path": "../../../core/env-kit"
+        },
+        {
             "path": "../../../sdk"
         }
     ]

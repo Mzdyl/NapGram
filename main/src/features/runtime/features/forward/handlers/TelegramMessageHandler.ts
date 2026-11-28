@@ -6,6 +6,7 @@ import type { ReplyResolver } from '../services/ReplyResolver.js'
 import type { MediaGroupHandler } from './MediaGroupHandler.js'
 import { messageConverter } from '@napgram/message-kit'
 import flags from '../../../../../domain/constants/flags.js'
+import { recordFailure, summarizeUnifiedMessage } from '../../../../../shared/utils/failureLog.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { performanceMonitor } from '../../../capabilities/observability.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
@@ -476,6 +477,7 @@ export class TelegramMessageHandler {
   ): Promise<boolean> {
     const cause = classifySendFailure(detail.error)
     const errorText = TelegramMessageHandler.failureText(detail.error)
+    void recordFailure({ instanceId: this.instance?.id ?? pair?.instanceId, pairId: pair?.id, direction: 'tg2qq', code: cause, message: errorText, summary: summarizeUnifiedMessage(detail.unified) ?? `[${kind}]`, srcMsgId: detail.tgId })
     const key = `${pair?.id ?? pair?.qqRoomId}:${kind}:${cause ?? 'transient'}`
     const first = !this.warnedFailures.has(key)
     if (first)

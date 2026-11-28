@@ -15,7 +15,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "dev": "tsc -p tsconfig.json --watch"
+    "dev": "tsc -p tsconfig.json --watch",
+    "test": "bun test --isolate src/__tests__"
   },
   "keywords": [
     "napgram",
@@ -25,6 +26,10 @@
   ],
   "author": "NapLink",
   "license": "MIT",
+  "dependencies": {
+    "@napgram/db-kit": "workspace:*",
+    "@napgram/env-kit": "workspace:*"
+  },
   "devDependencies": {
     "@napgram/sdk": "workspace:*",
     "@typescript/native": "npm:typescript@7.1.0-dev.20261118.1",

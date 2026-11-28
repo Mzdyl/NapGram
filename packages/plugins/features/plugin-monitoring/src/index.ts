@@ -1,6 +1,6 @@
 import { definePlugin } from '@napgram/sdk';
 import type { PluginContext } from '@napgram/sdk';
-import { monitoringRoutes } from '@napgram/web-interfaces'
+import { failuresRoutes, monitoringRoutes } from '@napgram/web-interfaces'
 
 const plugin = definePlugin({
     id: 'monitoring',
@@ -14,6 +14,7 @@ const plugin = definePlugin({
 
         ctx.web.registerRoutes((app: any) => {
             monitoringRoutes(app)
+            failuresRoutes(app)
         })
     },
 })
