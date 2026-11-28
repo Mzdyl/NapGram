@@ -5,13 +5,30 @@ import { getLogger } from '../../../capabilities/logging.js'
 const logger = getLogger('StatusCommandHandler')
 
 /**
+ * 权限服务可用性诊断信息
+ */
+export interface PermissionServiceStatus {
+  available: boolean
+  reason?: string
+}
+
+/**
  * 状态命令处理器
  */
 export class StatusCommandHandler {
-  constructor(private readonly context: CommandContext) { }
+  constructor(
+    private readonly context: CommandContext,
+    private readonly permissionStatus?: () => PermissionServiceStatus,
+  ) { }
 
   async execute(msg: UnifiedMessage, _args: string[]): Promise<void> {
     const isOnline = await this.context.qqClient.isOnline()
+    const permissionStatus = this.permissionStatus?.()
+    const permissionLine = permissionStatus
+      ? (permissionStatus.available
+          ? '- 权限服务: 正常'
+          : `- 权限服务不可用: ${permissionStatus.reason ?? '插件权限服务未加载，管理员/版主命令已按 fail-closed 拒绝'}`)
+      : ''
     const personalMode = typeof (this.context.instance as any).getPersonalModeDiagnostics === 'function'
       ? (this.context.instance as any).getPersonalModeDiagnostics()
       : undefined
@@ -31,6 +48,7 @@ export class StatusCommandHandler {
 - QQ 号: ${this.context.qqClient.uin}
 - 昵称: ${this.context.qqClient.nickname}
 - 客户端类型: ${this.context.qqClient.clientType}
+${permissionLine}
 ${personalModeLines}
         `.trim()
 

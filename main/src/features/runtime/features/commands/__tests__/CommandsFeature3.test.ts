@@ -132,6 +132,47 @@ describe('commandsFeature private methods', () => {
     expect(res).toEqual({ allowed: true })
   })
 
+  it('fails closed for high-level commands when the permission plugin is missing', async () => {
+    const mockTgBot = { on: mock(), addNewMessageEventHandler: mock(), botInfo: { username: 'mybot' } } as any
+    const mockQqClient = { on: mock(), off: mock() } as any
+    const feature = new CommandsFeature({ id: 1, config: {} } as any, mockTgBot, mockQqClient)
+
+    ;(feature as any).permissionPlugin = undefined
+
+    // level 2（MODERATOR）非管理员：拒绝，不再 fail-open 放行
+    ;(feature as any).permissionChecker = { isAdmin: mock().mockReturnValue(false) }
+    let res = await (feature as any).checkPermission('qq:u:10001', { name: 'rm', permission: { level: 2 } })
+    expect(res.allowed).toBe(false)
+    expect(res.reason).toContain('fail-closed')
+
+    // 未声明等级的高等级命令同样拒绝
+    res = await (feature as any).checkPermission('qq:u:10001', { name: 'nick', permission: undefined, adminOnly: true })
+    expect(res.allowed).toBe(false)
+
+    // level 2 管理员：放行
+    ;(feature as any).permissionChecker = { isAdmin: mock().mockReturnValue(true) }
+    res = await (feature as any).checkPermission('tg:u:1', { name: 'rm', permission: { level: 2 } })
+    expect(res.allowed).toBe(true)
+
+    // level 3（USER）公开命令不受 fail-closed 影响
+    ;(feature as any).permissionChecker = { isAdmin: mock().mockReturnValue(false) }
+    res = await (feature as any).checkPermission('qq:u:10001', { name: 'help', permission: { level: 3 } })
+    expect(res.allowed).toBe(true)
+  })
+
+  it('reports the permission service as unavailable for /status', async () => {
+    const mockTgBot = { on: mock(), addNewMessageEventHandler: mock(), botInfo: { username: 'mybot' } } as any
+    const mockQqClient = { on: mock(), off: mock() } as any
+    const feature = new CommandsFeature({ id: 1, config: {} } as any, mockTgBot, mockQqClient)
+
+    ;(feature as any).permissionPlugin = undefined
+    expect(feature.getPermissionServiceStatus()).toMatchObject({ available: false })
+    expect(feature.getPermissionServiceStatus().reason).toContain('fail-closed')
+
+    ;(feature as any).permissionPlugin = { permissionService: { checkCommandPermission: mock() } }
+    expect(feature.getPermissionServiceStatus()).toEqual({ available: true })
+  })
+
   it('logAudit', async () => {
     const mockTgBot = { on: mock(), addNewMessageEventHandler: mock(), botInfo: { username: 'mybot' } } as any
     const mockQqClient = { on: mock(), off: mock() } as any

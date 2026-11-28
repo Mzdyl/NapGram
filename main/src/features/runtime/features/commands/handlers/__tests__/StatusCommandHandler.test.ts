@@ -191,6 +191,35 @@ describe('statusCommandHandler', () => {
       expect(callArg).toContain('手动绑定: 可用')
       expect(callArg).toContain('未配置 TG User session')
     })
+
+    it('exposes 权限服务不可用 when the permission plugin is missing', async () => {
+      const handlerWithStatus = new StatusCommandHandler(mockContext, () => ({
+        available: false,
+        reason: '插件权限服务未加载，管理员/版主命令已按 fail-closed 拒绝',
+      }))
+
+      await handlerWithStatus.execute(createMessage('/status'), [])
+
+      const callArg = mockContext.replyTG.mock.calls[0][1]
+      expect(callArg).toContain('权限服务不可用')
+      expect(callArg).toContain('fail-closed')
+    })
+
+    it('shows the permission service as available when the plugin is loaded', async () => {
+      const handlerWithStatus = new StatusCommandHandler(mockContext, () => ({ available: true }))
+
+      await handlerWithStatus.execute(createMessage('/status'), [])
+
+      const callArg = mockContext.replyTG.mock.calls[0][1]
+      expect(callArg).toContain('权限服务: 正常')
+    })
+
+    it('omits the permission line when no diagnostics provider is wired', async () => {
+      await handler.execute(createMessage('/status'), [])
+
+      const callArg = mockContext.replyTG.mock.calls[0][1]
+      expect(callArg).not.toContain('权限服务')
+    })
   })
 
   describe('different Client Types', () => {

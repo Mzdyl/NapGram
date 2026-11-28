@@ -895,6 +895,15 @@ export interface CommandConfig {
     /** 是否仅管理员可用 */
     adminOnly?: boolean;
 
+    /**
+     * 命令要求的权限等级：0=超级管理员 1=管理员 2=版主 3=普通用户 4=访客
+     * 未声明时按 3（普通用户）处理；权限服务不可用时 0~2 级命令按 fail-closed 拒绝
+     */
+    permission?: {
+        level?: number;
+        requireOwner?: boolean;
+    };
+
     /** 命令处理器 */
     handler: CommandHandler;
 }

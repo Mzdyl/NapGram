@@ -1,6 +1,6 @@
 import { and, eq } from 'drizzle-orm'
 import type { PluginLogger } from '@napgram/sdk'
-import { matchesAnyIdentity, type AdminIdentityValue } from '@napgram/env-kit'
+import { matchesAnyIdentity, normalizeUserIdentity, type AdminIdentityValue } from '@napgram/env-kit'
 import { userPermissions, commandPermissions, permissionAuditLogs } from '../database/schema.js'
 import { PermissionLevel } from '../types/index.js'
 import type { UserPermission, PermissionCheckResult } from '../types/index.js'
@@ -15,6 +15,19 @@ type InstanceLike = {
 }
 
 type InstanceResolver = (instanceId: number) => Promise<InstanceLike | null | undefined> | InstanceLike | null | undefined
+
+/**
+ * 给裸身份补上平台命名空间：qq:u:777 只落 QQ 侧，tg:u:777 只落 TG 侧，二者永不相等。
+ * 已带命名空间的值原样保留（显式声明优先）；0 / 空值归一化为空串后被忽略。
+ */
+function scopeIdentity(platform: 'qq' | 'tg', value: AdminIdentityValue): string {
+  const normalized = normalizeUserIdentity(value)
+  if (!normalized) {
+    return ''
+  }
+
+  return normalized.includes(':') ? normalized : `${platform}:u:${normalized}`
+}
 
 export interface PermissionDatabase {
   select(): any
@@ -435,8 +448,8 @@ export class PermissionService {
    */
   private isSystemOwner(userId: string): boolean {
     return matchesAnyIdentity(userId, [
-      this.options.systemOwners?.qq,
-      this.options.systemOwners?.tg,
+      scopeIdentity('qq', this.options.systemOwners?.qq),
+      scopeIdentity('tg', this.options.systemOwners?.tg),
     ])
   }
 
@@ -448,8 +461,8 @@ export class PermissionService {
     if (!instance) return false
 
     return matchesAnyIdentity(userId, [
-      instance.owner,
-      instance.ownerTgId,
+      scopeIdentity('tg', instance.owner),
+      scopeIdentity('tg', instance.ownerTgId),
     ])
   }
 
@@ -516,7 +529,7 @@ export class PermissionService {
   async isAdmin(userId: string, instanceId?: number): Promise<boolean> {
     if (instanceId !== undefined) {
       const instance = await this.instanceResolver?.(instanceId)
-      if (instance && matchesAnyIdentity(userId, [instance.owner, instance.ownerTgId])) {
+      if (instance && matchesAnyIdentity(userId, [scopeIdentity('tg', instance.owner), scopeIdentity('tg', instance.ownerTgId)])) {
         return true
       }
     }

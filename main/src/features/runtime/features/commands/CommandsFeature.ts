@@ -14,7 +14,8 @@ import { getLogger } from '../../capabilities/logging.js'
 import { hasQ2tgSkipMarker } from '../../utils/QqLoopbackMarker.js'
 import { buildWorkModePrompt, hasConfiguredWorkMode, isWorkModeCommand, parseWorkMode, WORK_MODE_LABELS } from '../../work-mode-gate.js'
 import { PersonalPairProvisioner } from '../forward/services/PersonalPairProvisioner.js'
-import { AddGroupPickerHandler } from './handlers/AddGroupPickerHandler.js'
+import { isPairInactive } from '../forward/services/PairLifecycleService.js'
+import { AddFriendPickerHandler, AddGroupPickerHandler } from './handlers/AddGroupPickerHandler.js'
 import type { AddGroupCallbackContext } from './handlers/AddGroupPickerHandler.js'
 import { BindCommandHandler } from './handlers/BindCommandHandler.js'
 import { CommandContext } from './handlers/CommandContext.js'
@@ -24,8 +25,14 @@ import { InfoCommandHandler } from './handlers/InfoCommandHandler.js'
 import { RecallCommandHandler } from './handlers/RecallCommandHandler.js'
 import { StatusCommandHandler } from './handlers/StatusCommandHandler.js'
 import { UnbindCommandHandler } from './handlers/UnbindCommandHandler.js'
+import { createCommandHandler } from './registry/CommandHandlerBinder.js'
+import type { CommandHandlerTargets } from './registry/CommandHandlerBinder.js'
+import { registerCatalogCommands, publishBotCommands } from './registry/CommandRegistrar.js'
+import { createGroupOnlyCommandGate, isFriendPairChat } from './registry/GroupOnlyCommands.js'
+import { loadPluginCommands as loadPluginCommandsFromRuntime, registerPluginCommand as registerPluginCommandInto } from './registry/PluginCommandLoader.js'
+import type { CommandCapablePluginContext, PluginCommandConfig, PluginCommandHooks } from './registry/PluginCommandLoader.js'
 import { CommandAccessChecker } from './services/CommandAccessChecker.js'
-import { ADD_GROUP_CALLBACK_PREFIX, emptyInlineKeyboardMarkup, toInlineKeyboardMarkup } from './services/AddGroupPicker.js'
+import { ADD_FRIEND_CALLBACK_PREFIX, ADD_GROUP_CALLBACK_PREFIX, emptyInlineKeyboardMarkup, toAddTargetOptions, toInlineKeyboardMarkup } from './services/AddGroupPicker.js'
 import { CommandRegistry } from './services/CommandRegistry.js'
 import { InteractiveStateManager } from './services/InteractiveStateManager.js'
 import { ThreadIdExtractor } from './services/ThreadIdExtractor.js'
@@ -33,45 +40,7 @@ import { addForwardPairWithChatType, findPairByQQWithChatType, findPairByTGWithC
 
 const logger = getLogger('CommandsFeature')
 
-/**
- * 确实只对 QQ 群有意义的插件命令 → 好友绑定下拦截时的具体理由。
- *
- * 每条都对照过 packages/plugins/features/* 的实现与 QQ 客户端接口
- * （packages/clients/qq-client/src/interface.ts）：命令最终必须调用
- * 「带 group_id」的群接口，或依赖群内角色/群名片这类只在群里存在的概念，
- * 因此 QQ 好友会话里没有对应能力。
- *
- * 已移出集合（好友可用的说明）：
- * - poke：QQ 客户端有私聊戳一戳 sendPoke(user_id) / sendFriendPoke(friend_poke)
- * - refresh：可改用好友资料 getFriendInfo / get_stranger_info 刷新会话信息
- * - refresh_all：本身只遍历群绑定（pair.qqChatType !== 'private'），与当前会话是不是好友无关
- * - like：sendLike(user_id) 对好友同样有效（本来就不在集合里）
- */
-export const QQ_GROUP_ONLY_PLUGIN_COMMANDS: ReadonlyMap<string, string> = new Map([
-  ['ban', '禁言走群成员接口 banUser(set_group_ban)，好友会话没有群成员可禁言'],
-  ['mute', 'mute 是 ban 的别名，同样走 banUser(set_group_ban)，好友会话没有群成员可禁言'],
-  ['unban', '解禁走群成员接口 unbanUser(set_group_ban 时长归零)，好友会话没有禁言状态可解'],
-  ['kick', '踢人走群成员接口 kickUser(set_group_kick)，好友会话没有可移除的群成员'],
-  ['card', '群名片是群内昵称，走 setGroupCard(set_group_card)，好友没有群名片这个字段'],
-  ['muteall', '全员禁言走 setGroupWholeBan(set_group_whole_ban)，好友会话没有「全员」概念'],
-  ['unmuteall', '关闭全员禁言同样走 setGroupWholeBan(set_group_whole_ban)，好友会话没有「全员」概念'],
-  ['admin', '群管理员身份走 setGroupAdmin(set_group_admin)，好友没有管理员角色'],
-  ['groupname', '改群名走 setGroupName(set_group_name)，好友会话没有群名称'],
-  ['title', '群头衔走 setGroupSpecialTitle(set_group_special_title)，好友没有群头衔'],
-  ['nick', '群名片是群内昵称，走 getGroupMemberInfo/setGroupCard(set_group_card)，好友没有群名片'],
-  ['honor', '群荣誉榜走 getGroupHonorInfo(get_group_honor_info)，好友会话没有荣誉榜单'],
-])
-
-/**
- * 生成「好友绑定下该命令不可用」的具体文案；命令不在群专用集合内时返回 null。
- * 文案必须带上命令名与真实原因，避免笼统的「群相关指令不可用」。
- */
-export function buildGroupOnlyCommandNotice(commandName: string): string | null {
-  const reason = QQ_GROUP_ONLY_PLUGIN_COMMANDS.get(String(commandName).toLowerCase())
-  if (!reason)
-    return null
-  return `❌ /${commandName} 只对 QQ 群生效，当前是好友绑定（${reason}）`
-}
+export { buildGroupOnlyCommandNotice, QQ_GROUP_ONLY_PLUGIN_COMMANDS } from './registry/GroupOnlyCommands.js'
 
 /**
  * 命令策略下始终放行的命令：恢复通道，避免 off/mention 配置误锁后无法自救。
@@ -125,19 +94,6 @@ interface PermissionPluginExports {
   permissionService: PermissionServiceLike
 }
 
-interface CommandCapablePluginContext {
-  logger?: unknown
-  getCommands: () => Map<string, {
-    name: string
-    aliases?: string[]
-    description?: string
-    usage?: string
-    permission?: Command['permission']
-    adminOnly?: boolean
-    handler: (event: unknown, args: string[]) => void | Promise<void>
-  }>
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null
     ? value as Record<string, unknown>
@@ -173,15 +129,6 @@ function resolvePermissionExports(entry: RuntimePluginHandle | undefined): Permi
   return toPermissionExports(entry.plugin?.exports)
 }
 
-function getCommandPluginContext(entry: RuntimePluginHandle): CommandCapablePluginContext | null {
-  const context = asRecord(entry.context)
-  if (!context || typeof context.getCommands !== 'function') {
-    return null
-  }
-
-  return context as unknown as CommandCapablePluginContext
-}
-
 /**
  * 命令处理功能
  * Phase 3: 统一的命令处理系统
@@ -203,6 +150,7 @@ export class CommandsFeature {
   private readonly infoHandler: InfoCommandHandler
   private personalPairProvisioner?: PersonalPairProvisioner
   private addGroupPicker?: AddGroupPickerHandler
+  private addFriendPicker?: AddFriendPickerHandler
   private callbackQuerySubscribed = false
 
   constructor(
@@ -226,7 +174,7 @@ export class CommandsFeature {
     )
 
     this.helpHandler = new HelpCommandHandler(this.commandContext)
-    this.statusHandler = new StatusCommandHandler(this.commandContext)
+    this.statusHandler = new StatusCommandHandler(this.commandContext, () => this.getPermissionServiceStatus())
     this.bindHandler = new BindCommandHandler(this.commandContext)
     this.unbindHandler = new UnbindCommandHandler(this.commandContext)
     this.recallHandler = new RecallCommandHandler(this.commandContext)
@@ -240,7 +188,7 @@ export class CommandsFeature {
 
     // 延迟加载权限插件，避免循环依赖
     this.initializePermissionPlugin().catch((err) => {
-      logger.debug('Permission plugin not available:', err)
+      logger.warn('Permission plugin not available, high-level commands will fail closed:', err)
     })
 
     this.setupListeners()
@@ -288,12 +236,30 @@ export class CommandsFeature {
       }
     }
     catch {
-      logger.debug('Plugin system not available, using fallback permission checker')
+      logger.warn('Plugin system not available, high-level commands will fail closed')
+    }
+  }
+
+  /**
+   * 权限服务可用性（供 /status 暴露 fail-closed 兜底状态）
+   */
+  getPermissionServiceStatus(): { available: boolean, reason?: string } {
+    if (this.permissionPlugin?.permissionService) {
+      return { available: true }
+    }
+
+    return {
+      available: false,
+      reason: '插件权限服务未加载，管理员/版主命令已按 fail-closed 拒绝',
     }
   }
 
   /**
    * 检查命令权限
+   *
+   * 权限插件不可用时按 **fail-closed** 处理：
+   * 只有 level ≥ 3（USER / GUEST）的公开命令放行，需要 ADMIN / MODERATOR 的命令
+   * 一律回落到本实例管理员判定（CommandAccessChecker），非管理员直接拒绝。
    */
   private async checkPermission(userId: string, command: Command): Promise<{ allowed: boolean, reason?: string }> {
     if (this.permissionPlugin?.permissionService) {
@@ -310,16 +276,20 @@ export class CommandsFeature {
         )
       }
       catch (error) {
-        logger.warn('Permission check failed, falling back to CommandAccessChecker:', error)
+        logger.warn('Permission check failed, falling back to fail-closed CommandAccessChecker:', error)
       }
     }
 
-    const fallbackLevel = command.permission?.level
-    if (command.adminOnly || (fallbackLevel !== undefined && fallbackLevel <= 1)) {
+    const fallbackLevel = command.permission?.level ?? (command.adminOnly ? 1 : 3)
+    if (command.adminOnly || fallbackLevel <= 2) {
       const isAdmin = this.permissionChecker.isAdmin(userId)
       return {
         allowed: isAdmin,
-        reason: isAdmin ? undefined : '此命令仅限管理员使用',
+        reason: isAdmin
+          ? undefined
+          : (command.adminOnly || fallbackLevel <= 1
+              ? '此命令仅限管理员使用'
+              : '权限服务不可用，该命令需要版主及以上权限，已按 fail-closed 拒绝'),
       }
     }
 
@@ -577,6 +547,61 @@ export class CommandsFeature {
   }
 
   /**
+   * /addgroup、/addfriend 两个选择器共用的依赖。
+   *
+   * 只有 `chatType`（group / private）与列表来源不同，其余（管理员判定、建群入口、
+   * 回复/编辑消息）完全一致 —— 这里统一按 chatType 生成，避免两套实现漂移。
+   */
+  private buildPickerCommonDeps(chatType: 'group' | 'private') {
+    return {
+      isAdmin: (userId: string) => this.permissionChecker.isAdmin(userId),
+      isPersonalMode: () => this.isPersonalMode(),
+      isBoundLocally: (qqId: string) => !isPairInactive(this.findLoadedPair(chatType, qqId)),
+      isStaleLocally: (qqId: string) => isPairInactive(this.findLoadedPair(chatType, qqId)),
+      findBoundPair: async (qqId: string) => {
+        const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
+        if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
+          return undefined
+        const pair = await findPairByQQWithChatType(forwardMap, this.instance.id, qqId, chatType)
+        // 失效配对（TG 群被删，flags 带 PAIR_INACTIVE）在语义上等于没绑定：
+        // 不把它当「已绑定」返回，点击才会落到 provisioner 的重新绑定流程。
+        if (!pair || isPairInactive(pair))
+          return undefined
+        return { tgChatId: pair.tgChatId }
+      },
+      getProvisioner: () => this.getPersonalPairProvisioner(),
+      sendPickerMessage: (
+        chatId: number | string | bigint,
+        text: string,
+        buttons: Parameters<typeof toInlineKeyboardMarkup>[0],
+        threadId?: bigint | number,
+      ) => this.sendTgPickerMessage(chatId, text, buttons, threadId),
+      replyText: async (msg: UnifiedMessage, text: string) => {
+        await this.replyWorkModeMessage(msg, text)
+      },
+      editPickerMessage: (
+        chatId: number | string | bigint,
+        messageId: number,
+        text: string,
+        buttons?: Parameters<typeof toInlineKeyboardMarkup>[0],
+      ) => this.editTgPickerMessage(chatId, messageId, text, buttons),
+    }
+  }
+
+  /** 内存 forwardMap 里的那条配对（含失效的），只用于 ✅/⚠️ 标记 */
+  private findLoadedPair(chatType: 'group' | 'private', qqId: string) {
+    const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
+    if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
+      return undefined
+    try {
+      return (forwardMap as any).findByQQ({ type: chatType, id: qqId }) as { flags?: number | null } | undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  /**
    * /addgroup 的群列表选择器（按钮 + 分页）。
    * 只在被用到时构建，避免给不使用个人模式的实例增加启动开销。
    */
@@ -585,8 +610,7 @@ export class CommandsFeature {
       return this.addGroupPicker
 
     this.addGroupPicker = new AddGroupPickerHandler({
-      isAdmin: userId => this.permissionChecker.isAdmin(userId),
-      isPersonalMode: () => this.isPersonalMode(),
+      ...this.buildPickerCommonDeps('group'),
       listGroups: async () => {
         const client = this.qqClient as any
         if (typeof client?.getGroupList !== 'function') {
@@ -596,28 +620,33 @@ export class CommandsFeature {
         const groups = await client.getGroupList()
         return Array.isArray(groups) ? groups : []
       },
-      isBoundLocally: (qqGroupId) => {
-        const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
-        if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
-          return false
-        return Boolean((forwardMap as any).findByQQ({ type: 'group', id: qqGroupId }))
-      },
-      findBoundPair: async (qqGroupId) => {
-        const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
-        if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
-          return undefined
-        const pair = await findPairByQQWithChatType(forwardMap, this.instance.id, qqGroupId, 'group')
-        return pair ? { tgChatId: pair.tgChatId } : undefined
-      },
-      getProvisioner: () => this.getPersonalPairProvisioner(),
-      sendPickerMessage: (chatId, text, buttons, threadId) => this.sendTgPickerMessage(chatId, text, buttons, threadId),
-      replyText: async (msg, text) => {
-        await this.replyWorkModeMessage(msg, text)
-      },
-      editPickerMessage: (chatId, messageId, text, buttons) => this.editTgPickerMessage(chatId, messageId, text, buttons),
     })
 
     return this.addGroupPicker
+  }
+
+  /**
+   * /addfriend 的好友列表选择器：与 /addgroup 同一套 nonce/TTL/分页/幂等实现，
+   * 差别只有 chatType='private' 与列表来源（`IQQClient.getFriendList()` → Sender[]）。
+   */
+  private getAddFriendPicker(): AddFriendPickerHandler {
+    if (this.addFriendPicker)
+      return this.addFriendPicker
+
+    this.addFriendPicker = new AddFriendPickerHandler({
+      ...this.buildPickerCommonDeps('private'),
+      listFriends: async () => {
+        const client = this.qqClient as any
+        if (typeof client?.getFriendList !== 'function') {
+          logger.warn('/addfriend: QQ 客户端没有 getFriendList，无法列出好友')
+          return []
+        }
+        const friends = await client.getFriendList()
+        return toAddTargetOptions(Array.isArray(friends) ? friends : [])
+      },
+    })
+
+    return this.addFriendPicker
   }
 
   /**
@@ -753,213 +782,41 @@ export class CommandsFeature {
   }
 
   /**
-   * 注册默认命令
+   * 注册默认命令：插件命令 + 内置命令表（registry/CommandCatalog.ts）
    */
   private async registerDefaultCommands() {
     await this.loadPluginCommands()
-
-    this.registerCommand({
-      name: 'start',
-      aliases: ['开始'],
-      description: '设置或查看工作模式',
-      usage: '/start <group|personal|public>',
-      permission: { level: 3 },
-      handler: (msg, args) => this.handleWorkModeCommand(msg, args),
-    })
-
-    this.registerCommand({
-      name: 'workmode',
-      aliases: ['工作模式'],
-      description: '设置或查看工作模式',
-      usage: '/workmode <group|personal|public>',
-      permission: { level: 1 },
-      handler: (msg, args) => this.handleWorkModeCommand(msg, args),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'help',
-      aliases: ['h', '帮助'],
-      description: '显示帮助信息',
-      permission: { level: 3 },
-      handler: (msg, args) => this.helpHandler.execute(msg, args),
-    })
-
-    this.registerCommand({
-      name: 'status',
-      aliases: ['状态'],
-      description: '显示机器人状态',
-      permission: { level: 3 },
-      handler: (msg, args) => this.statusHandler.execute(msg, args),
-    })
-
-    this.registerCommand({
-      name: 'bind',
-      aliases: ['绑定'],
-      description: '绑定指定 QQ 群到当前 TG 聊天',
-      usage: '/bind <qq_group_id> [thread_id]',
-      permission: { level: 1 },
-      handler: (msg, args) => this.bindHandler.execute(msg, args),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'bindgroup',
-      aliases: ['绑定群'],
-      description: '绑定指定 QQ 群到当前 TG 聊天',
-      usage: '/bindgroup <qq_group_id> [thread_id]',
-      permission: { level: 1 },
-      handler: (msg, args) => this.bindHandler.execute(msg, args, 'group'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'bindfriend',
-      aliases: ['绑定好友'],
-      description: '绑定指定 QQ 好友到当前 TG 聊天',
-      usage: '/bindfriend <qq_user_id> [thread_id]',
-      permission: { level: 1 },
-      handler: (msg, args) => this.bindHandler.execute(msg, args, 'private'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'addfriend',
-      aliases: ['添加好友'],
-      description: '为指定 QQ 好友创建 Telegram 群并绑定',
-      usage: '/addfriend <qq_user_id>',
-      permission: { level: 1 },
-      handler: (msg, args) => this.handleAddQQTargetCommand(msg, args, 'private'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'addgroup',
-      aliases: ['添加群'],
-      description: '为 QQ 群创建 Telegram 群并绑定（不带群号时列出可选群）',
-      usage: '/addgroup [qq_group_id]',
-      permission: { level: 1 },
-      handler: (msg, args) => this.handleAddQQTargetCommand(msg, args, 'group'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'unbind',
-      aliases: ['解绑'],
-      description: '解除当前 TG 聊天的绑定',
-      usage: '/unbind [group|friend] [qq_id]',
-      permission: { level: 1 },
-      handler: (msg, args) => this.unbindHandler.execute(msg, args),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'rm',
-      aliases: ['撤回', 'recall'],
-      description: '撤回消息',
-      usage: '/rm [count]',
-      permission: { level: 2 },
-      handler: (msg, args) => this.recallHandler.execute(msg, args),
-    })
-
-    this.registerCommand({
-      name: 'forwardoff',
-      description: '暂停双向转发',
-      permission: { level: 1 },
-      handler: (msg, args) => this.forwardControlHandler.execute(msg, args, 'forwardoff'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'forwardon',
-      description: '恢复双向转发',
-      permission: { level: 1 },
-      handler: (msg, args) => this.forwardControlHandler.execute(msg, args, 'forwardon'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'disable_qq_forward',
-      description: '停止 QQ → TG 的转发',
-      permission: { level: 1 },
-      handler: (msg, args) => this.forwardControlHandler.execute(msg, args, 'disable_qq_forward'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'enable_qq_forward',
-      description: '恢复 QQ → TG 的转发',
-      permission: { level: 1 },
-      handler: (msg, args) => this.forwardControlHandler.execute(msg, args, 'enable_qq_forward'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'disable_tg_forward',
-      description: '停止 TG → QQ 的转发',
-      permission: { level: 1 },
-      handler: (msg, args) => this.forwardControlHandler.execute(msg, args, 'disable_tg_forward'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'enable_tg_forward',
-      description: '恢复 TG → QQ 的转发',
-      permission: { level: 1 },
-      handler: (msg, args) => this.forwardControlHandler.execute(msg, args, 'enable_tg_forward'),
-      adminOnly: true,
-    })
-
-    this.registerCommand({
-      name: 'info',
-      aliases: ['信息'],
-      description: '查看本群或选定消息的详情',
-      permission: { level: 2 },
-      handler: (msg, args) => this.infoHandler.execute(msg, args),
-      adminOnly: true,
-    })
-
-    // QQ 交互命令由交互插件提供
-
-    logger.debug(`Registered ${this.registry.getUniqueCommandCount()} commands (${this.registry.getAll().size} including aliases)`)
-
-    void this.syncBotCommands()
+    this.registerBuiltinCommands()
   }
 
   /**
-   * Publish the command list to Telegram so the client menu shows the commands.
-   * Telegram never discovers them on its own, which left the menu empty or stale
-   * after every restart.
+   * 遍历命令表注册内置命令：命令定义是数据，handler 由 binding 解析
    */
-  private async syncBotCommands(): Promise<void> {
-    try {
-      const client = (this.tgBot as any)?.client
-      if (!client || typeof client.setMyCommands !== 'function')
-        return
-      if ((this.tgBot as any)?.me?.isBot !== true)
-        return
+  private registerBuiltinCommands(): void {
+    const targets = this.createCommandHandlerTargets()
+    registerCatalogCommands(
+      command => this.registerCommand(command),
+      binding => createCommandHandler(binding, targets),
+    )
 
-      const seen = new Set<string>()
-      const commands: any[] = []
-      for (const command of new Set(this.registry.getAll().values())) {
-        const name = String(command.name || '').toLowerCase().replace(/[^a-z0-9_]/g, '')
-        if (!name || name.length > 32 || seen.has(name))
-          continue
-        seen.add(name)
-        commands.push({
-          _: 'botCommand',
-          command: name,
-          description: String(command.description || command.name).slice(0, 256) || name,
-        })
-      }
-      if (commands.length === 0)
-        return
+    logger.debug(`Registered ${this.registry.getUniqueCommandCount()} commands (${this.registry.getAll().size} including aliases)`)
 
-      await client.setMyCommands({ commands })
-      logger.info({ count: commands.length }, 'Published bot commands to Telegram')
-    }
-    catch (error) {
-      logger.warn({ error }, 'Failed to publish bot commands to Telegram')
+    // 把命令表发布到 Telegram 菜单（实现见 registry/CommandRegistrar.ts）
+    void publishBotCommands(this.tgBot, this.registry)
+  }
+
+  /** 命令表里的 binding → 本类持有的 handler 实例 */
+  private createCommandHandlerTargets(): CommandHandlerTargets {
+    return {
+      workmode: (msg, args) => this.handleWorkModeCommand(msg, args),
+      help: (msg, args) => this.helpHandler.execute(msg, args),
+      status: (msg, args) => this.statusHandler.execute(msg, args),
+      info: (msg, args) => this.infoHandler.execute(msg, args),
+      unbind: (msg, args) => this.unbindHandler.execute(msg, args),
+      recall: (msg, args) => this.recallHandler.execute(msg, args),
+      bind: (msg, args, chatType) => this.bindHandler.execute(msg, args, chatType),
+      addQQTarget: (msg, args, chatType) => this.handleAddQQTargetCommand(msg, args, chatType),
+      forwardControl: (msg, args, action) => this.forwardControlHandler.execute(msg, args, action),
     }
   }
 
@@ -972,62 +829,11 @@ export class CommandsFeature {
   }
 
   /**
-   * 从插件系统加载命令
+   * 从插件系统加载命令（实现见 registry/PluginCommandLoader.ts）
    * @returns 已加载的命令名集合
    */
   private async loadPluginCommands(): Promise<Set<string>> {
-    const loadedCommands = new Set<string>()
-
-    try {
-      // 动态导入 plugin runtime（避免循环依赖，ESM 兼容）
-      const { getGlobalRuntime } = await import('@napgram/runtime-kit')
-      const runtime = getGlobalRuntime()
-
-      if (!runtime) {
-        logger.debug('Plugin runtime not initialized, skipping plugin command loading')
-        return loadedCommands
-      }
-
-      const report = runtime.getLastReport()
-      const loadedPlugins = report?.loadedPlugins || []
-
-      logger.debug(`Loading commands from ${loadedPlugins.length} plugins`)
-
-      for (const pluginInfo of loadedPlugins) {
-        try {
-          const context = getCommandPluginContext(pluginInfo)
-          if (!context) {
-            continue
-          }
-
-          const commands = context.getCommands()
-          logger.debug(`Plugin ${pluginInfo.id}: found ${commands.size} command(s)`)
-
-          for (const [, config] of commands) {
-            this.registerPluginCommand(config, context)
-
-            loadedCommands.add(config.name)
-            if (config.aliases) {
-              config.aliases.forEach((alias: string) => loadedCommands.add(alias))
-            }
-
-            logger.debug(`  ✓ Loaded command: /${config.name}${config.aliases ? ` (aliases: ${config.aliases.join(', ')})` : ''} from plugin ${pluginInfo.id}`)
-          }
-        }
-        catch (error) {
-          logger.warn(`Failed to load commands from plugin ${pluginInfo.id}:`, error)
-        }
-      }
-
-      if (loadedCommands.size > 0) {
-        logger.info(`✓ Loaded ${loadedCommands.size} command(s) from plugins`)
-      }
-    }
-    catch (error) {
-      logger.warn('Failed to load plugin commands:', error)
-    }
-
-    return loadedCommands
+    return await loadPluginCommandsFromRuntime(this.pluginCommandHooks())
   }
 
   /**
@@ -1035,59 +841,32 @@ export class CommandsFeature {
    * 群专用命令在好友绑定下会被拦在 handler 之前（见 blockGroupOnlyPluginCommand）。
    */
   private registerPluginCommand(
-    config: {
-      name: string
-      aliases?: string[]
-      description?: string
-      usage?: string
-      permission?: Command['permission']
-      adminOnly?: boolean
-      handler: (event: unknown, args: string[]) => void | Promise<void>
-    },
+    config: PluginCommandConfig,
     context: CommandCapablePluginContext,
   ) {
-    this.registerCommand({
-      name: config.name,
-      aliases: config.aliases,
-      description: config.description ?? config.name,
-      usage: config.usage,
-      permission: (config as any).permission,
-      adminOnly: config.adminOnly,
-      handler: async (msg, args) => {
-        if (await this.blockGroupOnlyPluginCommand(config.name, msg))
-          return
-
-        const event = this.convertToMessageEvent(msg, context.logger)
-        await config.handler(event, args)
-      },
-    })
+    registerPluginCommandInto(config, context, this.pluginCommandHooks())
   }
 
-  /**
-   * 好友绑定下拦截「只对群有意义」的插件命令，并给出带命令名与真实原因的提示。
-   * @returns true 表示已拦截并已回复，调用方应直接返回。
-   */
-  private async blockGroupOnlyPluginCommand(commandName: string, msg: UnifiedMessage): Promise<boolean> {
-    const notice = buildGroupOnlyCommandNotice(commandName)
-    if (!notice)
-      return false
-    if (!await this.isFriendPairCommand(msg))
-      return false
-
-    const threadId = this.commandContext.extractThreadId(msg, [])
-    await this.commandContext.replyTG(msg.chat.id, notice, threadId)
-    logger.debug(`[Commands] blocked group-only command /${commandName} in friend pair`)
-    return true
+  /** 插件命令注册用到的外部能力；事件转换与群专用拦截仍在 CommandsFeature 内部 */
+  private pluginCommandHooks(): PluginCommandHooks {
+    return {
+      register: command => this.registerCommand(command),
+      toMessageEvent: (msg, pluginLogger) => this.convertToMessageEvent(msg, pluginLogger),
+      shouldBlock: this.blockGroupOnlyPluginCommand,
+    }
   }
 
+  /** 好友绑定下的群专用命令门禁（名单与判定见 registry/GroupOnlyCommands.ts） */
+  private readonly blockGroupOnlyPluginCommand = createGroupOnlyCommandGate({
+    extractThreadId: msg => this.commandContext.extractThreadId(msg, []),
+    replyTG: (chatId, text, threadId) => this.commandContext.replyTG(chatId, text, threadId),
+    isFriendPair: msg => this.isFriendPairCommand(msg),
+    onBlocked: commandName => logger.debug(`[Commands] blocked group-only command /${commandName} in friend pair`),
+  })
+
+  /** 当前会话是不是「QQ 好友」绑定（判定实现见 registry/GroupOnlyCommands.ts） */
   private async isFriendPairCommand(msg: UnifiedMessage): Promise<boolean> {
-    if (msg.platform !== 'telegram')
-      return false
-
-    const forwardMap = this.instance.forwardPairs as ForwardMap
-    const threadId = this.commandContext.extractThreadId(msg, [])
-    const pair = await findPairByTGWithChatType(forwardMap, msg.chat.id, threadId, true)
-    return pair?.qqChatType === 'private'
+    return await isFriendPairChat(this.instance.forwardPairs as ForwardMap, msg, message => this.commandContext.extractThreadId(message, []))
   }
 
   /**

@@ -411,6 +411,8 @@ const plugin = definePlugin({
     ctx.command({
       name: 'refresh',
       description: '刷新当前会话的 QQ 侧资料 (群名/好友昵称、头像、群公告)',
+      // 会改写绑定会话的标题/头像/简介（群内可见），按管理操作收紧到版主级
+      permission: { level: 2 },
       handler: async (event: MessageEvent, _args: string[]) => {
         if (event.platform !== 'tg') {
           await event.reply('❌ 此命令仅在 Telegram 端使用')
