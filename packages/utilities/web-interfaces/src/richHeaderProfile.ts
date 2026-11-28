@@ -11,6 +11,8 @@
  * 该模块是纯函数 + 结构化接口，不引入 web 运行时依赖，便于单测。
  */
 
+import { TTLCache } from './web-cache.js'
+
 export type RichHeaderChatType = 'group' | 'private' | 'channel'
 
 /** 资料卡需要的最小 QQ 客户端能力（结构类型，避免依赖 @napgram/qq-client）。 */
@@ -86,24 +88,108 @@ function formatBirthday(strangerInfo: any): string {
 }
 
 /**
- * 读取资料卡所需的 QQ 资料。
+ * 每个 `(chatType, roomId, userId)` 的结果缓存 60 秒。
  *
- * - `private`：只调用 `get_stranger_info`（好友资料）与好友信息，**不调用群成员接口**；
- * - `group` / `channel`：保持原有行为（群成员信息 + 陌生人资料）。
+ * 为什么需要：资料卡是由**消息里的链接**触发的，Telegram 抓一次预览就会打一次
+ * `/richHeader/...`，实测每条 QQ→TG 消息会触发 2 次；每次都是 2 个 QQ RPC
+ * （`get_group_member_info` + `get_stranger_info`，失败还会退避重试 ×3），
+ * 单条转发被拖到 3.7 秒、NapCat 侧一次占用约 11 秒。
+ */
+const VIEW_TTL_MS = 60_000
+
+/** 成员资料 / 陌生人资料的 TTL：1 小时。群名片、等级这类字段本来就变得很慢。 */
+const PROFILE_TTL_MS = 3_600_000
+
+const viewCache = new TTLCache<string, Promise<RichHeaderView | null>>(VIEW_TTL_MS)
+const memberInfoCache = new TTLCache<string, any>(PROFILE_TTL_MS)
+const strangerInfoCache = new TTLCache<string, any>(PROFILE_TTL_MS)
+
+function richHeaderCacheKey(chatType: RichHeaderChatType, roomId: string, userId: string): string {
+  return `${chatType}:${roomId}:${userId}`
+}
+
+/** 测试 / 手动刷新用：清空三张缓存。 */
+export function clearRichHeaderCaches(): void {
+  viewCache.clear()
+  memberInfoCache.clear()
+  strangerInfoCache.clear()
+}
+
+/** 群成员资料：1 小时缓存。空结果（不是群成员）不进缓存，避免新成员进群后看不到资料。 */
+async function getCachedMemberInfo(client: RichHeaderProfileClient, roomId: string, userId: string): Promise<any> {
+  const key = `${roomId}:${userId}`
+  const cached = memberInfoCache.get(key)
+  if (cached !== undefined)
+    return cached
+
+  const info = await client.getGroupMemberInfo(roomId, userId)
+  if (info)
+    memberInfoCache.set(key, info)
+  return info
+}
+
+/** 陌生人资料：1 小时缓存，失败照旧降级成 `null`（与旧行为一致，只是不再每条消息问一次）。 */
+async function getCachedStrangerInfo(client: RichHeaderProfileClient, userId: string): Promise<any> {
+  const cached = strangerInfoCache.get(userId)
+  if (cached !== undefined)
+    return cached
+
+  try {
+    const info = await client.getUserInfo(userId)
+    if (info)
+      strangerInfoCache.set(userId, info)
+    return info
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * 读取资料卡所需的 QQ 资料（带缓存）。
  *
- * 调用失败直接抛出，由路由层回退到简单卡片；群成员信息为空时返回 `null`。
+ * 60 秒内同一 `(chatType, roomId, userId)` 直接复用上一次的结果（连 `null`
+ * 一起缓存：资料全缺的用户也不该被反复打 QQ RPC）；并发的重复请求共享同一个
+ * Promise，失败的那次不进缓存。
  */
 export async function loadRichHeaderView(
   client: RichHeaderProfileClient,
   input: RichHeaderProfileInput,
 ): Promise<RichHeaderView | null> {
   const chatType = normalizeRichHeaderChatType(input.chatType)
+  const key = richHeaderCacheKey(chatType, input.roomId, input.userId)
+
+  const cached = viewCache.get(key)
+  if (cached)
+    return cached
+
+  const pending = fetchRichHeaderView(client, input, chatType).catch((error) => {
+    viewCache.delete(key)
+    throw error
+  })
+  viewCache.set(key, pending)
+  return pending
+}
+
+/**
+ * 真正打 QQ RPC 的那一层（无缓存）。
+ *
+ * - `private`：只调用 `get_stranger_info`（好友资料）与好友信息，**不调用群成员接口**；
+ * - `group` / `channel`：保持原有行为（群成员信息 + 陌生人资料）。
+ *
+ * 调用失败直接抛出，由路由层回退到简单卡片；群成员信息为空时返回 `null`。
+ */
+async function fetchRichHeaderView(
+  client: RichHeaderProfileClient,
+  input: RichHeaderProfileInput,
+  chatType: RichHeaderChatType,
+): Promise<RichHeaderView | null> {
   const isPrivate = chatType === 'private'
   const { roomId, userId } = input
 
   let memberInfo: any = null
   if (!isPrivate) {
-    memberInfo = await client.getGroupMemberInfo(roomId, userId)
+    memberInfo = await getCachedMemberInfo(client, roomId, userId)
     if (!memberInfo) return null
   }
 
@@ -113,13 +199,7 @@ export async function loadRichHeaderView(
     friendInfo = await client.getFriendInfo(userId)
   }
 
-  let strangerInfo: any = null
-  try {
-    strangerInfo = await client.getUserInfo(userId)
-  }
-  catch {
-    strangerInfo = null
-  }
+  const strangerInfo = await getCachedStrangerInfo(client, userId)
 
   const displayName = pickText(
     memberInfo?.card,

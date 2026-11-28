@@ -36,10 +36,12 @@ mock.module('../../../capabilities/logging.js', () => ({
 const { db } = await import('@napgram/db-kit')
 const {
   addForwardPairWithChatType,
+  clearForwardPairByQQCache,
   findPairByQQWithChatType,
   findPairByTGWithChatType,
   formatQqChatTypeLabel,
   getForwardPairChatType,
+  invalidateForwardPairByQQCache,
   normalizeQqChatType,
   parseQqChatType,
   qqChatTypeFromMessage,
@@ -87,6 +89,7 @@ describe('forwardPairChatType', () => {
     mock.clearAllMocks()
     db.execute.mockReset()
     db.execute.mockResolvedValue(queryResult([], 1))
+    clearForwardPairByQQCache()
   })
 
   afterEach(() => {
@@ -177,6 +180,39 @@ describe('forwardPairChatType', () => {
 
     expect(pair).toBe(loaded)
     expect(pair?.qqChatType).toBe('private')
+  })
+
+  it('answers from the in-memory QQ map without touching the database', async () => {
+    const loaded = { id: 10, qqRoomId: BigInt(20002), qqChatType: 'group' } as any
+    const forwardMap = createForwardMap({
+      findByQQ: mock().mockReturnValue(loaded),
+    })
+
+    const pair = await findPairByQQWithChatType(forwardMap, 7, 20002, 'group')
+
+    expect(pair).toBe(loaded)
+    expect(db.execute).not.toHaveBeenCalled()
+  })
+
+  it('hits the database only on a map miss and then serves the backfilled entry', async () => {
+    const forwardMap = createForwardMap()
+    db.execute.mockResolvedValue(queryResult([createRawPair({ qqChatType: 'group' })]))
+
+    await findPairByQQWithChatType(forwardMap, 7, 20002, 'group')
+    await findPairByQQWithChatType(forwardMap, 7, 20002, 'group')
+
+    expect(db.execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('re-queries the database after the cache is invalidated (pairs disabled/rebound)', async () => {
+    const forwardMap = createForwardMap()
+    db.execute.mockResolvedValue(queryResult([createRawPair({ qqChatType: 'group' })]))
+
+    await findPairByQQWithChatType(forwardMap, 7, 20002, 'group')
+    invalidateForwardPairByQQCache(7, 20002, 'group')
+    await findPairByQQWithChatType(forwardMap, 7, 20002, 'group')
+
+    expect(db.execute).toHaveBeenCalledTimes(2)
   })
 
   it('falls back to loaded group mappings only for group lookups', async () => {

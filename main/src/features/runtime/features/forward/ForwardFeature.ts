@@ -3,6 +3,7 @@ import type { MessageContent, MessageSegment, UnifiedMessage } from '@napgram/me
 import type { ForwardMap, ForwardPairRecord, Instance, IQQClient, Telegram } from '../../runtime-types.js'
 import type { CommandsFeature } from '../commands/CommandsFeature.js'
 import type { MediaFeature } from '../MediaFeature.js'
+import { recordFailure } from '../../../../shared/utils/failureLog.js'
 import { bunEnv } from '../../../../shared/utils/runtime.js'
 import { messageConverter } from '@napgram/message-kit'
 import { telegramSend } from '../../../../shared/utils/index.js'
@@ -45,6 +46,16 @@ const NO_PAIR_REACTION_EMOJI = '❌'
 /** QQ→TG 发送失败的 QQ 侧回执窗口：TG 侧整段不可用时，5 分钟只提示一次。 */
 const TG_SEND_FAIL_HINT_WINDOW_MS = 5 * 60 * 1000
 
+/**
+ * `tgBot.getChat` 结果缓存：TTL 10 分钟，LRU 上限 256 个 chat。
+ *
+ * mtcute 的 `getChat` **不走本地缓存**，每次都是一次 RPC；QQ→TG 每条消息都要
+ * 先拿到 chat 才能 `sendMessage`，插件回调（reply / send / recall）还会为同一个
+ * chat 各调一次。chat 的 id/标题在 10 分钟内不影响发送结果，缓存住即可。
+ */
+const TG_CHAT_CACHE_TTL_MS = 10 * 60 * 1000
+const TG_CHAT_CACHE_MAX_ENTRIES = 256
+
 interface TelegramSendQueueState {
   chain: Promise<void>
   nextAvailableAt: number
@@ -75,6 +86,8 @@ export class ForwardFeature {
   private readonly tgSendFailureHintedAt = new Map<string, number>()
   /** QQ→TG 已经 warn 过的「pair + 错误码」组合。 */
   private readonly warnedTgSendFailures = new Set<string>()
+  /** chatId → `getChat` 结果（10 分钟 TTL，LRU 上限 256）。 */
+  private readonly tgChatCache = new Map<string, { chat: any, expiresAt: number }>()
   private telegramSendQueue: TelegramSendQueueState = {
     chain: Promise.resolve(),
     nextAvailableAt: 0,
@@ -289,6 +302,7 @@ export class ForwardFeature {
       ? error
       : String((error as any)?.message ?? (error as any)?.error ?? error ?? '')
     const pairKey = String(pair?.id ?? pair?.qqRoomId ?? 'unknown')
+    void recordFailure({ instanceId: this.instance?.id ?? pair?.instanceId, pairId: pair?.id, direction: 'qq2tg', code: cause, message: errorText, summary: errorText })
 
     let degraded = false
     if (cause && this.pairLifecycle) {
@@ -704,6 +718,35 @@ export class ForwardFeature {
       .join('')
   }
 
+  /**
+   * 带缓存的 `getChat`：10 分钟 TTL + LRU 上限 256（命中即重排，超限淘汰最久未用的 key）。
+   *
+   * 失败不进缓存，调用方照旧按原逻辑处理异常（比如回执退化 / 记错误）。
+   */
+  private async getCachedTgChat(chatId: string | number | bigint): Promise<any> {
+    const key = String(chatId)
+    const now = Date.now()
+    const hit = this.tgChatCache.get(key)
+    if (hit && hit.expiresAt > now) {
+      // LRU：命中后移到队尾，淘汰时先丢最久未用的
+      this.tgChatCache.delete(key)
+      this.tgChatCache.set(key, hit)
+      return hit.chat
+    }
+    if (hit)
+      this.tgChatCache.delete(key)
+
+    const chat = await this.tgBot.getChat(chatId as any)
+    this.tgChatCache.set(key, { chat, expiresAt: now + TG_CHAT_CACHE_TTL_MS })
+    while (this.tgChatCache.size > TG_CHAT_CACHE_MAX_ENTRIES) {
+      const oldest = this.tgChatCache.keys().next()
+      if (oldest.done)
+        break
+      this.tgChatCache.delete(oldest.value)
+    }
+    return chat
+  }
+
   private async publishTgPluginEvent(
     tgMsg: Message,
     pair: ForwardPairRecord,
@@ -736,7 +779,7 @@ export class ForwardFeature {
         },
         raw: tgMsg,
         reply: async (content) => {
-          const chat = await this.tgBot.getChat(telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any)
+          const chat = await this.getCachedTgChat(telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any)
           const replyText = this.contentToText(content)
           const params: any = {}
           const replyTo = telegramSend.normalizeTelegramMessageId(tgMsg.id)
@@ -746,7 +789,7 @@ export class ForwardFeature {
           return { messageId: `tg:${String(tgMsg.chat.id)}:${String((sent as any)?.id ?? '')}`, timestamp: Date.now() }
         },
         send: async (content) => {
-          const chat = await this.tgBot.getChat(telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any)
+          const chat = await this.getCachedTgChat(telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any)
           const sendText = this.contentToText(content)
           const params: any = {}
           const replyTo = telegramSend.normalizeTelegramMessageId(threadId)
@@ -756,7 +799,7 @@ export class ForwardFeature {
           return { messageId: `tg:${String(tgMsg.chat.id)}:${String((sent as any)?.id ?? '')}`, timestamp: Date.now() }
         },
         recall: async () => {
-          const chat = await this.tgBot.getChat(telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any)
+          const chat = await this.getCachedTgChat(telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any)
           const messageId = telegramSend.normalizeTelegramMessageId(tgMsg.id)
           if (!messageId)
             return
@@ -953,7 +996,8 @@ export class ForwardFeature {
       await MessageUtils.populateAtDisplayNames(msg, this.qqClient)
 
       const tgChatId = Number(pair.tgChatId)
-      const chat = await this.instance.tgBot.getChat(tgChatId)
+      // 每条 QQ 消息都要拿 chat 才能发：走 10 分钟缓存，别每条消息一次 RPC。
+      const chat = await this.getCachedTgChat(tgChatId)
 
       // 处理回复 - 使用 ReplyResolver
       const replyToMsgId = await this.replyResolver.resolveQQReply(

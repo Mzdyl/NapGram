@@ -72,6 +72,8 @@ mock.module('../../../../../shared/utils/index.js', () => ({
   },
 }))
 
+const { findPairByQQWithChatType } = await import('../../../commands/utils/ForwardPairChatType.js')
+
 const {
   PairLifecycleService,
   PAIR_INACTIVE_FLAG,
@@ -180,6 +182,50 @@ beforeEach(() => {
 /* ---------- tests ---------- */
 
 describe('PairLifecycleService — TG side', () => {
+  it('clears the QQ lookup cache when a pair is marked inactive', async () => {
+    const selectRow = {
+      id: 11,
+      qqRoomId: '30003',
+      tgChatId: '-1002002',
+      tgThreadId: null,
+      instanceId: 7,
+      flags: 0,
+      apiKey: 'api-key',
+      ignoreRegex: null,
+      ignoreSenders: null,
+      forwardMode: null,
+      nicknameMode: null,
+      commandReplyMode: null,
+      commandReplyFilter: null,
+      commandReplyList: null,
+      commandPolicy: null,
+      qqChatType: 'group',
+      qqDisplayName: 'group',
+      tgProvisionedByUserSessionId: null,
+      autoCreated: false,
+    }
+    dbMocks.execute = mock(async (query: any) => {
+      dbMocks.executed.push(query)
+      const text = String(query?.__sql ?? '')
+      return text.includes('SELECT') ? [selectRow] : [{ id: 11 }]
+    })
+
+    const forwardMap = createForwardMap()
+    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot())
+    const selects = () => dbMocks.executed.filter((query: any) => String(query?.__sql ?? '').includes('SELECT')).length
+
+    await findPairByQQWithChatType(forwardMap as any, 7, 30003, 'group')
+    const afterFirstLookup = selects()
+    await findPairByQQWithChatType(forwardMap as any, 7, 30003, 'group')
+    expect(selects()).toBe(afterFirstLookup)
+
+    dbMocks.rows = [pairRow()]
+    await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
+
+    await findPairByQQWithChatType(forwardMap as any, 7, 30003, 'group')
+    expect(selects()).toBe(afterFirstLookup + 1)
+  })
+
   it('marks the pair instead of deleting it, and never touches Message', async () => {
     dbMocks.rows = [pairRow()]
     const forwardMap = createForwardMap()

@@ -4,6 +4,7 @@ import { telegramSend } from '../../../../../shared/utils/index.js'
 import { and, db, eq, or, schema, sql } from '../../../capabilities/db.js'
 import { getEventPublisher } from '../../../capabilities/events.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { invalidateForwardPairByQQCache } from '../../commands/utils/ForwardPairChatType.js'
 
 const logger = getLogger('PairLifecycle')
 
@@ -67,6 +68,7 @@ export interface PairDegradedTarget {
   flags?: number | null
   tgChatId?: bigint | number | string
   qqRoomId?: bigint | number | string
+  qqChatType?: string | null
 }
 
 export interface PairCleanupResult {
@@ -380,6 +382,11 @@ export class PairLifecycleService {
     }
 
     if (marked) {
+      invalidateForwardPairByQQCache(
+        this.instance.id,
+        (pair as PairDegradedTarget)?.qqRoomId,
+        (pair as PairDegradedTarget)?.qqChatType,
+      )
       logger.warn(
         {
           pairId,
@@ -577,6 +584,10 @@ export class PairLifecycleService {
       results.push({ pairId: row.id, side, cause, action: firstTime ? action : 'skipped' })
       if (!firstTime)
         continue
+
+      // 停用/删除之后必须把 QQ 反查缓存里那份旧记录清掉：否则内存快路径还在
+      // 拿着停用前的 pair 继续转发，"停用"对这条路径不生效。
+      invalidateForwardPairByQQCache(this.instance.id, row.qqRoomId, row.qqChatType)
 
       changed = true
       await this.afterCleanup(row, side, cause)

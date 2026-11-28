@@ -159,6 +159,88 @@ function findLoadedPairById(forwardMap: ForwardMap, pairId: number): ForwardPair
   return Array.isArray(all) ? all.find((pair: ForwardPairRecord) => pair.id === pairId) : undefined
 }
 
+/**
+ * QQ 反查（`findPairByQQWithChatType`）的回填缓存。
+ *
+ * 背景：这个函数以前**每次调用都先打一条 18 列的 SELECT**，而 QQ→TG 的每条消息
+ * 都要反查一次配对。`ForwardMap` 里本来就有 `byQQ`（键就是 `${type}:${roomId}`），
+ * 先查它；只有在内存表里查不到时才回 DB，并把结果回填到这里。
+ *
+ * - 键：`${instanceId}:${chatType}:${roomId}`
+ * - TTL：60 秒（配对改绑 / 停用由 `PairLifecycleService` 与绑定的写路径主动失效；
+ *   网页端改绑走的是那边的写路径，这里留一个短 TTL 兜底，避免把消息转到旧群）
+ * - 只缓存命中，不缓存"查不到"：新建的配对必须能立刻被查到。
+ */
+const PAIR_BY_QQ_TTL_MS = 60_000
+const PAIR_BY_QQ_MAX_ENTRIES = 512
+
+const pairByQQCache = new Map<string, { pair: TypedForwardPair, expiresAt: number }>()
+
+function pairByQQCacheKey(instanceId: number, chatType: QqChatType, qqRoomId: string | number | bigint): string {
+  return `${Number(instanceId)}:${chatType}:${qqRoomId}`
+}
+
+/**
+ * 失效某个 `(instanceId, chatType, roomId)` 的回填缓存。
+ *
+ * `flags` 变更 / 配对停用 / 改绑之后**必须**调用：缓存里躺着的是旧记录，
+ * 不清掉的话"停用配对"对反查这条快路径不生效。
+ */
+export function invalidateForwardPairByQQCache(
+  instanceId: number | string | bigint,
+  qqRoomId: string | number | bigint | null | undefined,
+  chatType: unknown = 'group',
+): void {
+  if (qqRoomId === null || qqRoomId === undefined)
+    return
+  pairByQQCache.delete(pairByQQCacheKey(Number(instanceId), normalizeQqChatType(chatType), qqRoomId))
+}
+
+/** 整表清空（删除配对 / 批量 reload 之后用）。 */
+export function clearForwardPairByQQCache(): void {
+  pairByQQCache.clear()
+}
+
+function findLoadedPairByQQ(
+  forwardMap: ForwardMap,
+  qqRoomId: string | number | bigint,
+  chatType: QqChatType,
+): TypedForwardPair | undefined {
+  try {
+    const rec = forwardMap.findByQQ({ type: chatType, id: qqRoomId })
+    if (!rec)
+      return undefined
+    // 旧库里的记录可能没有 qqChatType（归一化成 group）：私聊/频道请求不能吃它。
+    if (normalizeQqChatType((rec as any).qqChatType) !== chatType)
+      return undefined
+    return attachChatType(rec, chatType)
+  }
+  catch {
+    return undefined
+  }
+}
+
+function getCachedPairByQQ(key: string): TypedForwardPair | undefined {
+  const entry = pairByQQCache.get(key)
+  if (!entry)
+    return undefined
+  if (entry.expiresAt <= Date.now()) {
+    pairByQQCache.delete(key)
+    return undefined
+  }
+  return entry.pair
+}
+
+function setCachedPairByQQ(key: string, pair: TypedForwardPair): void {
+  pairByQQCache.set(key, { pair, expiresAt: Date.now() + PAIR_BY_QQ_TTL_MS })
+  while (pairByQQCache.size > PAIR_BY_QQ_MAX_ENTRIES) {
+    const oldest = pairByQQCache.keys().next()
+    if (oldest.done)
+      break
+    pairByQQCache.delete(oldest.value)
+  }
+}
+
 export function normalizeQqChatType(value: unknown): QqChatType {
   if (typeof value === 'string') {
     const normalized = value.trim().toLowerCase().replace(/[\s_-]/g, '')
@@ -227,11 +309,25 @@ export async function findPairByQQWithChatType(
   qqRoomId: string | number | bigint,
   chatType: QqChatType,
 ): Promise<TypedForwardPair | undefined> {
+  // 1) 内存表优先：`ForwardMap.byQQ` 的键就是 `${type}:${roomId}`，命中就不用碰数据库。
+  const fromMap = findLoadedPairByQQ(forwardMap, qqRoomId, chatType)
+  if (fromMap)
+    return fromMap
+
+  // 2) 回填缓存：内存表里没有、但最近已经从库里查出来的那一份。
+  const cacheKey = pairByQQCacheKey(instanceId, chatType, qqRoomId)
+  const cached = getCachedPairByQQ(cacheKey)
+  if (cached)
+    return cached
+
+  // 3) 只有上面都 miss 才真去查那条 18 列的 SELECT。
   try {
     const rawPair = await selectPairByQQ(instanceId, qqRoomId, chatType)
     if (rawPair) {
       const loadedPair = findLoadedPairById(forwardMap, rawPair.id)
-      return loadedPair ? attachChatType(loadedPair, rawPair.qqChatType) : rawPair
+      const resolved = loadedPair ? attachChatType(loadedPair, rawPair.qqChatType) : rawPair
+      setCachedPairByQQ(cacheKey, resolved)
+      return resolved
     }
   }
   catch (error) {
@@ -310,6 +406,8 @@ export async function addForwardPairWithChatType(
       `)
     }
 
+    // 改绑/插入会改动 tgChatId 与 qqChatType：反查缓存必须一起失效。
+    invalidateForwardPairByQQCache(instanceId, qqRoomId, chatType)
     await forwardMap.reload()
     const rec = await findPairByTGWithChatType(forwardMap, tgChatId, tgThreadId, false)
     if (!rec)
@@ -320,6 +418,7 @@ export async function addForwardPairWithChatType(
     if (isMissingPersonalModeColumn(error)) {
       if (chatType === 'group') {
         const rec = await forwardMap.add(qqRoomId, tgChatId, tgThreadId)
+        invalidateForwardPairByQQCache(instanceId, qqRoomId, 'group')
         return attachChatType(rec, 'group')
       }
       throw new Error('数据库尚未应用个人模式迁移，无法绑定 QQ 好友')
@@ -337,6 +436,8 @@ export async function removeForwardPairById(forwardMap: ForwardMap, pairId: numb
     RETURNING "id"
   `)
   await forwardMap.reload()
+  // 删除只知道 pairId，直接整表清：这个操作本来就不频繁。
+  clearForwardPairByQQCache()
   const rows = (Array.isArray(res) ? res : ((res as any)?.rows ?? [])) as unknown[]
   return rows.length > 0
 }

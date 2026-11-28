@@ -51,6 +51,7 @@ mock.module('../runtime-context.js', () => ({
 }))
 
 const registerRichHeader = (await import('../richHeader.js')).default
+const { clearRichHeaderCaches } = await import('../richHeaderProfile.js')
 
 async function requestHeader(userId = '789') {
   const app = Fastify()
@@ -68,6 +69,7 @@ describe('richHeader 聊天类型分流', () => {
     getGroupMemberInfo.mockResolvedValue(null)
     getFriendInfo.mockResolvedValue(null)
     getUserInfo.mockResolvedValue(null)
+    clearRichHeaderCaches()
     pairs = []
   })
 

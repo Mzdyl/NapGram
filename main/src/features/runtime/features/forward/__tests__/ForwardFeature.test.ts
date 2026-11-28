@@ -121,6 +121,8 @@ mock.module('../../commands/services/ThreadIdExtractor.js', () => ({
 mock.module('../../commands/utils/ForwardPairChatType.js', () => ({
   findPairByTGWithChatType: mock().mockResolvedValue(undefined),
   findPairByQQWithChatType: mock().mockResolvedValue(undefined),
+  // PairLifecycleService（被 ForwardFeature 装上）会导入这个失效钩子，mock 必须镜像真实导出
+  invalidateForwardPairByQQCache: mock(),
 }))
 
 mock.module('../handlers/MediaGroupHandler.js', () => ({
@@ -630,6 +632,26 @@ describe('forwardFeature', () => {
       await waitFor(() => {
         expect(performanceMonitorMocks.recordMessage).toHaveBeenCalled()
       })
+    })
+
+    it('caches the Telegram chat so two messages do not trigger two getChat RPCs', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+
+      qqClient.emit('message', createQqMessage({ id: 'chat-cache-1' }))
+      await waitFor(() => {
+        expect(performanceMonitorMocks.recordMessage).toHaveBeenCalledTimes(1)
+      })
+      qqClient.emit('message', createQqMessage({ id: 'chat-cache-2' }))
+      await waitFor(() => {
+        expect(performanceMonitorMocks.recordMessage).toHaveBeenCalledTimes(2)
+      }, 2000)
+
+      // 第二条消息复用同一个 chat 对象：不再多打一次 getChat RPC
+      expect(tgBot.getChat).toHaveBeenCalledTimes(1)
+      expect(feature.telegramSender.sendToTelegram).toHaveBeenCalledTimes(2)
     })
 
     it('records error on forwarding failure', async () => {
