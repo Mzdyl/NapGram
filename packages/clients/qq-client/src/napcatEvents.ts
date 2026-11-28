@@ -88,16 +88,61 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
     } as RecallEvent)
   })
 
+  // 可选第三参数补上 OneBot 原始字段：`sub_type` 区分主动/被邀请入群、主动退群/被踢，
+  // `operator_id` 是操作者。没有这两项时**不追加参数**，老监听器的调用形状完全不变。
+  const extractMemberMeta = (data: any) => {
+    const subType = typeof data?.sub_type === 'string' && data.sub_type ? data.sub_type : undefined
+    const operatorId = data?.operator_id !== undefined && data?.operator_id !== null && data.operator_id !== ''
+      ? String(data.operator_id)
+      : undefined
+    if (!subType && !operatorId)
+      return undefined
+    return { subType, operatorId }
+  }
+
   client.on('notice.group_increase', (data: any) => {
-    emit('group.increase', String(data.group_id), {
+    const args: any[] = [String(data.group_id), {
       id: String(data.user_id),
-      name: '',
-    })
+      name: typeof data?.nickname === 'string' ? data.nickname : '',
+    }]
+    const meta = extractMemberMeta(data)
+    if (meta)
+      args.push(meta)
+    emit('group.increase', ...args)
   })
 
   client.on('notice.group_decrease', (data: any) => {
-    emit('group.decrease', String(data.group_id), String(data.user_id))
+    const args: any[] = [String(data.group_id), String(data.user_id)]
+    const meta = extractMemberMeta(data)
+    if (meta)
+      args.push(meta)
+    emit('group.decrease', ...args)
   })
+
+  // QQ 群名变更：NapCat 上报 { notice_type: 'notify', sub_type: 'group_name', group_id, user_id, name_new }
+  client.on('notice.notify.group_name', (data: any) => {
+    emit('group.name', {
+      groupId: String(data.group_id),
+      name: String(data.name_new ?? data.group_name ?? data.name ?? ''),
+      oldName: typeof data?.name_old === 'string'
+        ? data.name_old
+        : (typeof data?.old_name === 'string' ? data.old_name : ''),
+      operatorId: data?.user_id !== undefined && data?.user_id !== null ? String(data.user_id) : undefined,
+      timestamp: typeof data?.time === 'number' ? data.time * 1000 : Date.now(),
+    })
+  })
+
+  // 群头像变更：NapCat ≤4.5.x 没有该事件，`set_group_portrait` 的变更不会上报。
+  // 订阅先留好，上游一旦开始发 `notify.group_avatar` / `notify.group_portrait` 就自动生效。
+  const emitGroupAvatar = (data: any) => {
+    emit('group.avatar', {
+      groupId: String(data.group_id),
+      operatorId: data?.user_id !== undefined && data?.user_id !== null ? String(data.user_id) : undefined,
+      timestamp: typeof data?.time === 'number' ? data.time * 1000 : Date.now(),
+    })
+  }
+  client.on('notice.notify.group_avatar', emitGroupAvatar)
+  client.on('notice.notify.group_portrait', emitGroupAvatar)
 
   client.on('notice.friend_add', (data: any) => {
     emit('friend.increase', {

@@ -89,7 +89,7 @@ export function bridgeQQEvents(
     })
   })
 
-  qqClient.on('group.increase', (groupId: string, member: any) => {
+  qqClient.on('group.increase', (groupId: string, member: any, meta?: any) => {
     if (instance && !instance.hasConfiguredWorkMode())
       return
     eventPublisher.publishNotice({
@@ -98,22 +98,49 @@ export function bridgeQQEvents(
       noticeType: 'group-member-increase',
       groupId: String(groupId),
       userId: String(member?.id ?? ''),
+      userName: String(member?.name ?? '') || undefined,
+      subType: typeof meta?.subType === 'string' ? meta.subType : undefined,
+      operatorId: meta?.operatorId ? String(meta.operatorId) : undefined,
       timestamp: Date.now(),
-      raw: { groupId, member },
+      raw: { groupId, member, meta },
     })
   })
 
-  qqClient.on('group.decrease', (groupId: string, uin: string) => {
+  qqClient.on('group.decrease', (groupId: string, uin: string, meta?: any) => {
     if (instance && !instance.hasConfiguredWorkMode())
       return
+    const leftId = String(uin ?? '')
+    const operatorId = meta?.operatorId ? String(meta.operatorId) : undefined
+    // sub_type 优先；老版本只上报 operator_id 时用它推断（操作者不是本人 ⇒ 被踢）
+    const subType = typeof meta?.subType === 'string' && meta.subType
+      ? meta.subType
+      : (operatorId && leftId && operatorId !== leftId ? 'kick' : 'leave')
     eventPublisher.publishNotice({
       instanceId,
       platform: 'qq',
       noticeType: 'group-member-decrease',
       groupId: String(groupId),
-      userId: String(uin),
+      userId: leftId,
+      subType,
+      operatorId,
       timestamp: Date.now(),
-      raw: { groupId, uin },
+      raw: { groupId, uin, meta },
+    })
+  })
+
+  // QQ 群名变更 → 插件事件总线（群标题同步由 GroupMetaSyncService 消费同一事件）
+  qqClient.on('group.name', (evt: any) => {
+    if (instance && !instance.hasConfiguredWorkMode())
+      return
+    eventPublisher.publishNotice({
+      instanceId,
+      platform: 'qq',
+      noticeType: 'group-name-change',
+      groupId: String(evt?.groupId ?? ''),
+      userName: typeof evt?.name === 'string' ? evt.name : undefined,
+      operatorId: evt?.operatorId ? String(evt.operatorId) : undefined,
+      timestamp: typeof evt?.timestamp === 'number' ? evt.timestamp : Date.now(),
+      raw: evt,
     })
   })
 

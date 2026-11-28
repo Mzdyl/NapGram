@@ -2,7 +2,9 @@ import type { ForwardMap, Instance, IQQClient } from '../../../runtime-types.js'
 import type { TypedForwardPair } from '../../commands/utils/ForwardPairChatType.js'
 import { db, sql } from '@napgram/db-kit'
 import { hashWithRuntime } from '@napgram/runtime-kit'
+import flags from '../../../../../domain/constants/flags.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { buildQqFriendTitle, buildQqGroupTitle, normalizeDisplayName } from './TgTitle.js'
 
 const logger = getLogger('PersonalSyncService')
 
@@ -32,6 +34,15 @@ async function fetchBuffer(url: string): Promise<Uint8Array> {
     throw new Error(`Fetch failed: ${res.status} ${res.statusText}`)
   const ab = await res.arrayBuffer()
   return new Uint8Array(ab)
+}
+
+/**
+ * pair 或 instance 任一侧置位 `NAME_LOCKED` 都视为锁定：整点轮询与
+ * `GroupMetaSyncService`（群名事件）都靠这个判定跳过改名。
+ */
+export function isNameLocked(pair: { flags?: number | null }, instance?: { flags?: number | null }): boolean {
+  const merged = Number(pair?.flags ?? 0) | Number(instance?.flags ?? 0)
+  return (merged & flags.NAME_LOCKED) !== 0
 }
 
 export class PersonalSyncService {
@@ -147,14 +158,14 @@ export class PersonalSyncService {
       try {
         const info = await this.qqClient.getFriendInfo(qqRoomId)
         if (info?.name) {
-          displayName = info.name.replace(/\s+/g, ' ').trim()
+          displayName = normalizeDisplayName(info.name)
         }
       }
       catch (err) {
         logger.debug({ err, qqRoomId }, 'Failed to get friend info from QQ')
       }
-      displayName = displayName || qqRoomId
-      expectedTitle = `QQ 好友 ${displayName}`.replace(/[<>]/g, '').slice(0, 120).trim()
+      // 标题格式的唯一来源是 TgTitle（群名变更事件用的是同一套）
+      expectedTitle = buildQqFriendTitle(displayName, qqRoomId)
       avatarUrl = buildQqFriendAvatarUrl(qqRoomId)
     }
     else {
@@ -162,19 +173,21 @@ export class PersonalSyncService {
       try {
         const info = await this.qqClient.getGroupInfo(qqRoomId)
         if (info?.name) {
-          displayName = info.name.replace(/\s+/g, ' ').trim()
+          displayName = normalizeDisplayName(info.name)
         }
       }
       catch (err) {
         logger.debug({ err, qqRoomId }, 'Failed to get group info from QQ')
       }
-      displayName = displayName || qqRoomId
-      expectedTitle = `QQ 群 ${displayName}`.replace(/[<>]/g, '').slice(0, 120).trim()
+      expectedTitle = buildQqGroupTitle(displayName, qqRoomId)
       avatarUrl = buildQqGroupAvatarUrl(qqRoomId)
     }
 
-    // 1. Sync title
-    if (tgChat.chat?.title !== expectedTitle) {
+    // 1. Sync title（NAME_LOCKED 置位表示用户手动锁定了群名，轮询不能覆盖）
+    if (isNameLocked(pair, this.instance)) {
+      logger.debug({ pairId: pair.id }, 'NAME_LOCKED set, keep current TG title')
+    }
+    else if (tgChat.chat?.title !== expectedTitle) {
       try {
         await tgChat.editTitle(expectedTitle)
         logger.info(`Updated TG title to: ${expectedTitle} for pair ${pair.id}`)

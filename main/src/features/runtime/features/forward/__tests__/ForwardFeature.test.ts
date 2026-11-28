@@ -177,6 +177,28 @@ mock.module('../services/PersonalSyncService.js', () => ({
     start = mock()
     stop = mock()
   },
+  getPersonalSyncService: mock(() => undefined),
+  isNameLocked: mock(() => false),
+}))
+
+mock.module('../services/GroupMemberNoticeService.js', () => ({
+  GroupMemberNoticeService: {
+    attach: mock(() => ({
+      stop: mock(),
+      handleMemberIncrease: mock().mockResolvedValue(0),
+      handleMemberDecrease: mock().mockResolvedValue(0),
+    })),
+  },
+}))
+
+mock.module('../services/GroupMetaSyncService.js', () => ({
+  GroupMetaSyncService: {
+    attach: mock(() => ({
+      stop: mock(),
+      handleGroupNameChange: mock().mockResolvedValue(0),
+      handleGroupAvatarChange: mock().mockResolvedValue(0),
+    })),
+  },
 }))
 
 mock.module('../services/ReplyResolver.js', () => ({
@@ -653,7 +675,111 @@ describe('forwardFeature', () => {
       const { tgBot } = buildFeature()
       const handler = getTgHandler(tgBot)
       await handler(createTgMessage())
-      expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('No QQ mapping'))
+      expect(loggerMocks.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: '-100400', droppedTotal: 1 }),
+        expect.stringContaining('no QQ pair'),
+      )
+    })
+
+    /* ---- 无配对不再静默丢弃 ---- */
+
+    function createHintTgBot(options: { sendFails?: boolean, reaction?: any } = {}) {
+      const sendMessage = options.sendFails
+        ? mock().mockRejectedValue(new Error('CHAT_WRITE_FORBIDDEN'))
+        : mock().mockResolvedValue({ id: 1 })
+      const tgBot = {
+        ...createTgBot(),
+        getChat: mock().mockResolvedValue({ sendMessage }),
+        ...(options.reaction ? { client: { sendReaction: options.reaction } } : {}),
+      } as any
+      return { tgBot, sendMessage }
+    }
+
+    it('warns with full context and sends a visible receipt when no pair is bound', async () => {
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      const { tgBot, sendMessage } = createHintTgBot()
+      const { tgBot: bot } = buildFeature(createInstance(), tgBot)
+      const handler = getTgHandler(bot)
+
+      await handler(createTgMessage({
+        id: 66127,
+        chat: { id: -1002658577865 },
+        sender: { id: 7, displayName: 'YG', username: 'yg' },
+      }))
+
+      // 1) 默认 LOG_LEVEL=info 下也能看见：warn + 定位字段
+      expect(loggerMocks.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: '-1002658577865',
+          msgId: '66127',
+          threadId: 'none',
+          senderId: '7',
+          senderName: 'YG',
+          allowFallback: true,
+          droppedTotal: 1,
+        }),
+        expect.stringContaining('no QQ pair'),
+      )
+      // 2) 发送者拿到回执
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+      expect(String(sendMessage.mock.calls[0][0])).toContain('未绑定 QQ 群')
+      // 3) 回执挂在原消息上，上下文不丢
+      expect(sendMessage.mock.calls[0][1]).toMatchObject({ replyTo: 66127 })
+    })
+
+    it('hints at most once per chat inside the 5-minute window, but keeps warning', async () => {
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      const { tgBot, sendMessage } = createHintTgBot()
+      const { tgBot: bot } = buildFeature(createInstance(), tgBot)
+      const handler = getTgHandler(bot)
+
+      await handler(createTgMessage({ id: 1 }))
+      await handler(createTgMessage({ id: 2 }))
+      await handler(createTgMessage({ id: 3 }))
+
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+      // 日志不跟着用户提示去重：三条丢弃都有记录（第三条带 droppedTotal: 3）
+      const warns = loggerMocks.warn.mock.calls.filter((call: any[]) => String(call[1]).includes('no QQ pair'))
+      expect(warns).toHaveLength(3)
+      expect(warns.at(-1)[0]).toMatchObject({ droppedTotal: 3 })
+    })
+
+    it('hints again once the 5-minute window has passed', async () => {
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      const { tgBot, sendMessage } = createHintTgBot()
+      const { tgBot: bot } = buildFeature(createInstance(), tgBot)
+      const handler = getTgHandler(bot)
+
+      const realNow = Date.now
+      try {
+        let now = realNow()
+        Date.now = () => now
+
+        await handler(createTgMessage({ id: 1 }))
+        await handler(createTgMessage({ id: 2 }))
+        expect(sendMessage).toHaveBeenCalledTimes(1)
+
+        now += (5 * 60 * 1000) + 1
+        await handler(createTgMessage({ id: 3 }))
+        expect(sendMessage).toHaveBeenCalledTimes(2)
+      }
+      finally {
+        Date.now = realNow
+      }
+    })
+
+    it('falls back to a reaction when the receipt cannot be replied', async () => {
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      const sendReaction = mock().mockResolvedValue(undefined)
+      const { tgBot } = createHintTgBot({ sendFails: true, reaction: sendReaction })
+      const { tgBot: bot } = buildFeature(createInstance(), tgBot)
+      const handler = getTgHandler(bot)
+
+      await handler(createTgMessage({ id: 55 }))
+
+      expect(sendReaction).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: -100400, messageId: 55, emoji: '❌' }),
+      )
     })
 
     it('skips command messages starting with /', async () => {

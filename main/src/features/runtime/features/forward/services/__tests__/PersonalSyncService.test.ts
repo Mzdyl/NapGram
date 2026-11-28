@@ -297,6 +297,30 @@ describe('personalSyncService', () => {
     expect(editTitleMock).toHaveBeenCalled()
   })
 
+  it('skips the title when NAME_LOCKED is set (user-locked name is never overwritten)', async () => {
+    const editTitleMock = mock()
+    const tgChat = { chat: { title: '我手动改的名字' }, editTitle: editTitleMock, setProfilePhoto: mock() }
+    const tgBot = { getChat: mock().mockResolvedValue(tgChat) }
+    const instance = { id: 7, workMode: 'personal', tgUserBot: { isOnline: true }, tgBot } as any
+    const forwardMap = {
+      getAll: mock().mockReturnValue([
+        {
+          id: 1,
+          instanceId: 7,
+          qqChatType: 'group',
+          autoCreated: true,
+          flags: 131072, // NAME_LOCKED
+          qqRoomId: BigInt(111),
+          tgChatId: BigInt(222),
+        },
+      ]),
+    } as any
+    const qqClient = { getGroupInfo: mock().mockResolvedValue({ name: 'QQ 侧的新群名' }) } as any
+    const service = new PersonalSyncService(instance, forwardMap, qqClient)
+    await service.syncAll()
+    expect(editTitleMock).not.toHaveBeenCalled()
+  })
+
   it('handles title sync error gracefully', async () => {
     const editTitleMock = mock().mockRejectedValue(new Error('no permission'))
     const setProfilePhotoMock = mock()

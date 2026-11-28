@@ -17,6 +17,30 @@ export interface FriendRequestEvent {
   timestamp: number
 }
 
+/** `group.increase` / `group.decrease` 归一化后补的 OneBot 原始字段。 */
+export interface GroupMemberEventMeta {
+  /** `increase`: approve|invite；`decrease`: leave|kick|kick_me */
+  subType?: string
+  /** 操作者 QQ（踢人 / 审批进群） */
+  operatorId?: string
+}
+
+/** QQ 群名变更（NapCat `notice.notify.group_name`）。 */
+export interface GroupNameChangeEvent {
+  groupId: string
+  name: string
+  oldName?: string
+  operatorId?: string
+  timestamp?: number
+}
+
+/** QQ 群头像变更（NapCat 尚未上报，保留给上游兼容）。 */
+export interface GroupAvatarChangeEvent {
+  groupId: string
+  operatorId?: string
+  timestamp?: number
+}
+
 export interface GroupRequestEvent {
   flag: string
   groupId: string
@@ -209,8 +233,10 @@ export interface IQQClient extends EventEmitter {
   & ((event: 'recall', listener: (event: RecallEvent) => void) => this)
   & ((event: 'friend.increase', listener: (friend: Sender) => void) => this)
   & ((event: 'friend.decrease', listener: (uin: string) => void) => this)
-  & ((event: 'group.increase', listener: (groupId: string, member: Sender) => void) => this)
-  & ((event: 'group.decrease', listener: (groupId: string, uin: string) => void) => this)
+  & ((event: 'group.increase', listener: (groupId: string, member: Sender, meta?: GroupMemberEventMeta) => void) => this)
+  & ((event: 'group.decrease', listener: (groupId: string, uin: string, meta?: GroupMemberEventMeta) => void) => this)
+  & ((event: 'group.name', listener: (event: GroupNameChangeEvent) => void) => this)
+  & ((event: 'group.avatar', listener: (event: GroupAvatarChangeEvent) => void) => this)
   & ((event: 'input.status', listener: (event: InputStatusEvent) => void) => this)
   & ((event: 'poke', listener: (chatId: string, operatorId: string, targetId: string) => void) => this)
   & ((event: 'error', listener: (error: Error) => void) => this)

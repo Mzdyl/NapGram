@@ -19,6 +19,8 @@ import { MediaGroupHandler } from './handlers/MediaGroupHandler.js'
 import { TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
 import { ForwardMediaPreparer } from './senders/MediaPreparer.js'
 import { TelegramSender } from './senders/TelegramSender.js'
+import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
+import { GroupMetaSyncService } from './services/GroupMetaSyncService.js'
 import { ForwardMapper } from './services/MessageMapper.js'
 import { PersonalPairProvisioner } from './services/PersonalPairProvisioner.js'
 import { PersonalSyncService } from './services/PersonalSyncService.js'
@@ -31,6 +33,15 @@ import { MessageUtils } from './utils/MessageUtils.js'
 const logger = getLogger('ForwardFeature')
 const DEFAULT_TG_SEND_INTERVAL_MS = 350
 const FLOOD_WAIT_BUFFER_MS = 2000
+
+/** 找不到配对时回给发送者的提示（TG 侧，一句就够；/bind 要管理员，所以写明）。 */
+const NO_PAIR_HINT_TEXT = '❌ 该会话未绑定 QQ 群，这条消息没有转发出去（管理员可用 /bind 绑定）'
+/** 同一 chat 的「未绑定」提示窗口，避免连续发言刷屏。 */
+const NO_PAIR_HINT_WINDOW_MS = 5 * 60 * 1000
+/** 去重表上限：话题群一天下来 chat 数量有限，超过就清一遍过期项。 */
+const NO_PAIR_HINT_MAX_ENTRIES = 200
+/** 回执发不出去时退化成 reaction，图省事也不吵人。 */
+const NO_PAIR_REACTION_EMOJI = '❌'
 
 interface TelegramSendQueueState {
   chain: Promise<void>
@@ -50,8 +61,14 @@ export class ForwardFeature {
   private mediaPreparer: ForwardMediaPreparer
   private personalPairProvisioner: PersonalPairProvisioner
   private personalSyncService: PersonalSyncService
+  private groupMemberNotice?: GroupMemberNoticeService
+  private groupMetaSync?: GroupMetaSyncService
   private pairLifecycle?: PairLifecycleService
   private processedMsgIds = new Set<string>()
+  /** 「找不到配对 → 丢包」的累计次数，随每条 warn 一起打出去当指标。 */
+  private tgNoPairDrops = 0
+  /** chatId → 上次提示时间（5 分钟窗口）。 */
+  private readonly noPairHintedAt = new Map<string, number>()
   private telegramSendQueue: TelegramSendQueueState = {
     chain: Promise.resolve(),
     nextAvailableAt: 0,
@@ -86,14 +103,38 @@ export class ForwardFeature {
 
     const threadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any).raw || tgMsg)
 
+    // fallback 的语义：只有「这条消息带话题（topic）」时才禁用 chat 级兜底，
+    // 否则话题消息会落进绑在 general 上的那个配对里；普通群里的普通回复
+    // （replyTo.replyToMsgId 不算话题，见 telegramMessage.getTelegramThreadId）不禁用。
+    const allowTgPairFallback = !threadId
+
     const pair = await findPairByTGWithChatType(
       this.forwardMap,
       BigInt(tgMsg.chat.id),
       threadId,
-      !threadId, // 如果有 threadId，禁用 fallback，避免落到 general
+      allowTgPairFallback,
     )
     if (!pair) {
-      logger.debug(`No QQ mapping for TG chat ${tgMsg.chat.id} thread ${threadId || 'none'}`)
+      // 以前这里是 debug：默认 LOG_LEVEL=info 时，TG 用户以为发了、其实在
+      // 「找不到配对」这一行就没了，服务端一个字都没有。改成 warn，并带上
+      // 定位所需的全部字段 + 进程内累计次数。
+      this.tgNoPairDrops += 1
+      const sender: any = tgMsg.sender ?? {}
+      logger.warn(
+        {
+          chatId: String(tgMsg.chat.id),
+          threadId: threadId ? threadId.toString() : 'none',
+          msgId: String(tgMsg.id),
+          isEdit,
+          senderId: sender.id !== undefined ? String(sender.id) : undefined,
+          senderName: sender.displayName ?? sender.username ?? undefined,
+          allowFallback: allowTgPairFallback,
+          droppedTotal: this.tgNoPairDrops,
+        },
+        `[Forward][TG->QQ] no QQ pair for TG chat ${tgMsg.chat.id} (thread ${threadId ? threadId.toString() : 'none'}), message dropped`,
+      )
+      // 静默丢包的另一半：发送者得看得见。同一个 chat 5 分钟内只提示一次。
+      await this.notifyNoPairBinding(tgMsg, threadId)
       return
     }
 
@@ -149,6 +190,85 @@ export class ForwardFeature {
     await this.tgMessageHandler.handleTGMessage(tgMsg, pair, unified)
   }
 
+  /**
+   * 去重闸门：同一个 chat 5 分钟内只提示一次。
+   * 记在 `noPairHintedAt` 里的是「成功提示」的时间 —— 提示本身发不出去时
+   * 不占用窗口，下一条还有机会让用户知道（失败路径自己会 debug，不刷 warn）。
+   */
+  private shouldHintNoPair(chatKey: string, now = Date.now()): boolean {
+    const last = this.noPairHintedAt.get(chatKey)
+    if (last !== undefined && now - last < NO_PAIR_HINT_WINDOW_MS)
+      return false
+
+    if (this.noPairHintedAt.size >= NO_PAIR_HINT_MAX_ENTRIES) {
+      // 先清过期项；还满就按插入顺序丢最旧的，保证这张表永远有界。
+      for (const [key, at] of this.noPairHintedAt) {
+        if (now - at >= NO_PAIR_HINT_WINDOW_MS)
+          this.noPairHintedAt.delete(key)
+      }
+      while (this.noPairHintedAt.size >= NO_PAIR_HINT_MAX_ENTRIES) {
+        const oldest = this.noPairHintedAt.keys().next()
+        if (oldest.done)
+          break
+        this.noPairHintedAt.delete(oldest.value)
+      }
+    }
+    return true
+  }
+
+  /**
+   * 「这条没转发出去」的可见回执（TG 侧）。
+   *
+   * 先回一句短提示（带话题 + 回复原文，位置最清楚）；回复失败（比如禁言/频道
+   * 只允许管理员发言）再退化成对原消息的 ❌ reaction —— 至少能让人看出没发出去。
+   * 全程吞异常：回执失败绝不能反过来打断转发主流程。
+   */
+  private async notifyNoPairBinding(tgMsg: Message, threadId?: bigint): Promise<void> {
+    const chatKey = String(tgMsg.chat.id)
+    if (!this.shouldHintNoPair(chatKey)) {
+      logger.debug({ chatId: chatKey, threadId: threadId ? threadId.toString() : 'none' }, '[Forward][TG->QQ] no-pair hint already sent within 5min')
+      return
+    }
+
+    const chatId = telegramSend.normalizeTelegramChatId(tgMsg.chat.id) as any
+    const replyTo = telegramSend.normalizeTelegramMessageId(tgMsg.id)
+    let delivered = false
+
+    try {
+      const chat = await this.tgBot.getChat(chatId)
+      const params: any = { linkPreview: { disable: true } }
+      if (replyTo)
+        params.replyTo = replyTo
+      if (threadId)
+        params.threadId = Number(threadId)
+      await chat.sendMessage(NO_PAIR_HINT_TEXT, params)
+      delivered = true
+    }
+    catch (error) {
+      logger.warn({ error, chatId: chatKey }, '[Forward][TG->QQ] failed to reply the no-pair hint, trying a reaction')
+    }
+
+    if (!delivered) {
+      const client: any = (this.tgBot as any)?.client
+      if (client && typeof client.sendReaction === 'function' && replyTo) {
+        try {
+          await client.sendReaction({ chatId, messageId: replyTo, emoji: NO_PAIR_REACTION_EMOJI })
+          delivered = true
+        }
+        catch (error) {
+          logger.debug({ error, chatId: chatKey }, '[Forward][TG->QQ] no-pair reaction fallback failed')
+        }
+      }
+    }
+
+    if (delivered) {
+      this.noPairHintedAt.set(chatKey, Date.now())
+      return
+    }
+
+    logger.warn({ chatId: chatKey, msgId: String(tgMsg.id) }, '[Forward][TG->QQ] could not tell the sender that no QQ pair exists')
+  }
+
   constructor(
     private readonly instance: Instance,
     private readonly tgBot: Telegram,
@@ -169,6 +289,9 @@ export class ForwardFeature {
     this.personalSyncService = new PersonalSyncService(instance, this.forwardMap, this.qqClient)
     this.personalSyncService.start()
     this.pairLifecycle = PairLifecycleService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
+    // 群成员入群/退群播报 + 群名/群头像变更同步：事件驱动，自己订阅、自己退订
+    this.groupMemberNotice = GroupMemberNoticeService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
+    this.groupMetaSync = GroupMetaSyncService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
     // Backfill the Telegram folder for pairs that already exist; provisioning
     // only covers chats created from now on. The userbot usually finishes
     // logging in after this constructor runs, so retry a few times instead of
@@ -205,6 +328,8 @@ export class ForwardFeature {
       pair => this.getNicknameMode(pair),
       undefined,
       this.instance,
+      // 不可重试的发送失败（CHANNEL_PRIVATE 等）要落到 ForwardPair.flags 上
+      this.pairLifecycle,
     )
     this.setupListeners()
     logger.info('ForwardFeature ✓ 初始化完成')
@@ -762,15 +887,25 @@ export class ForwardFeature {
         pair.qqChatType === 'private' ? 'private' : pair.qqChatType === 'channel' ? 'channel' : 'group',
       )
 
-      const sentMsg = await this.enqueueTelegramSend(() =>
-        this.telegramSender.sendToTelegram(
-          chat,
-          msg,
-          pair,
-          replyToMsgId ? Number(replyToMsgId) : undefined,
-          this.getNicknameMode(pair),
-        ),
-      )
+      let sentMsg: any
+      try {
+        sentMsg = await this.enqueueTelegramSend(() =>
+          this.telegramSender.sendToTelegram(
+            chat,
+            msg,
+            pair,
+            replyToMsgId ? Number(replyToMsgId) : undefined,
+            this.getNicknameMode(pair),
+          ),
+        )
+      }
+      catch (error) {
+        // QQ→TG 的丢包就发生在这里：CHANNEL_PRIVATE / CHAT_WRITE_FORBIDDEN 是
+        // TG 侧不可达，TelegramSender 只会降级媒体，配对和用户提示没人管 ——
+        // 11-28 那 50 条 CHANNEL_PRIVATE 就是这么来的。
+        await this.notifyTgSendFailure(pair, error)
+        throw error // 外层 catch 继续记指标 / error 日志，行为不变
+      }
 
       if (sentMsg) {
         await this.mapper.saveMessage(msg, sentMsg, pair.instanceId, pair.qqRoomId, BigInt(tgChatId))
@@ -1061,6 +1196,8 @@ export class ForwardFeature {
 
   destroy() {
     this.personalSyncService?.stop()
+    this.groupMemberNotice?.stop()
+    this.groupMetaSync?.stop()
     this.pairLifecycle?.stop()
     this.mediaGroupHandler.destroy()
     this.qqClient.off('message', this.handleQQMessage)
