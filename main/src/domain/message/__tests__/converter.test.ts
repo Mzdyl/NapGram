@@ -242,7 +242,9 @@ describe('messageConverter', () => {
       })
 
       expect(stickerResult[0].data.sub_type).toBe(7)
-      expect(gifResult[0].data.sub_type).toBe(7)
+      // gif must stay a normal picture (sub_type 0): 7 marks a "sticker" and QQ
+      // renders those from the first frame, which kills the animation.
+      expect(gifResult[0].data.sub_type).toBe(0)
     })
   })
 })

@@ -700,6 +700,70 @@ describe('messageConverter', () => {
     ])
   })
 
+  // R11: gif 必须是 sub_type 0（正常图片）。QQ 的 picSubType 里 0=正常图片 / 1=表情包 /
+  // 7=贴图，没有任何一个代表「动图」；动图身份由 NapCat 依据 .gif 扩展名给出的
+  // picType=NEWPIC_GIF(2000) 承载。打 7 会把动图塞进「贴图」渲染桶 → QQ 渲染静态首帧。
+  it('sends gif images as plain image (sub_type 0), not sticker (7)', async () => {
+    const converter = new MessageConverter()
+
+    const result = await converter.toNapCat(buildUnified([
+      { type: 'image', data: { url: 'https://example.com/a.gif', isGif: true, mimeType: 'image/gif' } },
+    ]))
+
+    expect(result).toEqual([
+      { type: 'image', data: { file: 'https://example.com/a.gif', sub_type: 0 } },
+    ])
+  })
+
+  it('sends animation segments as plain image (sub_type 0)', async () => {
+    const converter = new MessageConverter()
+
+    const result = await converter.toNapCat(buildUnified([
+      { type: 'animation', data: { file: '/tmp/anim.gif', isGif: true } },
+    ]))
+
+    expect(result).toEqual([
+      { type: 'image', data: { file: '/tmp/anim.gif', sub_type: 0 } },
+    ])
+  })
+
+  it('keeps static stickers on sub_type 7', async () => {
+    const converter = new MessageConverter()
+
+    const result = await converter.toNapCat(buildUnified([
+      { type: 'image', data: { url: 'https://example.com/s.webp', isSticker: true } },
+    ]))
+
+    expect(result[0].data.sub_type).toBe(7)
+  })
+
+  // R10: TG 遮罩（spoiler）→ OneBot 11 image 段 type=flash
+  it('reads mtcute hasSpoiler and emits a flash image segment', async () => {
+    const converter = new MessageConverter()
+    const hadSpoiler = buildTelegram({ media: { type: 'photo', hasSpoiler: true } })
+    const plain = buildTelegram({ media: { type: 'photo', hasSpoiler: false } })
+
+    expect(converter.fromTelegram(hadSpoiler).content[0].data).toEqual({ file: hadSpoiler.media, isSpoiler: true })
+    expect(converter.fromTelegram(plain).content[0].data).toEqual({ file: plain.media })
+
+    const segments = await converter.toNapCat(buildUnified([
+      { type: 'image', data: { url: 'https://example.com/secret.jpg', isSpoiler: true } },
+    ]))
+
+    expect(segments).toEqual([
+      { type: 'image', data: { file: 'https://example.com/secret.jpg', sub_type: 0, type: 'flash' } },
+    ])
+  })
+
+  it('reads spoiler from mtcute media.spoiler too (Video / raw TL shape)', () => {
+    const converter = new MessageConverter()
+    const tgMsg = buildTelegram({ media: { type: 'video', duration: 3, spoiler: true } })
+
+    const result = converter.fromTelegram(tgMsg)
+
+    expect(result.content[0]).toEqual({ type: 'video', data: { file: tgMsg.media, duration: 3, isSpoiler: true } })
+  })
+
   it('builds location json and dice/at/reply segments', async () => {
     const converter = new MessageConverter()
     spyOn(Date, 'now').mockReturnValue(1700000000000)

@@ -8,8 +8,9 @@ export class MediaSegmentConverter {
     const httpUrl = (data.url && /^https?:/.test(data.url)) ? data.url : undefined
     const httpFile = (data.file && /^https?:/.test(data.file)) ? data.file : undefined
     const url = httpUrl || httpFile || data.url || data.file
-    // R5: sub_type 非 0 = QQ 的「表情 / 大表情」渲染（NapCat 透传 picSubType），
-    // 与闪照无关：闪照在 NapCat 里是独立的 `flash` 段（见 convertFlash）。
+    // R5/R11: sub_type 非 0 = QQ 的「表情 / 贴图」渲染桶（NapCat 透传 picSubType，
+    // 0=正常图片 / 1=表情包 / 7=贴图），它既不等于闪照、也不等于动图。
+    // 闪照只认入站的独立 `flash` 段（见 convertFlash）与 OneBot 的 image type=flash。
     const subType = Number.parseInt(String(data.sub_type ?? '0')) || 0
     return {
       type: 'image',

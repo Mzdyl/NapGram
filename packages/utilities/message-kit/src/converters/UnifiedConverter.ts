@@ -31,9 +31,11 @@ export class UnifiedConverter extends BaseConverter {
               type: 'image',
               data: {
                 file,
-                // sub_type != 0 means "sticker / large face" on the QQ side; a
-                // spoiler flash photo is a separate `flash` segment, not this.
-                sub_type: (content.data.isSticker || content.data.isGif || content.data.mimeType === 'image/gif') ? 7 : 0,
+                // R11: sub_type 只是 QQ picSubType 的透传值（0=正常图片 / 1=表情包 / 7=贴图），
+                // 没有「动图」语义；gif 靠 picType=NEWPIC_GIF 播放，所以只有静态贴纸走 7。
+                sub_type: content.data.isSticker === true ? 7 : 0,
+                // R10: TG 遮罩 → OneBot 11 的 image type=flash（NapCat 会忽略，降级为普通图片）
+                ...(content.data.isSpoiler === true ? { type: 'flash' } : {}),
               },
             })
           }

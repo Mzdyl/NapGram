@@ -29,10 +29,26 @@ interface AnimationContentData {
   mimeType?: string
   duration?: number
   isSticker?: boolean
+  isSpoiler?: boolean
 }
 
 function pushAnimationContent(content: MessageContent[], data: AnimationContentData): void {
   content.push({ type: 'animation', data } as unknown as MessageContent)
+}
+
+/**
+ * R10 · TG 遮罩（spoiler / sensitive content）判据。
+ *
+ * mtcute 里没有统一的 `media.spoiler` 公共字段，而是把 TL 的 `MessageMediaPhoto.spoiler` /
+ * `MessageMediaDocument.spoiler` 暴露成 Photo / Video 的 getter `hasSpoiler`：
+ * `@mtcute/core` 0.32.7 `highlevel/types/media/photo.cjs:89-91` 与 `video.cjs:64-66`
+ * 都只是 `return this.media?.spoiler ?? false`。所以两个形态都要认，否则永远读不到（旧代码
+ * 就是把 photo/gif 都写死成 `isSpoiler: false`，日志里恒为 `"hasSpoiler": false`）。
+ */
+function readTelegramSpoiler(media: any): boolean {
+  if (!media || typeof media !== 'object')
+    return false
+  return media.hasSpoiler === true || media.spoiler === true
 }
 
 /**
@@ -77,11 +93,15 @@ export class MessageConverter {
     const media = tgMsg.media
 
     if (media) {
+      // R10: 只有真的带遮罩才写 isSpoiler，避免给所有图片/视频塞 `isSpoiler: false` 噪声字段
+      const spoilerField = readTelegramSpoiler(media) ? { isSpoiler: true } : {}
+
       if (media.type === 'photo') {
         content.push({
           type: 'image',
           data: {
             file: media, // mtcute Photo object
+            ...spoilerField,
             // url: media.full?.url, // mtcute doesn't expose URL directly for private media
           },
         })
@@ -97,6 +117,7 @@ export class MessageConverter {
             file: media,
             mimeType: animationMedia.mimeType,
             duration: animationMedia.duration,
+            ...spoilerField,
           })
         }
         else {
@@ -105,6 +126,7 @@ export class MessageConverter {
             data: {
               file: media,
               duration: media.duration,
+              ...spoilerField,
             },
           })
         }
@@ -140,7 +162,7 @@ export class MessageConverter {
             data: {
               file: media,
               isGif: true,
-              isSpoiler: false,
+              ...spoilerField,
             },
           })
         }
@@ -480,10 +502,21 @@ export class MessageConverter {
                 type: 'image',
                 data: {
                   file,
-                  // R9: sub_type 是 QQ picElement.picSubType 的透传值（NapCat 不改语义），
-                  // 7 = 表情/大表情向渲染，即 Q2TG 的 asface 路径。它【与闪照无关】：
-                  // 闪照在 NapCat 里是独立段类型 flash（见 R4/R5），所以触发条件只能是「表情 / 动图」。
-                  sub_type: (content.data.isSticker === true || content.data.isGif === true || content.data.mimeType === 'image/gif') ? 7 : 0,
+                  // R11: gif 必须走 sub_type 0（正常图片）。
+                  // sub_type 就是 QQ picElement.picSubType 的透传值（NapCat 直接写进
+                  // extBizInfo.pic.bizType 与 bytesPbReserveTroop/C2C.subType），取值语义：
+                  // 0=正常图片、1=表情包（客户端分类到表情包并缩放显示）、7=贴图 —— 三个值里
+                  // 【没有】任何一个是「动图」；动图身份由 picType=NEWPIC_GIF(2000) 承载，而
+                  // NapCat 自己按文件扩展名推（createValidSendPicElement → getFileTypeForSendType：
+                  // gif→NEWPIC_GIF，其余→NEWPIC_JPEG）。所以 gif 打 7 只是把「普通动图」塞进
+                  // 「贴图」渲染桶（QQ 按静态首帧贴出来），打 0 才会当普通动图播放。
+                  // 静态贴纸仍然是表情语义（7），不受影响。
+                  sub_type: content.data.isSticker === true ? 7 : 0,
+                  // R10: TG 遮罩（spoiler）→ OneBot 11 image 段的闪照标记 type=flash。
+                  // 注意 NapCat 4.5.20 的 image 发送路径只读 url/file/path/name/summary/sub_type
+                  // （dist: createValidSendPicElement(context, path, data.summary, data.sub_type)），
+                  // 它没有 flash 元素，该字段会被忽略 → 优雅降级成普通图片，不会丢图。
+                  ...(content.data.isSpoiler === true ? { type: 'flash' } : {}),
                 },
               })
           }
@@ -552,8 +585,10 @@ export class MessageConverter {
         case 'animation':
           {
             // R1: MediaPreparer 已经把 TG 动图（mp4/webm）用 convert.video2gif 转成 .gif 路径并回填到
-            // content.data.file（`<path>.gif`, isGif=true）。NapCat/OneBot 没有独立的 gif 段类型，
-            // 所以这里发成「表情向图片」：type=image + sub_type=7。
+            // content.data.file（`<path>.gif`, isGif=true）。NapCat/OneBot 没有独立的 gif 段类型。
+            // R11: 发成普通图片（sub_type 0）+ .gif 文件本身 —— NapCat 按扩展名给出
+            // picType=NEWPIC_GIF(2000)，QQ 才会当动图播放；sub_type 7（贴图）/1（表情包）
+            // 都不会让 QQ 播 GIF 动画。
             let file = content.data.url || content.data.file
             if (file instanceof Uint8Array)
               file = await this.saveUint8ArrayToTemp(file, 'image', '.gif')
@@ -562,8 +597,9 @@ export class MessageConverter {
               type: 'image',
               data: {
                 file,
-                // R9: 动图与表情同样走 QQ 的 picSubType=7（Q2TG 的 asface 路径）
-                sub_type: 7,
+                sub_type: 0,
+                // R10: 遮罩动图同样是闪照语义
+                ...(content.data.isSpoiler === true ? { type: 'flash' } : {}),
               },
             })
           }
