@@ -6,6 +6,7 @@ import { getTgFolderService } from './TgFolderService.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { getPersonalSyncService } from './PersonalSyncService.js'
 import { addForwardPairWithChatType, findPairByQQWithChatType } from '../../commands/utils/ForwardPairChatType.js'
+import { normalizeAvatar } from '../utils/avatarImage.js'
 
 interface ProvisionedQQInfo {
   displayName: string
@@ -409,7 +410,33 @@ export class PersonalPairProvisioner {
     if (!buffer.length)
       return
 
-    await this.setChatPhotoWithAgents(tgChatId, buffer)
+    // 与 `PersonalSyncService` 共用同一份修补逻辑：QQ 的 `s=640` 不保证真给大图，
+    // 小图直接上传会被 TG 判 `400 PHOTO_CROP_SIZE_SMALL`，这一对就会一直停在默认头像。
+    const photo = await this.prepareAvatarPayload(buffer)
+    await this.setChatPhotoWithAgents(tgChatId, photo)
+  }
+
+  /**
+   * 上传前的源图修补（最短边 < 512 放大）。
+   *
+   * 读不出尺寸（损坏图 / 拿到的是 HTML 错误页）时原样返回，绝不在这里抛：
+   * 让 TG 侧报错、由 `enrichProvisionedChat` 的 catch 降级，建群流程不受影响。
+   */
+  private async prepareAvatarPayload(buffer: Uint8Array): Promise<Uint8Array> {
+    try {
+      const normalized = await normalizeAvatar(buffer)
+      if (normalized.resized) {
+        logger.debug(
+          { width: normalized.width, height: normalized.height },
+          'Upscaled undersized QQ avatar before upload',
+        )
+      }
+      return normalized.bytes
+    }
+    catch (error) {
+      logger.debug({ error }, 'QQ avatar could not be measured, uploading as-is')
+      return buffer
+    }
   }
 
   private async setChatPhotoWithAgents(tgChatId: number, photo: Uint8Array): Promise<void> {

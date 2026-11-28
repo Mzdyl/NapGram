@@ -1,5 +1,6 @@
 import type { UnifiedMessage } from '@napgram/message-kit'
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { Transformer } from '@napi-rs/image'
 
 const loggerMocks = (() => ({
   debug: mock(),
@@ -464,5 +465,127 @@ describe('personalPairProvisioner', () => {
     expect(toTelegramPeerId(BigInt(-10020002))).toBe(-10020002)
     expect(toTelegramPeerId(-10020002)).toBe(-10020002)
     expect(() => toTelegramPeerId(BigInt(-10020002))).not.toThrow()
+  })
+
+  /**
+   * 建群首次设头像：QQ `s=640` 可能给小图，直接上传会撞 `400 PHOTO_CROP_SIZE_SMALL`。
+   * 这里走真实 `applyQqChatAvatar`（把 NODE_ENV 临时切出 test，否则该方法直接早退），
+   * 断言「头像修好了」以及「头像怎么炸都不影响建群」。
+   */
+  describe('avatar size repair on provisioning', () => {
+    async function makePng(width: number, height: number): Promise<Uint8Array> {
+      const pixels = new Uint8Array(width * height * 4)
+      for (let i = 0; i < pixels.length; i += 4) {
+        pixels[i] = 90
+        pixels[i + 1] = 160
+        pixels[i + 2] = 230
+        pixels[i + 3] = 255
+      }
+      return Transformer.fromRgbaPixels(pixels, width, height).png().then(png => new Uint8Array(png))
+    }
+
+    function respondWith(bytes: Uint8Array) {
+      const fetchMock = mock().mockResolvedValue({
+        ok: true,
+        arrayBuffer: () => Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+      })
+      return fetchMock
+    }
+
+    /** 真实头像路径需要离开 test 环境分支；无论断言成败都还原，避免污染同进程其他用例。 */
+    async function withLiveAvatarPath<T>(run: () => Promise<T>): Promise<T> {
+      const originalFetch = globalThis.fetch
+      const originalEnv = Bun.env.NODE_ENV
+      Bun.env.NODE_ENV = 'development'
+      try {
+        return await run()
+      }
+      finally {
+        globalThis.fetch = originalFetch
+        Bun.env.NODE_ENV = originalEnv
+      }
+    }
+
+    it('upscales an undersized QQ avatar and still completes provisioning', async () => {
+      const source = await makePng(64, 48)
+      globalThis.fetch = respondWith(source) as any
+      const setProfilePhoto = mock().mockResolvedValue(undefined)
+      const runtime = createRuntime()
+      runtime.tgBot.getChat = mock().mockResolvedValue({ id: -10020002, setProfilePhoto })
+
+      const pair = await withLiveAvatarPath(async () => {
+        const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+        return await provisioner.ensurePairForQQTarget('20002', 'group')
+      })
+
+      // 建群本身成功
+      expect(pair).toBeDefined()
+      expect(addForwardPairWithChatType).toHaveBeenCalled()
+      // 头像是放大后才上传的
+      expect(setProfilePhoto).toHaveBeenCalledTimes(1)
+      const uploaded = setProfilePhoto.mock.calls[0][0] as Uint8Array
+      expect(Buffer.from(uploaded).equals(Buffer.from(source))).toBe(false)
+      const meta = await new Transformer(uploaded).metadata()
+      expect(meta.width).toBeGreaterThanOrEqual(512)
+      expect(meta.height).toBeGreaterThanOrEqual(512)
+    })
+
+    it('passes an already large QQ avatar through without re-encoding', async () => {
+      const source = await makePng(600, 600)
+      globalThis.fetch = respondWith(source) as any
+      const setProfilePhoto = mock().mockResolvedValue(undefined)
+      const runtime = createRuntime()
+      runtime.tgBot.getChat = mock().mockResolvedValue({ id: -10020002, setProfilePhoto })
+
+      const pair = await withLiveAvatarPath(async () => {
+        const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+        return await provisioner.ensurePairForQQTarget('20002', 'group')
+      })
+
+      expect(pair).toBeDefined()
+      expect(setProfilePhoto).toHaveBeenCalledTimes(1)
+      const uploaded = setProfilePhoto.mock.calls[0][0] as Uint8Array
+      expect(Buffer.from(uploaded).equals(Buffer.from(source))).toBe(true)
+    })
+
+    it('still completes provisioning when the avatar upload fails', async () => {
+      const source = await makePng(64, 64)
+      globalThis.fetch = respondWith(source) as any
+      const setProfilePhoto = mock().mockRejectedValue(new Error('400 PHOTO_CROP_SIZE_SMALL'))
+      const runtime = createRuntime()
+      runtime.tgBot.getChat = mock().mockResolvedValue({ id: -10020002, setProfilePhoto })
+
+      const pair = await withLiveAvatarPath(async () => {
+        const provisioner: any = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+        // 重试定时器由另一条用例覆盖，这里只要它别再烧真实的 15s/60s/180s
+        provisioner.deferAvatarRetry = () => {}
+        return await provisioner.ensurePairForQQTarget('20002', 'group')
+      })
+
+      expect(pair).toBeDefined()
+      expect(addForwardPairWithChatType).toHaveBeenCalled()
+      expect(setProfilePhoto).toHaveBeenCalled()
+      expect(loggerMocks.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ qqRoomId: '20002', tgChatId: -10020002 }),
+        'Failed to set QQ avatar on provisioned chat; scheduling short retries',
+      )
+    })
+
+    it('still completes provisioning when the avatar source is unreadable', async () => {
+      globalThis.fetch = respondWith(new Uint8Array(24).fill(7)) as any
+      const setProfilePhoto = mock().mockResolvedValue(undefined)
+      const runtime = createRuntime()
+      runtime.tgBot.getChat = mock().mockResolvedValue({ id: -10020002, setProfilePhoto })
+
+      const pair = await withLiveAvatarPath(async () => {
+        const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+        return await provisioner.ensurePairForQQTarget('20002', 'group')
+      })
+
+      // 损坏图按原样上传（退化到旧行为），建群照旧成功
+      expect(pair).toBeDefined()
+      expect(setProfilePhoto).toHaveBeenCalledTimes(1)
+      expect((setProfilePhoto.mock.calls[0][0] as Uint8Array).length).toBe(24)
+    })
   })
 })
