@@ -170,10 +170,22 @@ export class ForwardFeature {
     this.personalSyncService.start()
     this.pairLifecycle = PairLifecycleService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
     // Backfill the Telegram folder for pairs that already exist; provisioning
-    // only covers chats created from now on.
-    void getTgFolderService(instance).backfill().catch((err) => {
-      logger.warn({ err }, 'Failed to backfill Telegram folder')
-    })
+    // only covers chats created from now on. The userbot usually finishes
+    // logging in after this constructor runs, so retry a few times instead of
+    // silently doing nothing on a cold start.
+    const backfillFolder = (attempt: number) => {
+      void getTgFolderService(instance).backfill()
+        .then((result) => {
+          if (result.added > 0)
+            logger.info({ instanceId: instance.id, ...result }, 'Backfilled Telegram folder')
+          else if (result.total === 0 && attempt < 3)
+            setTimeout(() => backfillFolder(attempt + 1), 20_000 * (attempt + 1))
+        })
+        .catch((err) => {
+          logger.warn({ err }, 'Failed to backfill Telegram folder')
+        })
+    }
+    setTimeout(() => backfillFolder(1), 15_000)
     this.mediaPreparer = new ForwardMediaPreparer(instance, media)
     this.mediaGroupHandler = new MediaGroupHandler(
       this.qqClient,
