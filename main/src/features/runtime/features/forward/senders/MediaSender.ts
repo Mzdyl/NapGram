@@ -70,8 +70,8 @@ export class MediaSender {
     }
 
     // Multiple media: build Media Group
-    // 相册不再单发一条「发来一组图文消息」的富头卡片：昵称/正文并进第一张的 caption，
-    // 整组仍然只有 1 个气泡（用户对齐 Q2TG 的核心诉求）。
+    // 相册不再发「发来一组图文消息」这种说明卡片：身份由调用方那张富头卡片承担，
+    // 整组图仍然只有 1 个气泡（卡片 1 + 相册 1 = 2 条）。
     this.logger.info(`Sending Media Group with ${mediaItems.length} items`)
 
     const mediaInputs: any[] = []
@@ -144,10 +144,11 @@ export class MediaSender {
       return null
     }
 
-    // 相册的 caption 只放纯文本（昵称 + 正文）：不带富头卡片，也不设 parseMode ——
+    // 相册的 caption 只放纯文本，也不设 parseMode ——
     // 昵称/正文是任意用户文本，按 HTML 解析会把 `<` `&` 当成标签。
-    // header 一律进 caption：这是昵称唯一还能落地的地方（不再有独立的富头卡片）。
-    // richHeaderUsed 只为兼容老调用点保留：它现在不再意味着「卡片已经发过了」。
+    // 昵称现在由调用方先单发一条富头卡片：`header` 只在卡片发不出去时作为退回前缀，
+    // 正常路径传空串，caption 里就只剩用户自己的正文。
+    // richHeaderUsed 只为兼容老调用点保留：它不再意味着「卡片已经发过了」。
     let fullCaption = ''
     if (header) {
       fullCaption += header

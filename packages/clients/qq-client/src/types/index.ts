@@ -33,7 +33,7 @@ export interface QQEntity {
   readonly client: { uin: number }
   readonly dm: boolean
 
-  getForwardMsg: (resid: string, fileName?: string) => Promise<ForwardMessage[]>
+  getForwardMsg: (resid: string, fileName?: string, options?: { timeoutMs?: number }) => Promise<ForwardMessage[]>
 
   getVideoUrl: (fid: string, md5: string | Uint8Array) => Promise<string>
 

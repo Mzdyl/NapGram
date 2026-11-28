@@ -208,17 +208,19 @@ export class TelegramSender {
     // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
     // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
     const senderLabel = formatSenderLabel(msg.sender.name, msg.sender.id)
-    // 昵称头现在只剩「一段纯文本」这一种形态：要么并进文本消息，要么并进媒体的 caption，
-    // 绝不单独发一条（用户要的是「一条 QQ 消息 = 一个气泡」，对齐 Q2TG）。
+    // 昵称头有两种落地形态，互斥：
+    // - 富头卡片可用（见 sendHeaderCard）：卡片单独一条，媒体的 caption 里不再带名字；
+    // - 卡片不可用（没配 WEB_ENDPOINT / 配对被关掉 / 取不到名字）：退回 caption 的纯文本前缀。
     let pendingLabel = showQQToTGNickname && senderLabel ? `${senderLabel}:` : ''
     let textParts: string[] = []
 
     const disableFlag = pair ? ((pair.flags | this.instance.flags) & flags.DISABLE_RICH_HEADER) : 0
     const useRichHeader = pair && env.WEB_ENDPOINT && !disableFlag && showQQToTGNickname
 
-    // 富头卡片（small web preview）只能挂在「纯文本消息」上：它和文本是同一条气泡，不增加条数。
-    // 一旦本条 QQ 消息里出现媒体，卡片没有位置可挂（caption 只放纯文本），
-    // 身份信息退回文本昵称 —— 气泡数优先。
+    // 富头卡片（small web preview）挂在一条**独立的文本消息**上：
+    // - 纯文本 QQ 消息 → 卡片 + 正文仍合成 1 条（和以前一样）；
+    // - 带媒体的 QQ 消息 → 卡片单独 1 条 + 媒体 1 条（用户要的是网页预览的观感一致性，
+    //   明确接受多这一个气泡）。
     let richHeaderUrl: string | undefined
     if (useRichHeader) {
       richHeaderUrl = this.richHeaderBuilder.generateRichHeaderUrl(pair.apiKey, msg.sender.id, showQQToTGNickname ? (msg.sender.name || '') : ' ')
@@ -240,6 +242,9 @@ export class TelegramSender {
     /**
      * 取出「昵称 + 待发文本」并把两者消费掉：一条 QQ 消息只带一次昵称，
      * 卡片 URL 一并消费，避免后面的气泡把人名再重复一遍。
+     *
+     * 富头卡片成功发出时昵称已经在卡片上（sendHeaderCard 已清空 pendingLabel），
+     * 这里返回的就只剩用户自己的正文；卡片没发出去时才退回 `🔴昵称:` 前缀。
      */
     const takeCaption = (): string => {
       const body = textParts.join(' ').trim()
@@ -274,9 +279,34 @@ export class TelegramSender {
     }
 
     /**
-     * 把攒下的「文本 + 媒体」一次发完（Q2TG 的形态）：
-     * - 只有文本：一条消息（富头卡片也挂这条）→ 1 个气泡
-     * - 有媒体：文本进 caption，媒体本体同一条 → 1 个气泡；invert 让文字在上、媒体在下
+     * 昵称头单独一条（带网页预览卡片），只在「本条 QQ 消息接下来要发媒体」时用。
+     *
+     * 为什么单独一条：网页预览卡片（小字站点名 + 大字昵称 + 方头像）是用户唯一认可的观感，
+     * 而 caption 只放纯文本、塞不进卡片 —— 硬塞会变成一张超大卡片。
+     * 所以带媒体时恢复两条：卡片承担身份，媒体的 caption 里不再有 `🔴昵称:`。
+     *
+     * 卡片自己消费 pendingLabel / richHeaderUrl：发过之后后面的媒体/文本不会再重复一次昵称。
+     * 失败隔离：卡片发不出去只 warn，昵称退回媒体 caption，媒体照发（绝不让身份信息一起消失）。
+     */
+    const sendHeaderCard = async (): Promise<void> => {
+      const card = richHeaderUrl
+      if (!card || !pendingLabel)
+        return
+      const label = pendingLabel
+      richHeaderUrl = undefined
+      try {
+        await sendPlainText(label, card)
+        pendingLabel = ''
+      }
+      catch (e) {
+        this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回媒体 caption，媒体继续发送')
+      }
+    }
+
+    /**
+     * 把攒下的「文本 + 媒体」一次发完：
+     * - 只有文本：1 条消息（富头卡片也挂这条）→ 1 个气泡
+     * - 有媒体：**先**一条带卡片的文本（身份），**再**一条媒体（caption 只留用户正文）→ 2 个气泡
      * - caption 装不下：媒体照发，溢出的文本在媒体之后补一条
      */
     const flushPending = async (): Promise<void> => {
@@ -294,8 +324,11 @@ export class TelegramSender {
         return
       }
 
-      const { caption, overflow } = splitCaption(takeCaption())
       const items = mediaBatch.splice(0, mediaBatch.length)
+      // 卡片先落地，媒体后发：await 串行，Telegram 不保证并发请求的落地顺序。
+      // 卡片成功即消费掉昵称 → 下面的 caption 只剩用户自己的正文。
+      await sendHeaderCard()
+      const { caption, overflow } = splitCaption(takeCaption())
       // 单张也走 sendMediaGroup：它内部会把单张转给 sendMediaToTG（caption 一路传下去），
       // 保证「1 张」和「1 组」是同一条代码路径，不会各自漂移。
       const sent = await this.mediaSender.sendMediaGroup(
@@ -374,10 +407,12 @@ export class TelegramSender {
 
         case 'audio':
         case 'file':
-          // 相册只为图片/视频服务：先把相册落盘，语音/文件自己带上 caption（1 个气泡）
+          // 相册只为图片/视频服务：先把相册落盘，语音/文件自己带上 caption
           if (mediaBatch.length > 0) {
             await flushPending()
           }
+          // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
+          await sendHeaderCard()
           lastSent = (await this.sendMediaToTG(chat, takeCaption(), content, replyToMsgId, pair, false, undefined, msg.id)) || lastSent
           break
 
@@ -394,7 +429,8 @@ export class TelegramSender {
           if (mediaBatch.length > 0) {
             await flushPending()
           }
-          // 位置卡片支持 caption + invert（文字在上、地图在下）
+          // 位置卡片支持 caption + invert（文字在上、地图在下）；身份同理走卡片
+          await sendHeaderCard()
           lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, takeCaption())) || lastSent
           break
 
@@ -896,6 +932,16 @@ export class TelegramSender {
   }
 
   private async sendForwardToTG(chat: any, content: MessageContent, pair: any, replyToMsgId?: number, header: string = '', richHeaderUsed?: boolean) {
+    // 诊断用：NapCat 的真实段结构是 `data: { id: msg.msgId }`（4.5.20 的
+    // multiForwardMsgElement），`parseMultMsg` 打开时还会带 `data.content`（节点数组）。
+    // 真出问题时不打日志就只能靠猜「id 到底有没有值」。
+    this.logger.debug(
+      `[Forward] sendForwardToTG entry: type=${content.type} `
+      + `dataKeys=${Object.keys((content.data as any) ?? {}).join(',') || '-'} `
+      + `id=${String((content.data as any)?.id ?? '') || '-'} `
+      + `msgCount=${Array.isArray((content.data as any)?.messages) ? (content.data as any).messages.length : 0}`,
+    )
+
     if (content.type !== 'forward' || !content.data.id) {
       // 合并转发摊出来的简报可能很长：走切分出口，别在 4096 处整条丢
       return await this.sendTextChunked(
@@ -909,51 +955,73 @@ export class TelegramSender {
     // QQ 只给一个 ResID，正文必须现取。取不到就保持空数组，下面渲染成 `[转发消息]`。
     const forwardMessages = await this.ensureForwardMessages(content)
 
+    // 正文先定死：简报（或占位）跟 db / 按钮无关，任何一步挂了都不能把它带走。
+    const forwardText = formatForwardBrief(forwardMessages) ?? FORWARD_PLACEHOLDER_TEXT
+    const messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
+    const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
+
+    // 「查看合并转发」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。
+    const webEntryId = await this.recordForwardEntry(content, pair)
+    const baseUrl = env.WEB_ENDPOINT
+    const webAppUrl = webEntryId && baseUrl
+      ? `${baseUrl}/chatRecord?tgWebAppStartParam=${webEntryId}&uuid=${webEntryId}`
+      : ''
+
+    if (!baseUrl)
+      this.logger.warn('[Forward] WEB_ENDPOINT is not set, sending the brief without the "查看合并转发" button.')
+
+    // mtcute 0.32 的 inline 按钮是**判别联合**：必须写 `type: 'url'`。
+    // 只写 `{ text, url }` 会落到 `_toInlineButton()` 的 default 分支，
+    // 抛 `MtArgumentError: "undefined" buttons can only be used in reply keyboards`
+    // —— 这里以前就是这么抛的，于是整个 sendMessage 失败、简报被下面的 catch 吞成 `[转发消息xN]`。
+    const buttons = webAppUrl
+      ? [[{ type: 'url' as const, text: '查看合并转发', url: webAppUrl }]]
+      : null
+
+    const send = async (markup: any) => await chat.sendMessage(messageText, telegramSend.applyTelegramReplyTo(markup, replyTo))
+
+    try {
+      return await send(buttons
+        ? { replyMarkup: { type: 'inline', buttons }, linkPreview: { disable: true } }
+        : { linkPreview: { disable: true } })
+    }
+    catch (e) {
+      // 第一跳失败（按钮格式 / TG 侧拒绝 markup）时，简报必须还在：去掉按钮重试一次。
+      this.logger.warn(e, `[Forward] sendMessage with inline button failed (url=${webAppUrl || '-'}), retrying as plain text`)
+      try {
+        return await send({ linkPreview: { disable: true } })
+      }
+      catch (e2) {
+        this.logger.error(e2, '[Forward] plain send failed too, falling back to chunked text')
+        // 最后兜底也只发简报文本，绝不退回 `[转发消息xN]` 那种把正文丢掉的占位
+        return await this.sendTextChunked(chat, unescapeLiteralNewlines(messageText), {}, replyTo)
+      }
+    }
+  }
+
+  /**
+   * 写一行 `ForwardMultiple` 供 Web 端「查看合并转发」用，返回它拿到的 uuid。
+   *
+   * 这一步失败（主键默认值 / 外键 / returning 空数组）都**不许**影响正文：
+   * 记一条 warn、返回 `null`，调用方就不带按钮。
+   */
+  private async recordForwardEntry(content: MessageContent, pair: any): Promise<string | null> {
     try {
       const entryArr = await db.insert(schema.forwardMultiple).values({
         resId: String(content.data.id),
         fileName: 'Forwarded Message',
-        fromPairId: pair.id,
+        fromPairId: (pair as any)?.id,
       }).returning()
-      const entry = entryArr[0]
-
-      const baseUrl = env.WEB_ENDPOINT
-      // 老行为只发一行 `[转发消息]`，收件人不知道里面丢了什么；
-      // 有 messages 就摊成简报（标题 + 最多 4 行「昵称: 前 10 字…」+ 共 N 条），
-      // 没有（取失败 / 超时 / 老数据）才回退占位。
-      const brief = formatForwardBrief(forwardMessages)
-      const forwardText = brief ?? FORWARD_PLACEHOLDER_TEXT
-      let messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
-
-      if (baseUrl) {
-        const webAppUrl = `${baseUrl}/chatRecord?tgWebAppStartParam=${entry.id}&uuid=${entry.id}`
-        // mtcute 0.32+: inline 键盘按钮必须用 keyboardInlineButton；
-        // 带 `_` 字段时 SDK 只接受它，传 keyboardButtonUrl 会抛
-        // "reply keyboard buttons cannot be used in inline keyboards"。
-        // 用高层语法 { text, url } 交给 SDK 自行转换。
-        const buttons = [[{ text: '查看合并转发', url: webAppUrl }]]
-        return await chat.sendMessage(messageText, telegramSend.applyTelegramReplyTo({
-          replyMarkup: { type: 'inline', buttons },
-          linkPreview: { disable: true },
-        }, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)))
+      const entryId = (entryArr?.[0] as any)?.id
+      if (!entryId) {
+        this.logger.warn(`[Forward] forwardMultiple insert returned no row (resId=${String(content.data.id)}), sending brief without button`)
+        return null
       }
-      else {
-        this.logger.warn('WEB_ENDPOINT is not set, sending forward link as plain text.')
-        messageText += '\n(未配置 WEB_ENDPOINT，无法生成查看按钮)'
-        return await chat.sendMessage(messageText, telegramSend.applyTelegramReplyTo({
-          linkPreview: { disable: true },
-        }, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)))
-      }
+      return String(entryId)
     }
     catch (e) {
-      this.logger.error(e, 'Failed to send forward message:')
-      // 合并转发摊出来的简报可能很长：走切分出口，别在 4096 处整条丢
-      return await this.sendTextChunked(
-        chat,
-        unescapeLiteralNewlines(this.contentRenderer(content)),
-        {},
-        this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId),
-      )
+      this.logger.warn(e, `[Forward] failed to record the forward entry (resId=${String(content.data.id)}), sending brief without button`)
+      return null
     }
   }
 }
