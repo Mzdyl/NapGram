@@ -14,6 +14,8 @@ import { getLogger } from '../../capabilities/logging.js'
 import { hasQ2tgSkipMarker } from '../../utils/QqLoopbackMarker.js'
 import { buildWorkModePrompt, hasConfiguredWorkMode, isWorkModeCommand, parseWorkMode, WORK_MODE_LABELS } from '../../work-mode-gate.js'
 import { PersonalPairProvisioner } from '../forward/services/PersonalPairProvisioner.js'
+import { AddGroupPickerHandler } from './handlers/AddGroupPickerHandler.js'
+import type { AddGroupCallbackContext } from './handlers/AddGroupPickerHandler.js'
 import { BindCommandHandler } from './handlers/BindCommandHandler.js'
 import { CommandContext } from './handlers/CommandContext.js'
 import { ForwardControlCommandHandler } from './handlers/ForwardControlCommandHandler.js'
@@ -23,6 +25,7 @@ import { RecallCommandHandler } from './handlers/RecallCommandHandler.js'
 import { StatusCommandHandler } from './handlers/StatusCommandHandler.js'
 import { UnbindCommandHandler } from './handlers/UnbindCommandHandler.js'
 import { CommandAccessChecker } from './services/CommandAccessChecker.js'
+import { ADD_GROUP_CALLBACK_PREFIX, emptyInlineKeyboardMarkup, toInlineKeyboardMarkup } from './services/AddGroupPicker.js'
 import { CommandRegistry } from './services/CommandRegistry.js'
 import { InteractiveStateManager } from './services/InteractiveStateManager.js'
 import { ThreadIdExtractor } from './services/ThreadIdExtractor.js'
@@ -199,6 +202,8 @@ export class CommandsFeature {
   private readonly forwardControlHandler: ForwardControlCommandHandler
   private readonly infoHandler: InfoCommandHandler
   private personalPairProvisioner?: PersonalPairProvisioner
+  private addGroupPicker?: AddGroupPickerHandler
+  private callbackQuerySubscribed = false
 
   constructor(
     private readonly instance: Instance,
@@ -571,6 +576,137 @@ export class CommandsFeature {
     return this.personalPairProvisioner
   }
 
+  /**
+   * /addgroup 的群列表选择器（按钮 + 分页）。
+   * 只在被用到时构建，避免给不使用个人模式的实例增加启动开销。
+   */
+  private getAddGroupPicker(): AddGroupPickerHandler {
+    if (this.addGroupPicker)
+      return this.addGroupPicker
+
+    this.addGroupPicker = new AddGroupPickerHandler({
+      isAdmin: userId => this.permissionChecker.isAdmin(userId),
+      isPersonalMode: () => this.isPersonalMode(),
+      listGroups: async () => {
+        const client = this.qqClient as any
+        if (typeof client?.getGroupList !== 'function') {
+          logger.warn('/addgroup: QQ 客户端没有 getGroupList，无法列出群')
+          return []
+        }
+        const groups = await client.getGroupList()
+        return Array.isArray(groups) ? groups : []
+      },
+      isBoundLocally: (qqGroupId) => {
+        const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
+        if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
+          return false
+        return Boolean((forwardMap as any).findByQQ({ type: 'group', id: qqGroupId }))
+      },
+      findBoundPair: async (qqGroupId) => {
+        const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
+        if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
+          return undefined
+        const pair = await findPairByQQWithChatType(forwardMap, this.instance.id, qqGroupId, 'group')
+        return pair ? { tgChatId: pair.tgChatId } : undefined
+      },
+      getProvisioner: () => this.getPersonalPairProvisioner(),
+      sendPickerMessage: (chatId, text, buttons, threadId) => this.sendTgPickerMessage(chatId, text, buttons, threadId),
+      replyText: async (msg, text) => {
+        await this.replyWorkModeMessage(msg, text)
+      },
+      editPickerMessage: (chatId, messageId, text, buttons) => this.editTgPickerMessage(chatId, messageId, text, buttons),
+    })
+
+    return this.addGroupPicker
+  }
+
+  /**
+   * 发带 inline keyboard 的消息。
+   *
+   * 文本走纯字符串（不做 markdown 解析）：群名里出现 `_ * [ ]` 时，
+   * 交给 md() 解析会直接抛 entity 解析错误，群列表这种动态内容必须稳。
+   */
+  private async sendTgPickerMessage(
+    chatId: string | number | bigint,
+    text: string,
+    buttons: Parameters<typeof toInlineKeyboardMarkup>[0],
+    threadId?: bigint | number,
+  ): Promise<number | undefined> {
+    try {
+      const normalizedChatId = telegramSend.normalizeTelegramChatId(chatId)
+      const params = {
+        ...telegramSend.buildTelegramTextSendParams(threadId),
+        replyMarkup: toInlineKeyboardMarkup(buttons),
+      }
+      const sent = await this.tgBot.sendText(normalizedChatId, text, params)
+      return Number((sent as any)?.id) || undefined
+    }
+    catch (error) {
+      logger.warn(`Failed to send /addgroup picker to ${chatId}: ${error}`)
+      return undefined
+    }
+  }
+
+  /** 编辑选择器消息；不传 buttons 时清空键盘（建群完成后） */
+  private async editTgPickerMessage(
+    chatId: string | number | bigint,
+    messageId: number,
+    text: string,
+    buttons?: Parameters<typeof toInlineKeyboardMarkup>[0],
+  ): Promise<void> {
+    try {
+      const normalizedChatId = telegramSend.normalizeTelegramChatId(chatId)
+      const replyMarkup = buttons ? toInlineKeyboardMarkup(buttons) : emptyInlineKeyboardMarkup()
+      await this.tgBot.client.editMessage({
+        chatId: normalizedChatId as any,
+        message: messageId,
+        text,
+        replyMarkup,
+      })
+    }
+    catch (error) {
+      logger.warn(`Failed to edit /addgroup picker message ${messageId} in ${chatId}: ${error}`)
+    }
+  }
+
+  /** 把 mtcute 的 CallbackQueryContext 适配成选择器需要的结构 */
+  private toAddGroupCallbackContext(ctx: any): AddGroupCallbackContext {
+    return {
+      dataStr: typeof ctx?.dataStr === 'string' ? ctx.dataStr : null,
+      chatId: ctx?.chat?.id ?? ctx?.raw?.peer?.channelId ?? 0,
+      messageId: Number(ctx?.messageId) || 0,
+      userId: String(ctx?.user?.id ?? ''),
+      answer: async (params?: { text?: string, alert?: boolean }) => {
+        try {
+          await ctx?.answer?.(params)
+        }
+        catch (error) {
+          logger.debug(error, 'answerCallbackQuery failed')
+        }
+      },
+    }
+  }
+
+  /** TG 按钮点击入口：只处理 /addgroup 选择器的回调数据，其余数据不插手 */
+  private async handleTgCallbackQuery(ctx: any): Promise<void> {
+    const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
+    if (!dataStr || !dataStr.startsWith(`${ADD_GROUP_CALLBACK_PREFIX}:`))
+      return
+
+    try {
+      await this.getAddGroupPicker().handleCallback(this.toAddGroupCallbackContext(ctx))
+    }
+    catch (error) {
+      logger.warn(error, '[Commands] /addgroup callback query failed')
+      try {
+        await ctx?.answer?.({ text: '❌ 处理失败，请查看日志', alert: true })
+      }
+      catch (answerError) {
+        logger.debug(answerError, 'answerCallbackQuery failed')
+      }
+    }
+  }
+
   private async handleAddQQTargetCommand(msg: UnifiedMessage, args: string[], qqChatType: QqChatType): Promise<void> {
     if (!this.isPersonalMode()) {
       await this.replyWorkModeMessage(msg, '该命令仅在个人模式下可用')
@@ -578,6 +714,12 @@ export class CommandsFeature {
     }
 
     const qqRoomId = args[0]?.trim()
+
+    // 群绑定 + 没带群号 + 消息来自 TG → 走按钮选择（Q2TG 式群列表），手输群号仍是兜底
+    if (qqChatType === 'group' && !qqRoomId && msg.platform === 'telegram') {
+      await this.getAddGroupPicker().start(msg, this.commandContext.extractThreadId(msg, []))
+      return
+    }
     if (!qqRoomId || !/^\d+$/.test(qqRoomId)) {
       const commandName = qqChatType === 'private' ? 'addfriend' : 'addgroup'
       const targetName = qqChatType === 'private' ? 'qq_user_id' : 'qq_group_id'
@@ -694,8 +836,8 @@ export class CommandsFeature {
     this.registerCommand({
       name: 'addgroup',
       aliases: ['添加群'],
-      description: '为指定 QQ 群创建 Telegram 群并绑定',
-      usage: '/addgroup <qq_group_id>',
+      description: '为 QQ 群创建 Telegram 群并绑定（不带群号时列出可选群）',
+      usage: '/addgroup [qq_group_id]',
       permission: { level: 1 },
       handler: (msg, args) => this.handleAddQQTargetCommand(msg, args, 'group'),
       adminOnly: true,
@@ -1174,6 +1316,32 @@ export class CommandsFeature {
     // 监听 QQ 侧消息
     logger.info('CommandsFeature listening QQ messages for commands')
     this.qqClient.on('message', this.handleQqMessage)
+
+    // 监听 TG 按钮点击（/addgroup 群列表选择器）
+    this.setupCallbackQueryListener()
+  }
+
+  /**
+   * 订阅 Telegram callback query。
+   *
+   * NapGram 原本只有「新消息」一条事件链路（Telegram.addNewMessageEventHandler），
+   * inline keyboard 的点击根本没有入口，所以这里直接挂在 mtcute dispatcher 上：
+   * dispatcher 是 @napgram/telegram-client 上公开的实例，且已把 onCallbackQuery
+   * 接到 `callback_query` 更新上（@mtcute/dispatcher 0.32.7 dispatcher.d.ts:538）。
+   * 测试里的 tgBot 是裸 mock，没有 dispatcher → 跳过注册，不能因为可选能力炸掉启动。
+   */
+  private setupCallbackQueryListener(): void {
+    const dispatcher = (this.tgBot as any)?.dispatcher
+    if (!dispatcher || typeof dispatcher.onCallbackQuery !== 'function') {
+      logger.debug('Telegram dispatcher unavailable: /addgroup picker buttons disabled')
+      return
+    }
+
+    dispatcher.onCallbackQuery((ctx: any) => {
+      void this.handleTgCallbackQuery(ctx)
+    })
+    this.callbackQuerySubscribed = true
+    logger.info('CommandsFeature listening Telegram callback queries for /addgroup picker')
   }
 
   /**
@@ -1702,7 +1870,24 @@ export class CommandsFeature {
   destroy() {
     this.tgBot.removeNewMessageEventHandler(this.handleTgMessage)
     this.qqClient.off('message', this.handleQqMessage)
+    this.unsubscribeCallbackQueryListener()
     this.registry.clear()
     logger.info('CommandsFeature destroyed')
+  }
+
+  /** 退订 callback query；只摘 `callback_query`，不动 dispatcher 上的消息处理器 */
+  private unsubscribeCallbackQueryListener(): void {
+    if (!this.callbackQuerySubscribed)
+      return
+    this.callbackQuerySubscribed = false
+    const dispatcher = (this.tgBot as any)?.dispatcher
+    if (typeof dispatcher?.removeUpdateHandler !== 'function')
+      return
+    try {
+      dispatcher.removeUpdateHandler('callback_query')
+    }
+    catch (error) {
+      logger.debug(error, 'Failed to remove callback_query handler')
+    }
   }
 }

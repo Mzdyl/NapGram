@@ -98,8 +98,8 @@ export class CommandInitializer {
     this.feature.registerCommand({
       name: 'addgroup',
       aliases: ['添加群'],
-      description: '为指定 QQ 群创建 Telegram 群并绑定',
-      usage: '/addgroup <qq_group_id>',
+      description: '为 QQ 群创建 Telegram 群并绑定（不带群号时列出可选群）',
+      usage: '/addgroup [qq_group_id]',
       permission: { level: 1 }, // ADMIN
       handler: (msg, args) => (this.feature as any).handleAddQQTargetCommand(msg, args, 'group'),
       adminOnly: true,
