@@ -1,9 +1,15 @@
 import type { AudioContent, FileContent, ImageContent, MessageContent, UnifiedMessage, VideoContent } from '@napgram/message-kit'
-import type { Instance } from '../../../runtime-types.js'
+import type { TgMediaHost } from '../../../../../shared/media/types.js'
 import type { MediaFeatureSource } from './mediaSource.js'
 import { bytesEqual, bytesFromUtf8, bytesToUtf8, concatBytes } from '../../../../../shared/utils/binary.js'
 import { basename, joinPath } from '../../../../../shared/utils/path.js'
-import { fileTypeFromBuffer } from 'file-type'
+import {
+  detectMediaType,
+  fetchMediaBytesLoose,
+  publishMediaBytes,
+  resolveTgMediaSource,
+  waitFileStable,
+} from '../../../../../shared/media/index.js'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { silk } from '../../../capabilities/media.js'
@@ -39,7 +45,10 @@ export class ForwardMediaPreparer {
   private readonly logger = getLogger('ForwardFeature')
 
   constructor(
-    private readonly instance: Instance,
+    // 只用到 instance.tgBot：收窄后本文件不再 import Instance，
+    // 也就不用绕经 `runtime-types → domain/Instance → features/runtime(barrel) →
+    // ForwardFeature → senders/MediaPreparer` 这个类型环。
+    private readonly instance: TgMediaHost,
     private readonly mediaSource?: MediaFeatureSource,
     private readonly contentRenderer: (content: MessageContent) => string = renderContent,
     private readonly fileIO = runtimeFileIO,
@@ -153,7 +162,7 @@ export class ForwardMediaPreparer {
    */
   private async detectImageExt(buffer: Uint8Array, declaredMime?: string): Promise<string> {
     try {
-      const type = await fileTypeFromBuffer(buffer)
+      const type = await detectMediaType(buffer)
       if (type?.ext)
         return `.${type.ext}`
     }
@@ -179,7 +188,7 @@ export class ForwardMediaPreparer {
       if (/^https?:\/\//.test(file)) {
         const buffer = media
           ? await media.downloadMedia(file)
-          : new Uint8Array(await (await fetch(file)).arrayBuffer())
+          : await fetchMediaBytesLoose(file)
         if (!buffer || buffer.length === 0)
           throw new Error(`animation source download returned empty buffer: ${file}`)
         return buffer
@@ -262,7 +271,7 @@ export class ForwardMediaPreparer {
         downloadMs = Date.now() - startedAt
 
         try {
-          const probe = await fileTypeFromBuffer(sourceBuffer)
+          const probe = await detectMediaType(sourceBuffer)
           if (probe?.mime)
             sourceMime = probe.mime
         }
@@ -363,112 +372,43 @@ export class ForwardMediaPreparer {
     content.data = { text: '[图片发送失败]' }
   }
 
+  /**
+   * TG → QQ 方向取字节的**唯一入口**转出。
+   *
+   * 实现在 `shared/media/tgSource.ts`（原样搬走的分支顺序与日志）。`slowChannel` 等于
+   * 原来的 `Boolean(media)`：网关在不在决定 URL 下载走 30s 慢通道还是裸 fetch，
+   * 这个差异必须保留 —— 少了它，插件加载顺序一变就会多出 22s 等待。
+   */
   async ensureBufferOrPath(
     content: ImageContent | VideoContent | AudioContent | FileContent,
     options?: { forceDownload?: boolean, prefer?: 'buffer' | 'path' | 'url', ext?: string, filename?: string, prefix?: string },
   ): Promise<Uint8Array | string | undefined> {
-    const forceDownload = options?.forceDownload
-    const prefer = options?.prefer || 'buffer'
     const media = resolveMediaFeature(this.mediaSource)
-    this.logger.debug(`[ensureBufferOrPath] Start - content.type: ${content.type}, forceDownload: ${forceDownload}, prefer: ${prefer}`)
-    this.logger.debug(`[ensureBufferOrPath] content.data keys: ${Object.keys(content.data).join(', ')}`)
-
-    if (content.data.file) {
-      this.logger.debug(`[ensureBufferOrPath] content.data.file type: ${typeof content.data.file}, isBuffer: ${content.data.file instanceof Uint8Array}`)
-
-      if (content.data.file instanceof Uint8Array)
-        return content.data.file
-      if (typeof content.data.file === 'string') {
-        if (!forceDownload && !/^https?:\/\//.test(content.data.file)) {
-          try {
-            this.logger.debug(`Processing media:\n${JSON.stringify(content, null, 2)}`)
-            await this.fileIO.access(content.data.file)
-            this.logger.debug(`Media file exists locally: ${content.data.file}`)
-            return content.data.file
-          }
-          catch {
-            this.logger.debug(`Local media file not found or accessible, falling back to download: ${content.data.file}`)
-          }
-        }
-        this.logger.debug(`[ensureBufferOrPath] Attempting URL download from: ${content.data.file}`)
-        try {
-          const result = media
-            ? await media.downloadMedia(content.data.file)
-            : new Uint8Array(await (await fetch(content.data.file)).arrayBuffer())
-          this.logger.debug(`[ensureBufferOrPath] URL download result: ${result ? `buffer(${result.length})` : 'undefined'}`)
-          return result
-        }
-        catch (e) {
-          this.logger.warn(e, 'Failed to download media by url')
-        }
-      }
-      this.logger.debug(`[ensureBufferOrPath] Attempting TG object download. file object keys: ${Object.keys(content.data.file).join(', ')}`)
-      try {
-        const mediaObj = content.data.file as any
-        this.logger.debug(`[ensureBufferOrPath] TG Media object structure: ${JSON.stringify(mediaObj, null, 2).substring(0, 500)}`)
-
-        if (prefer === 'buffer') {
-          const buffer = await this.instance.tgBot.downloadMedia(mediaObj)
-          this.logger.debug(`Downloaded media buffer size: ${buffer?.length}`)
-
-          if (!buffer || buffer.length === 0) {
-            this.logger.warn('Downloaded buffer is empty, treating as failure')
-            return undefined
-          }
-          return buffer as Uint8Array
-        }
-
-        const urlOrPath = await this.instance.tgBot.downloadMediaToTempFile(mediaObj, {
-          prefix: options?.prefix,
-          filename: options?.filename,
-          ext: options?.ext,
-          returnType: prefer === 'path' ? 'path' : 'url',
-        })
-        this.logger.debug(`[ensureBufferOrPath] TG download to temp success: ${urlOrPath}`)
-        return urlOrPath
-      }
-      catch (e) {
-        this.logger.error(e, 'Failed to download media from TG object:')
-        this.logger.error(`[ensureBufferOrPath] TG download error details: ${e instanceof Error ? e.message : String(e)}`)
-      }
-    }
-    if (content.data.url && media) {
-      this.logger.debug(`[ensureBufferOrPath] Attempting download from content.data.url: ${content.data.url}`)
-      try {
-        const result = await media.downloadMedia(content.data.url)
-        this.logger.debug(`[ensureBufferOrPath] URL download from data.url result: ${result ? `buffer(${result.length})` : 'undefined'}`)
-        return result
-      }
-      catch (e) {
-        this.logger.error(e, '[ensureBufferOrPath] Failed to download from data.url:')
-      }
-    }
-    this.logger.warn('[ensureBufferOrPath] All download attempts failed, returning undefined')
-    return undefined
+    return await resolveTgMediaSource(content as any, { ...options, slowChannel: Boolean(media) }, {
+      tgBot: this.instance.tgBot,
+      fileIO: this.fileIO,
+      logger: this.logger as any,
+      // 网关在时仍由它下载（`MediaFeature.downloadMedia` 本身就是底包那份实现）；
+      // 网关不在时底包退回裸 fetch —— 与改造前逐字一致。
+      download: media ? (url: string) => media.downloadMedia(url) : undefined,
+    })
   }
 
+  /**
+   * 落盘到 `DATA_DIR/temp` 并（默认）返回 NapCat 可访问的 URL。
+   *
+   * 实现在 `shared/media/tempFile.ts` 的 `publishMediaBytes`；env 值仍从这里注入，
+   * 底包本身不读进程 env。
+   */
   async ensureFilePath(file: Uint8Array | string | undefined, ext?: string, forceLocal?: boolean) {
-    if (!file)
-      return undefined
-    if (file instanceof Uint8Array) {
-      const filename = `${Date.now()}-${Math.random().toString(36).substring(7)}${ext || ''}`
-      const tempDir = joinPath(env.DATA_DIR, 'temp')
-      await this.fileIO.mkdir(tempDir, { recursive: true })
-      const tempPath = joinPath(tempDir, filename)
-      await this.fileIO.write(tempPath, file)
-
-      if (!forceLocal) {
-        if (env.INTERNAL_WEB_ENDPOINT) {
-          return `${env.INTERNAL_WEB_ENDPOINT}/temp/${filename}`
-        }
-        if (env.WEB_ENDPOINT) {
-          return `${env.WEB_ENDPOINT}/temp/${filename}`
-        }
-        return `http://napgram-dev:8080/temp/${filename}`
-      }
-      return tempPath
-    }
-    return file
+    return await publishMediaBytes(file, {
+      ext,
+      forceLocal,
+      dataDir: env.DATA_DIR,
+      internalWebEndpoint: env.INTERNAL_WEB_ENDPOINT,
+      webEndpoint: env.WEB_ENDPOINT,
+      fileIO: this.fileIO,
+    })
   }
 
   async prepareAudioSource(audioContent: AudioContent, processedFile?: Uint8Array | string) {
@@ -511,7 +451,7 @@ export class ForwardMediaPreparer {
         }
       }
       if (buffer) {
-        const ft = await fileTypeFromBuffer(buffer)
+        const ft = await detectMediaType(buffer)
         if (!ft && audioContent.data.url && media) {
           const buf = await media.downloadMedia(audioContent.data.url)
           const tempPath = await this.ensureFilePath(buf, '.amr', true)
@@ -526,29 +466,9 @@ export class ForwardMediaPreparer {
     return source
   }
 
+  /** 等文件大小连续两次一致（实现在 `shared/media/localFile.ts`）。 */
   private async waitFileStable(filePath: string, attempts = 3, intervalMs = 150) {
-    if (!filePath)
-      return false
-    let lastSize = -1
-    for (let i = 0; i < attempts; i++) {
-      try {
-        const stat = await this.fileIO.stat(filePath)
-        if (stat.size > 0 && stat.size === lastSize) {
-          return true
-        }
-        lastSize = stat.size
-      }
-      catch {
-      }
-      await new Promise(r => setTimeout(r, intervalMs))
-    }
-    try {
-      await this.fileIO.access(filePath)
-      return true
-    }
-    catch {
-      return false
-    }
+    return await waitFileStable(filePath, { fileIO: this.fileIO }, attempts, intervalMs)
   }
 
   async convertAudioToOgg(source: Uint8Array | string): Promise<{ voicePath?: string, fallbackPath?: string }> {

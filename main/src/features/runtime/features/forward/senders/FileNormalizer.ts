@@ -1,20 +1,18 @@
 import type { MessageContent } from '@napgram/message-kit'
 import type { MediaFeatureSource } from './mediaSource.js'
 import { concatBytes } from '../../../../../shared/utils/binary.js'
-import { basename, joinPath, parsePath } from '../../../../../shared/utils/path.js'
+import { basename, parsePath } from '../../../../../shared/utils/path.js'
+import {
+  detectMediaType,
+  fetchRemoteMediaBytes,
+  findReadableNapCatPath,
+  readLocalMediaWithFallback,
+} from '../../../../../shared/media/index.js'
 import { convertWithFfmpeg } from '@napgram/media-kit'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import { Transformer } from '@napi-rs/image'
-import { fileTypeFromBuffer } from 'file-type'
 import { getLogger } from '../../../capabilities/logging.js'
 import { temp } from '../../../capabilities/temp.js'
-import {
-  fetchQqMedia,
-  isQqMediaUrl,
-  normalizeMediaUrl,
-  QQ_MEDIA_DIRECT_TIMEOUT_MS,
-} from '../../../../../shared/utils/qqMediaFetch.js'
-import { napCatMediaPathCandidates } from '../../../../../shared/utils/napcatMedia.js'
 import { resolveMediaFeature } from './mediaSource.js'
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return Boolean(value && typeof (value as any)[Symbol.asyncIterator] === 'function')
@@ -41,16 +39,19 @@ export class FileNormalizer {
    *
    * QQ 系 CDN（multimedia.nt.qq.com.cn / gchat.qpic.cn …）走 8s 直连并还原
    * `&amp;`：这些地址绕开 NapCat 才有意义，30s 慢通道只会把转发拖穿。
+   *
+   * 实现在 `shared/media/download.ts` 的 `fetchRemoteMediaBytes`（两个方向共用一份）；
+   * `slowChannel` 就是原来的 `Boolean(media)` —— 网关缺失时只能退回 8s 直连。
    */
   private async downloadHttp(url: string): Promise<Uint8Array> {
-    const target = normalizeMediaUrl(url) ?? url
     const media = resolveMediaFeature(this.mediaSource)
-    if (media && !isQqMediaUrl(target))
-      return await media.downloadMedia(target)
-    return await fetchQqMedia(target, {
-      timeoutMs: QQ_MEDIA_DIRECT_TIMEOUT_MS,
+    return await fetchRemoteMediaBytes(url, {
+      fileIO: this.fileIO,
       logger: this.logger as any,
       label: 'FileNormalizer',
+      slowChannel: Boolean(media),
+      // 网关在时仍由它下载（同一份实现）；不在时底包走 8s 直连。
+      download: media ? (url: string) => media.downloadMedia(url) : undefined,
     })
   }
 
@@ -104,7 +105,7 @@ export class FileNormalizer {
       return undefined
 
     try {
-      const type = await fileTypeFromBuffer(data)
+      const type = await detectMediaType(data)
       if (type?.ext) {
         const base = parsePath(fileName).name || 'file'
         fileName = `${base}.${type.ext}`
@@ -164,7 +165,7 @@ export class FileNormalizer {
       // gif 字节被命名成 media.jpg，对端就按静态图处理（或直接失败）。
       if (defaultExt === 'jpg' || defaultExt === 'gif') {
         try {
-          const type = await fileTypeFromBuffer(fileSrc)
+          const type = await detectMediaType(fileSrc)
           ext = type?.ext || defaultExt
           this.logger.debug(`Detected image type: ${ext}, mime: ${type?.mime}`)
         }
@@ -200,18 +201,8 @@ export class FileNormalizer {
       const originalLocal = contentData.file
 
       // 优先本地可读路径（已挂载 temp 卷 / nt_data 卷时可命中）
-      if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/')) {
-        for (const candidate of napCatMediaPathCandidates(contentData.file)) {
-          try {
-            await this.fileIO.access(candidate)
-            fileSrc = candidate
-            break
-          }
-          catch {
-            // ignore, fallback to url/file_id below
-          }
-        }
-      }
+      if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/'))
+        fileSrc = await findReadableNapCatPath(contentData.file, { fileIO: this.fileIO })
 
       // 优先远程 URL（NapCat raw_message 中的真实链接）
       if (!fileSrc && contentData.url) {
@@ -386,54 +377,13 @@ export class FileNormalizer {
 
   /**
    * 尝试读取本地文件，如果不存在则根据常见 NapCat 临时文件命名（去除 .数字 / (数字) 后缀）和同目录模糊匹配读取
+   *
+   * 实现在 `shared/media/localFile.ts`（挂载前缀候选也走同一份 `napCatMediaPathCandidates`）。
    */
   private async tryReadLocalWithFallback(src: string, fallbackName: string): Promise<{ data: Uint8Array, fileName: string } | undefined> {
-    const candidates: string[] = []
-    // NapCat 容器内的路径（`/app/.config/QQ/<nt_qq_*>/nt_data/...`）要能按
-    // `NAPCAT_NT_DATA_MOUNT` 换前缀读：只读挂载 nt_data 时这里直接命中。
-    candidates.push(...napCatMediaPathCandidates(src))
-
-    const parsed = parsePath(src)
-    const baseNoCount = parsed.name.replace(/\s*\(\d+\)$/, '').replace(/\.\d+$/, '')
-    if (baseNoCount !== parsed.name) {
-      candidates.push(joinPath(parsed.dir, `${baseNoCount}${parsed.ext}`))
-      candidates.push(joinPath(parsed.dir, baseNoCount))
-    }
-
-    // 去除多余的 .数字 结尾
-    const strippedDot = parsed.name.replace(/\.\d+$/, '')
-    if (strippedDot !== parsed.name) {
-      candidates.push(joinPath(parsed.dir, `${strippedDot}${parsed.ext}`))
-    }
-
-    // 尝试候选列表
-    for (const p of candidates) {
-      if (!p)
-        continue
-      try {
-        const buf = new Uint8Array(await this.fileIO.readBytes(p))
-        return { data: buf, fileName: basename(p) || fallbackName }
-      }
-      catch {
-        // continue
-      }
-    }
-
-    // 最后尝试同目录模糊匹配：找到前缀相同的文件
-    try {
-      const files = await this.fileIO.readdir(parsed.dir)
-      const match = files.find((f: string) => f.startsWith(baseNoCount))
-      if (match) {
-        const full = joinPath(parsed.dir, match)
-        const buf = new Uint8Array(await this.fileIO.readBytes(full))
-        return { data: buf, fileName: basename(full) || fallbackName }
-      }
-    }
-    catch (e) {
-      this.logger.warn(e, `Local media not accessible: ${src}`)
-    }
-
-    this.logger.warn(`Local media not accessible after fallback: ${src}`)
-    return undefined
+    return await readLocalMediaWithFallback(src, fallbackName, {
+      fileIO: this.fileIO,
+      logger: this.logger as any,
+    })
   }
 }
