@@ -14,7 +14,6 @@ import { getLogger } from '../../capabilities/logging.js'
 import { hasQ2tgSkipMarker } from '../../utils/QqLoopbackMarker.js'
 import { buildWorkModePrompt, hasConfiguredWorkMode, isWorkModeCommand, parseWorkMode, WORK_MODE_LABELS } from '../../work-mode-gate.js'
 import { PersonalPairProvisioner } from '../forward/services/PersonalPairProvisioner.js'
-import { isPairInactive } from '../forward/services/PairLifecycleService.js'
 import { AddFriendPickerHandler, AddGroupPickerHandler } from './handlers/AddGroupPickerHandler.js'
 import type { AddGroupCallbackContext } from './handlers/AddGroupPickerHandler.js'
 import { BindCommandHandler } from './handlers/BindCommandHandler.js'
@@ -37,6 +36,7 @@ import { CommandRegistry } from './services/CommandRegistry.js'
 import { InteractiveStateManager } from './services/InteractiveStateManager.js'
 import { ThreadIdExtractor } from './services/ThreadIdExtractor.js'
 import { addForwardPairWithChatType, findPairByQQWithChatType, findPairByTGWithChatType, formatQqChatTypeLabel, qqChatTypeFromMessage } from './utils/ForwardPairChatType.js'
+import { isPairRebindable, isPairStillBound } from './utils/PairBindingState.js'
 
 const logger = getLogger('CommandsFeature')
 
@@ -556,8 +556,9 @@ export class CommandsFeature {
     return {
       isAdmin: (userId: string) => this.permissionChecker.isAdmin(userId),
       isPersonalMode: () => this.isPersonalMode(),
-      isBoundLocally: (qqId: string) => !isPairInactive(this.findLoadedPair(chatType, qqId)),
-      isStaleLocally: (qqId: string) => isPairInactive(this.findLoadedPair(chatType, qqId)),
+      // 有效配对打 ✅；失效但可复活的打 ⚠️（点击=重新绑定）；硬停用的仍算已绑定
+      isBoundLocally: (qqId: string) => isPairStillBound(this.findLoadedPair(chatType, qqId)),
+      isStaleLocally: (qqId: string) => isPairRebindable(this.findLoadedPair(chatType, qqId)),
       findBoundPair: async (qqId: string) => {
         const forwardMap = this.instance.forwardPairs as ForwardMap | undefined
         if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
@@ -565,7 +566,7 @@ export class CommandsFeature {
         const pair = await findPairByQQWithChatType(forwardMap, this.instance.id, qqId, chatType)
         // 失效配对（TG 群被删，flags 带 PAIR_INACTIVE）在语义上等于没绑定：
         // 不把它当「已绑定」返回，点击才会落到 provisioner 的重新绑定流程。
-        if (!pair || isPairInactive(pair))
+        if (!pair || !isPairStillBound(pair))
           return undefined
         return { tgChatId: pair.tgChatId }
       },

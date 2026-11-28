@@ -34,7 +34,7 @@ const EXPECTED_COMMANDS: Array<{
   { name: 'bind', aliases: ['绑定'], description: '绑定指定 QQ 群到当前 TG 聊天', usage: '/bind <qq_group_id> [thread_id]', level: 1, adminOnly: true },
   { name: 'bindgroup', aliases: ['绑定群'], description: '绑定指定 QQ 群到当前 TG 聊天', usage: '/bindgroup <qq_group_id> [thread_id]', level: 1, adminOnly: true },
   { name: 'bindfriend', aliases: ['绑定好友'], description: '绑定指定 QQ 好友到当前 TG 聊天', usage: '/bindfriend <qq_user_id> [thread_id]', level: 1, adminOnly: true },
-  { name: 'addfriend', aliases: ['添加好友'], description: '为指定 QQ 好友创建 Telegram 群并绑定', usage: '/addfriend <qq_user_id>', level: 1, adminOnly: true },
+  { name: 'addfriend', aliases: ['添加好友'], description: '为 QQ 好友创建 Telegram 群并绑定（不带 QQ 号时列出可选好友）', usage: '/addfriend [qq_user_id]', level: 1, adminOnly: true },
   { name: 'addgroup', aliases: ['添加群'], description: '为 QQ 群创建 Telegram 群并绑定（不带群号时列出可选群）', usage: '/addgroup [qq_group_id]', level: 1, adminOnly: true },
   { name: 'unbind', aliases: ['解绑'], description: '解除当前 TG 聊天的绑定', usage: '/unbind [group|friend] [qq_id]', level: 1, adminOnly: true },
   { name: 'rm', aliases: ['撤回', 'recall'], description: '撤回消息', usage: '/rm [count]', level: 2, adminOnly: false },

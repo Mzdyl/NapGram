@@ -6,6 +6,8 @@ import { getTgFolderService } from './TgFolderService.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { getPersonalSyncService } from './PersonalSyncService.js'
 import { addForwardPairWithChatType, findPairByQQWithChatType } from '../../commands/utils/ForwardPairChatType.js'
+import { isPairRebindable } from '../../commands/utils/PairBindingState.js'
+import { clearPairInactive, isPairInactive } from './PairLifecycleService.js'
 import { normalizeAvatar } from '../utils/avatarImage.js'
 
 interface ProvisionedQQInfo {
@@ -222,7 +224,15 @@ export class PersonalPairProvisioner {
 
   private async provision(target: ProvisionedQQTarget): Promise<TypedForwardPair | undefined> {
     const existing = await findPairByQQWithChatType(this.forwardMap, this.instance.id, target.qqRoomId, target.qqChatType)
-    if (existing)
+    // 失效配对（TG 群被用户删掉 → PAIR_INACTIVE）在语义上等于没绑定：
+    // 不能直接把死配对返回给调用方，否则 /addgroup /addfriend 点击后既不建群也不改绑，
+    // 用户表现为「列表里还显示已绑定、点了没反应、也加不回来」。
+    // 这里放行到下面的建群流程，建完由 addForwardPairWithChatType 按
+    // (qqChatType, qqRoomId) 更新**原配对**的 tgChatId（不新增重复行）。
+    //
+    // 例外：被硬停用的配对（DISABLE_FORWARD/DISABLE_TG2Q，QQ 群解散、bot 被踢）
+    // 清不掉失效位，放行只会让每次调用都新建一个 TG 群，所以照旧直接返回。
+    if (existing && !isPairRebindable(existing))
       return existing
 
     const userBot = this.instance.tgUserBot
@@ -253,6 +263,12 @@ export class PersonalPairProvisioner {
     if (!pair)
       throw new Error('Personal pair auto provisioning did not create a forward pair')
 
+    // 重新绑定：原配对带着 PAIR_INACTIVE，tgChatId 已经改到新群，把失效位清掉让转发恢复。
+    // clearPairInactive 自己的语义：被硬停用（DISABLE_FORWARD / DISABLE_TG2Q）的配对不清，
+    // 那一类（QQ 群解散、bot 被踢）本来就要显式恢复，不能靠一次建群顺手复活。
+    if (existing && existing.id === pair.id && isPairRebindable(pair))
+      await this.reviveInactivePair(pair)
+
     // 建群后立刻补头像 + 邀请链接（对齐 Q2TG），失败只降级，不影响已经建立的绑定。
     await this.enrichProvisionedChat(target, tgChatId, pair.id)
 
@@ -266,6 +282,49 @@ export class PersonalPairProvisioner {
     }, 'Personal pair auto provisioned')
 
     return pair
+  }
+
+  /**
+   * 重新绑定后清 `PAIR_INACTIVE`（TG 群被删 → 重新建群 → 原配对改指新群）。
+   *
+   * 只清同步路径写的那一位；`clearPairInactive` 对硬停用（`DISABLE_FORWARD` /
+   * `DISABLE_TG2Q`，来自 QQ 群解散、bot 被踢）保持失效，这是它的既定语义。
+   */
+  private async reviveInactivePair(pair: TypedForwardPair): Promise<void> {
+    try {
+      const cleared = await clearPairInactive(pair)
+      if (cleared) {
+        logger.info({
+          instanceId: this.instance.id,
+          pairId: pair.id,
+          qqChatType: pair.qqChatType,
+          qqRoomId: String(pair.qqRoomId),
+          tgChatId: String(pair.tgChatId),
+        }, 'Personal pair re-bound: inactive marker cleared')
+      }
+      else {
+        logger.warn({
+          instanceId: this.instance.id,
+          pairId: pair.id,
+          qqChatType: pair.qqChatType,
+          qqRoomId: String(pair.qqRoomId),
+        }, 'Personal pair re-bound but inactive marker kept (pair was hard-stopped)')
+      }
+
+      // 建群走的 addForwardPairWithChatType 会 reload 一次；但内存里那条记录
+      // 仍可能带着旧 flags（例如走库回填出来的新行）。不清掉的话下一次点击
+      // 还会按「失效」处理 —— 每点一次多建一个群。这里补一次定向校验。
+      const loaded = typeof (this.forwardMap as any)?.findByQQ === 'function'
+        ? this.forwardMap.findByQQ({ type: pair.qqChatType, id: pair.qqRoomId })
+        : undefined
+      if (cleared && isPairInactive(loaded)) {
+        logger.debug({ pairId: pair.id }, 'Reloading forward map after re-bind: stale inactive flag in memory')
+        await this.forwardMap.reload()
+      }
+    }
+    catch (error) {
+      logger.warn({ error, pairId: pair.id }, 'Failed to clear inactive marker after re-bind')
+    }
   }
 
   /**
