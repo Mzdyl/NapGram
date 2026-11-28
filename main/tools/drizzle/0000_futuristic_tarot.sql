@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS "AdminAuditLog" (
 );
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "AdminSession" (
-	"id" text PRIMARY KEY DEFAULT 'gen_random_uuid()' NOT NULL,
+	"id" text PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"userId" integer NOT NULL,
 	"token" text NOT NULL,
 	"expiresAt" timestamp NOT NULL,
@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS "FlashPhotoView" (
 );
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "ForwardMultiple" (
-	"id" text PRIMARY KEY DEFAULT 'gen_random_uuid()' NOT NULL,
+	"id" text PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"resId" text NOT NULL,
 	"fileName" text NOT NULL,
 	"fromPairId" integer NOT NULL
@@ -138,7 +138,7 @@ CREATE TABLE IF NOT EXISTS "ForwardPair" (
 	"commandReplyList" text,
 	"notifyTelegram" boolean DEFAULT false NOT NULL,
 	"notifyQQ" boolean DEFAULT false NOT NULL,
-	"apiKey" text DEFAULT 'gen_random_uuid()' NOT NULL
+	"apiKey" text DEFAULT gen_random_uuid() NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "GlobalConfig" (

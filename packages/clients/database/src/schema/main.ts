@@ -180,7 +180,7 @@ export const forwardPair = pgTable('ForwardPair', {
     commandPolicy: text('commandPolicy'),
     notifyTelegram: boolean('notifyTelegram').default(false).notNull(),
     notifyQQ: boolean('notifyQQ').default(false).notNull(),
-    apiKey: text('apiKey').default('gen_random_uuid()').notNull(), // Should be UUID type ideally
+    apiKey: text('apiKey').default(sql`gen_random_uuid()`).notNull(), // 必须是函数默认值；写成字符串字面量会让所有省略 apiKey 的插入撞唯一索引
 }, (t) => ({
     uniqueQq: uniqueIndex('ForwardPair_qqChatType_qqRoomId_instanceId_key').on(t.qqChatType, t.qqRoomId, t.instanceId),
     uniqueTg: uniqueIndex('ForwardPair_tgChatId_tgThreadId_instanceId_key').on(t.tgChatId, t.tgThreadId, t.instanceId),
@@ -252,7 +252,7 @@ export const flashPhotoViewRelations = relations(flashPhotoView, ({ one }) => ({
 }));
 
 export const forwardMultiple = pgTable('ForwardMultiple', {
-    id: text('id').primaryKey().default('gen_random_uuid()'),
+    id: text('id').primaryKey().default(sql`gen_random_uuid()`),
     resId: text('resId').notNull(),
     fileName: text('fileName').notNull(),
     fromPairId: integer('fromPairId').notNull().references(() => forwardPair.id, { onDelete: 'cascade' }),
@@ -286,7 +286,7 @@ export const adminUserRelations = relations(adminUser, ({ many }) => ({
 }));
 
 export const adminSession = pgTable('AdminSession', {
-    id: text('id').primaryKey().default('gen_random_uuid()'),
+    id: text('id').primaryKey().default(sql`gen_random_uuid()`),
     userId: integer('userId').notNull().references(() => adminUser.id, { onDelete: 'cascade' }),
     token: text('token').notNull(),
     expiresAt: timestamp('expiresAt').notNull(),

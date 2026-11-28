@@ -3,7 +3,7 @@ import type { ForwardMap } from '../../../runtime-types.js'
 import type { QqChatType } from '../utils/ForwardPairChatType.js'
 import type { CommandContext } from './CommandContext.js'
 import { getLogger } from '../../../capabilities/logging.js'
-import { addForwardPairWithChatType, findPairByTGWithChatType, formatQqChatTypeLabel } from '../utils/ForwardPairChatType.js'
+import { addForwardPairWithChatType, findPairByTGWithChatType, formatQqChatTypeLabel, isForwardPairTgConflictError } from '../utils/ForwardPairChatType.js'
 
 const logger = getLogger('BindCommandHandler')
 
@@ -56,7 +56,15 @@ export class BindCommandHandler {
     }
 
     // add 会在已存在该 QQ 时更新 tgThreadId
+    // 该 TG 会话已被别的实例/别的配对占用时抛冲突错误：把真实原因和怎么解绑直接回给运维，不再假装绑定成功。
     const rec = await addForwardPairWithChatType(forwardMap, this.context.instance.id, qqTargetId, msg.chat.id, threadId, qqChatType)
+      .catch(async (error: unknown) => {
+        if (!isForwardPairTgConflictError(error))
+          throw error
+        await this.context.replyTG(msg.chat.id, `绑定失败：${error.message}`, threadId)
+        logger.warn(`Bind command refused: tg=${String(error.tgChatId)} boundBy=${error.boundInstanceId} boundPair=${error.boundPairId}`)
+        return undefined
+      })
     if (!rec) {
       await this.context.replyTG(msg.chat.id, '绑定失败：操作未生效，请重试', threadId)
       return

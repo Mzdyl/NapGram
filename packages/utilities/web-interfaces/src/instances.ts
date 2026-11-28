@@ -1,8 +1,81 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { requirePermission } from '@napgram/auth-kit'
-import { ApiResponse, count, db, desc, env, eq, getSystemOwners, schema } from './web-deps.js'
+import { ApiResponse, count, db, desc, env, eq, getSystemOwners, or, runtimeFileIO, schema } from './web-deps.js'
+import { joinPath } from './path-utils.js'
 import { createInstanceRuntimeContext } from './runtime-context.js'
+
+/** `session-<id>.db` 的伴生文件；SQLite WAL 模式下数据可能还在这两个文件里。 */
+const SESSION_DB_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const
+
+function resolveSessionDataDir(): string {
+  return (env as any).DATA_DIR || '/app/data'
+}
+
+/**
+ * 停掉运行时。
+ *
+ * 只删 DB 行不停 runtime = UI 显示已删除、进程还在收消息转发。
+ * 该方法在 `Instance` 上是 `stop(): Promise<void>`（会 dispose 连接并把自己从 registry 摘掉）。
+ * 停不下来就让删除失败，避免留下“看不见但还在跑”的实例。
+ */
+export async function stopInstanceRuntime(instance: any): Promise<boolean> {
+  if (!instance || typeof instance.stop !== 'function')
+    return false
+  await instance.stop()
+  return true
+}
+
+/**
+ * 清理实例的 Telegram 会话：`Session` 行 + `session-<id>.db`（含 -wal/-shm/-journal）。
+ *
+ * 保守策略：还有其它实例引用同一个 sessionId 时整条跳过（共享 bot session 的部署不能被连带清掉）。
+ */
+export async function cleanupInstanceSessions(
+  sessionIds: readonly (number | null | undefined)[],
+  dataDir: string = resolveSessionDataDir(),
+): Promise<{ sessions: number[], files: string[] }> {
+  const sessions: number[] = []
+  const files: string[] = []
+
+  const candidates = [...new Set(
+    sessionIds.filter((value): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0),
+  )]
+
+  for (const sessionId of candidates) {
+    const stillReferenced = await db.select({ id: schema.instance.id })
+      .from(schema.instance)
+      .where(or(
+        eq(schema.instance.botSessionId, sessionId),
+        eq(schema.instance.userSessionId, sessionId),
+      ))
+      .limit(1)
+    if (stillReferenced.length > 0)
+      continue
+
+    await db.delete(schema.session).where(eq(schema.session.id, sessionId))
+    sessions.push(sessionId)
+
+    for (const suffix of SESSION_DB_SUFFIXES) {
+      const filePath = joinPath(dataDir, `session-${sessionId}.db${suffix}`)
+      try {
+        await runtimeFileIO.stat(filePath)
+      }
+      catch {
+        continue // 文件不存在就是已经清过了
+      }
+      try {
+        await runtimeFileIO.unlink(filePath)
+        files.push(filePath)
+      }
+      catch {
+        // 删不掉不阻塞实例删除：文件权限问题留给运维，session 行已经清掉
+      }
+    }
+  }
+
+  return { sessions, files }
+}
 
 /**
  * 实例管理 API
@@ -424,18 +497,59 @@ export default async function (fastify: FastifyInstance) {
   /**
    * DELETE /api/admin/instances/:id
    * 删除实例
+   *
+   * 顺序必须是「停运行时 → 删行 → 清 session」，否则会留下 DB 里没有、进程还在转发的僵尸实例。
+   * `?force=true` 才会连同该实例的配对绑定一起删除（ForwardPair_instanceId_Instance_id_fk 是
+   * ON DELETE cascade，删实例行本来就会带走绑定，所以缺省先拦下来让运维确认）。
    */
   fastify.delete('/api/admin/instances/:id', {
     preHandler: requirePermission('instances:write'),
   }, async (request, reply) => {
     const { id } = request.params as { id: string }
     const auth = (request as any).auth
+    const query = (request.query ?? {}) as Record<string, any>
+    const force = query.force === true || query.force === 'true' || query.force === '1'
+
+    const instanceId = Number.parseInt(id, 10)
+    if (!Number.isFinite(instanceId)) {
+      return reply.code(400).send(ApiResponse.error('Invalid instance id'))
+    }
 
     try {
+      const existingArr = await db.select().from(schema.instance)
+        .where(eq(schema.instance.id, instanceId))
+      const existing = existingArr[0]
+      if (!existing) {
+        return reply.code(404).send(ApiResponse.error('Instance not found'))
+      }
+
+      const [pairCountRow] = await db.select({ value: count() }).from(schema.forwardPair)
+        .where(eq(schema.forwardPair.instanceId, instanceId))
+      const pairCount = Number(pairCountRow?.value ?? 0)
+
+      // 配对绑定默认不删：删实例行会级联带走它们，必须由运维显式确认。
+      if (pairCount > 0 && !force) {
+        return reply.code(409).send({
+          ...ApiResponse.error(
+            `实例 #${instanceId} 仍有 ${pairCount} 个配对绑定，删除实例会一并删除这些绑定。`
+            + '请先在配对管理里解绑，或带 ?force=true 重试。',
+          ),
+          code: 'INSTANCE_HAS_PAIRS',
+          pairCount,
+        })
+      }
+
+      // 1) 先停运行时（停不掉就报错，不留下还在转发的僵尸实例）
+      const runtimeStopped = await stopInstanceRuntime(runtimeContext.getInstance(instanceId))
+
+      // 2) 再删 DB 行（pairs 由外键级联清掉，force 已确认）
       const instanceArr = await db.delete(schema.instance)
-        .where(eq(schema.instance.id, Number.parseInt(id)))
+        .where(eq(schema.instance.id, instanceId))
         .returning()
-      const instance = instanceArr[0]
+      const instance = instanceArr[0] ?? existing
+
+      // 3) 清 session 行 + session-<id>.db
+      const cleanup = await cleanupInstanceSessions([existing.botSessionId, existing.userSessionId])
 
       // 审计日志
       const { AuthService } = await import('@napgram/auth-kit')
@@ -447,12 +561,26 @@ export default async function (fastify: FastifyInstance) {
         {
           owner: instance.owner.toString(),
           workMode: instance.workMode,
+          runtimeStopped,
+          removedPairs: pairCount,
+          removedSessions: cleanup.sessions,
+          removedSessionFiles: cleanup.files,
         },
         request.ip,
         request.headers['user-agent'],
       )
 
-      return ApiResponse.success(undefined, 'Instance deleted successfully')
+      return ApiResponse.success(
+        {
+          runtimeStopped,
+          removedPairs: pairCount,
+          removedSessions: cleanup.sessions,
+          removedSessionFiles: cleanup.files,
+        },
+        pairCount > 0
+          ? `Instance deleted successfully (runtime stopped, ${pairCount} pair bindings removed by cascade)`
+          : 'Instance deleted successfully (runtime stopped)',
+      )
     }
     catch (error: any) {
       if (error.code === 'P2025') {

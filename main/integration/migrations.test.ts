@@ -183,3 +183,48 @@ test('serializes concurrent replicas before inspecting pending migrations', asyn
   expect(Array.from(await db`SELECT count(*)::int AS count, count(DISTINCT created_at)::int AS distinct_count
     FROM drizzle.__drizzle_migrations`)).toEqual([{ count: journal.entries.length, distinct_count: journal.entries.length }])
 })
+
+test('gives every id/apiKey column a working gen_random_uuid() default', async () => {
+  const { db, run } = await createDatabase()
+  const result = await run()
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+
+  // 字面量默认值在这里会长成 `'gen_random_uuid()'::text`，那正是线上炸掉的形态
+  const defaults = Array.from(await db<{ table: string, column: string, default: string | null }[]>`
+    SELECT table_name AS table, column_name AS column, column_default AS default
+    FROM information_schema.columns
+    WHERE (table_name, column_name) IN (
+      ('ForwardPair', 'apiKey'),
+      ('ForwardMultiple', 'id'),
+      ('AdminSession', 'id')
+    )
+    ORDER BY table_name`)
+  expect(defaults).toEqual([
+    { table: 'AdminSession', column: 'id', default: 'gen_random_uuid()' },
+    { table: 'ForwardMultiple', column: 'id', default: 'gen_random_uuid()' },
+    { table: 'ForwardPair', column: 'apiKey', default: 'gen_random_uuid()' },
+  ])
+
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+  // 每条 INSERT 都**省略**默认值列：第二次插入就是线上那种 duplicate key
+  await db`INSERT INTO "Instance" (id) VALUES (1)`
+  await db`INSERT INTO "AdminUser" (username, "passwordHash") VALUES ('u1', 'h'), ('u2', 'h')`
+  await db`INSERT INTO "AdminSession" ("userId", token, "expiresAt")
+    VALUES (1, 'token-1', now()), (2, 'token-2', now())`
+  await db`INSERT INTO "ForwardPair" ("qqRoomId", "tgChatId", "instanceId")
+    VALUES (101, -100, 1), (102, -200, 1)`
+  await db`INSERT INTO "ForwardMultiple" ("resId", "fileName", "fromPairId")
+    VALUES ('res-1', 'file-1', 1), ('res-2', 'file-2', 2)`
+
+  const adminIds = Array.from(await db<{ value: string }[]>`SELECT id AS value FROM "AdminSession" ORDER BY token`)
+  const pairKeys = Array.from(await db<{ value: string }[]>`SELECT "apiKey" AS value FROM "ForwardPair" ORDER BY id`)
+  const multipleIds = Array.from(await db<{ value: string }[]>`SELECT id AS value FROM "ForwardMultiple" ORDER BY id`)
+
+  for (const column of [adminIds, pairKeys, multipleIds]) {
+    expect(column).toHaveLength(2)
+    expect(column[0].value).not.toBe(column[1].value)
+    for (const row of column)
+      expect(row.value).toMatch(uuid)
+  }
+})

@@ -37,6 +37,8 @@ const { db } = await import('@napgram/db-kit')
 const {
   addForwardPairWithChatType,
   clearForwardPairByQQCache,
+  FORWARD_PAIR_TG_CONFLICT,
+  ForwardPairTgConflictError,
   findPairByQQWithChatType,
   findPairByTGWithChatType,
   formatQqChatTypeLabel,
@@ -244,19 +246,46 @@ describe('forwardPairChatType', () => {
       .toThrow('数据库尚未应用个人模式迁移，无法绑定 QQ 好友')
   })
 
-  it('returns existing TG pair when it conflicts with a different QQ pair', async () => {
-    const existingTg = { id: 20, qqChatType: 'group' } as any
-    const existingQq = createRawPair({ id: 21, qqChatType: 'group' })
+  it('throws a readable conflict instead of silently returning the existing TG pair', async () => {
+    // 本实例里这个 TG 会话已经绑给另一条 QQ 配对
+    const existingTg = createRawPair({ id: 20, qqChatType: 'group', instanceId: 4, qqRoomId: '30003' })
     const forwardMap = createForwardMap({
       findByTG: mock().mockReturnValue(existingTg),
+      findByQQ: mock().mockReturnValue(undefined),
+    })
+    db.execute.mockResolvedValue(queryResult())
+
+    const error = await addForwardPairWithChatType(forwardMap, 7, 20002, -10040004, undefined, 'group')
+      .then(() => null, (error: unknown) => error as any)
+
+    expect(error).toBeInstanceOf(ForwardPairTgConflictError)
+    expect(error.code).toBe(FORWARD_PAIR_TG_CONFLICT)
+    expect(error.boundInstanceId).toBe(4)
+    expect(error.boundQqRoomId).toBe(BigInt(30003))
+    expect(error.message).toContain('该 TG 会话已被实例 #4 绑定')
+    expect(error.message).toContain('/unbind')
+    expect(forwardMap.reload).not.toHaveBeenCalled()
+  })
+
+  it('rejects a new pair when another instance already owns the same TG chat', async () => {
+    // 本实例内存表里没有：冲突只能靠插入前的全库归属查询发现
+    const forwardMap = createForwardMap({
+      findByTG: mock().mockReturnValue(undefined),
+      findByQQ: mock().mockReturnValue(undefined),
     })
     db.execute
       .mockResolvedValueOnce(queryResult())
-      .mockResolvedValueOnce(queryResult([existingQq]))
+      .mockResolvedValueOnce(queryResult([{ id: 30, instanceId: 2, qqRoomId: '40004' }]))
 
-    const pair = await addForwardPairWithChatType(forwardMap, 7, 20002, -10040004, undefined, 'group')
+    const error = await addForwardPairWithChatType(forwardMap, 7, 20002, -10040004, undefined, 'group')
+      .then(() => null, (error: unknown) => error as any)
 
-    expect(pair).toBe(existingTg)
+    expect(error).toBeInstanceOf(ForwardPairTgConflictError)
+    expect(error.boundInstanceId).toBe(2)
+    expect(error.boundQqRoomId).toBe(BigInt(40004))
+    expect(error.message).toContain('该 TG 会话已被实例 #2 绑定')
+    // calls[0]=QQ 反查, calls[1]=跨实例归属查询；没有任何 INSERT
+    expect(db.execute).toHaveBeenCalledTimes(2)
     expect(forwardMap.reload).not.toHaveBeenCalled()
   })
 
@@ -270,6 +299,7 @@ describe('forwardPairChatType', () => {
     })
     db.execute
       .mockResolvedValueOnce(queryResult([existingQq]))
+      .mockResolvedValueOnce(queryResult()) // 跨实例归属查询：没人占着
       .mockResolvedValueOnce(queryResult([], 1))
 
     const pair = await addForwardPairWithChatType(forwardMap, 7, 20002, -10040004, BigInt(9), 'group', {
@@ -280,8 +310,9 @@ describe('forwardPairChatType', () => {
     })
 
     expect(pair).toBe(reloaded)
-    expect(db.execute).toHaveBeenCalledTimes(2)
-    expect((db.execute.mock.calls[1][0] as any).values).toEqual([
+    expect(db.execute).toHaveBeenCalledTimes(3)
+    // calls[0]=QQ 反查, calls[1]=跨实例归属检查, calls[2]=UPDATE
+    expect((db.execute.mock.calls[2][0] as any).values).toEqual([
       BigInt(-10040004),
       BigInt(9),
       'group',
@@ -311,7 +342,8 @@ describe('forwardPairChatType', () => {
       autoCreated: true,
     })).rejects.toThrow('绑定失败：操作未生效，请重试')
 
-    expect((db.execute.mock.calls[1][0] as any).values.slice(0, 10)).toEqual([
+    // calls[0]=QQ 反查, calls[1]=跨实例归属检查, calls[2]=INSERT
+    expect((db.execute.mock.calls[2][0] as any).values.slice(0, 10)).toEqual([
       BigInt(20002),
       BigInt(-10040004),
       null,

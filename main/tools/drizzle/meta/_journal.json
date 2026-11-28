@@ -57,6 +57,13 @@
       "when": 1791389298157,
       "tag": "0007_qq_official_bot",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1793590000000,
+      "tag": "0008_forward_pair_api_key_default",
+      "breakpoints": true
     }
   ]
 }

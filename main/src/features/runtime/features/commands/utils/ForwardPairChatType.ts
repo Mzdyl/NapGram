@@ -22,6 +22,55 @@ export interface ForwardPairMetadata {
   nicknameMode?: string | null
 }
 
+export const FORWARD_PAIR_TG_CONFLICT = 'FORWARD_PAIR_TG_CONFLICT'
+
+export interface ForwardPairTgConflictDetails {
+  tgChatId: string | number | bigint
+  tgThreadId?: bigint | null
+  /** 已持有该 TG 会话的实例。 */
+  instanceId: number
+  pairId?: number | null
+  qqRoomId?: string | number | bigint | null
+}
+
+/**
+ * 同一个 TG 会话只能被一个实例/一条配对占用。
+ *
+ * 以前这种情况会**静默**返回旧配对（调用方以为绑定成功，实际一条都没改），
+ * 现在抛这个错误，让 `/bind` 与网页端把真实原因（哪个实例占着、怎么解绑）告诉运维。
+ */
+export class ForwardPairTgConflictError extends Error {
+  readonly code = FORWARD_PAIR_TG_CONFLICT
+  readonly tgChatId: bigint
+  readonly tgThreadId: bigint | null
+  readonly boundInstanceId: number
+  readonly boundPairId: number | null
+  readonly boundQqRoomId: bigint | null
+
+  constructor(details: ForwardPairTgConflictDetails) {
+    const threadLabel = details.tgThreadId ? ` 的话题 ${details.tgThreadId}` : ''
+    const qqLabel = details.qqRoomId === null || details.qqRoomId === undefined
+      ? ''
+      : `，已绑定到 QQ ${details.qqRoomId}`
+    super(
+      `该 TG 会话${threadLabel}已被实例 #${details.instanceId} 绑定${qqLabel}，本次绑定未做任何改动。`
+      + `如需改绑：先在实例 #${details.instanceId} 上解绑（Telegram 里发送 /unbind，或管理端删除该配对），再重试。`,
+    )
+    this.name = 'ForwardPairTgConflictError'
+    this.tgChatId = BigInt(details.tgChatId)
+    this.tgThreadId = details.tgThreadId ?? null
+    this.boundInstanceId = Number(details.instanceId)
+    this.boundPairId = details.pairId ?? null
+    this.boundQqRoomId = details.qqRoomId === null || details.qqRoomId === undefined
+      ? null
+      : BigInt(details.qqRoomId)
+  }
+}
+
+export function isForwardPairTgConflictError(error: unknown): error is ForwardPairTgConflictError {
+  return error instanceof Error && (error as any).code === FORWARD_PAIR_TG_CONFLICT
+}
+
 const CHAT_TYPE_ALIASES: Record<string, QqChatType> = {
   group: 'group',
   groups: 'group',
@@ -152,6 +201,35 @@ async function selectPairByQQ(
     LIMIT 1
   `)
   return rows[0] ? normalizeRawPair(rows[0]) : undefined
+}
+
+/**
+ * 查这个 TG 会话（含话题）在整个库里被哪条配对占着 —— **跨实例**。
+ *
+ * `ForwardMap.findByTG` 只覆盖本实例，所以“别的实例已经绑了这个群”在内存表里看不见；
+ * 而 `ForwardPair_tgChatId_tgThreadId_instanceId_key` 把 instanceId 也算进了唯一键，
+ * 数据库也不会替我们挡这一刀。插入前必须显式查一次，否则两个实例会同时往同一个群转发。
+ */
+async function selectPairOwnerByTgTarget(
+  tgChatId: string | number | bigint,
+  tgThreadId: bigint | null,
+): Promise<{ pairId: number, instanceId: number, qqRoomId: bigint } | undefined> {
+  const rows = await executeRows<any>(sql`
+    SELECT "id", "instanceId", "qqRoomId"
+    FROM "ForwardPair"
+    WHERE "tgChatId" = ${BigInt(tgChatId)}
+      AND "tgThreadId" IS NOT DISTINCT FROM ${tgThreadId}::bigint
+    ORDER BY "instanceId", "id"
+    LIMIT 1
+  `)
+  const row = rows[0]
+  if (!row)
+    return undefined
+  return {
+    pairId: Number(row.id),
+    instanceId: Number(row.instanceId),
+    qqRoomId: BigInt(row.qqRoomId),
+  }
 }
 
 function findLoadedPairById(forwardMap: ForwardMap, pairId: number): ForwardPairRecord | undefined {
@@ -355,11 +433,32 @@ export async function addForwardPairWithChatType(
   const existingByTG = await findPairByTGWithChatType(forwardMap, tgChatId, tgThreadId, false)
   const existingByQQ = await findPairByQQWithChatType(forwardMap, instanceId, qqRoomId, chatType)
 
+  // 这个 TG 会话已经属于另一条配对：以前这里直接 return 旧对象，
+  // 调用方拿到 200/“绑定成功”却什么都没改。现在明确报冲突。
   if (existingByTG && (!existingByQQ || existingByTG.id !== existingByQQ.id)) {
-    return existingByTG
+    throw new ForwardPairTgConflictError({
+      tgChatId,
+      tgThreadId: normalizedThreadId,
+      instanceId: existingByTG.instanceId ?? instanceId,
+      pairId: existingByTG.id,
+      qqRoomId: existingByTG.qqRoomId,
+    })
   }
 
   try {
+    // 内存表只覆盖本实例：插入/改绑之前都要查一次全库归属，
+    // 否则两个实例会各自绑同一个 TG 群，然后同时往那边转发。
+    const owner = await selectPairOwnerByTgTarget(tgChatId, normalizedThreadId)
+    if (owner && owner.pairId !== existingByQQ?.id) {
+      throw new ForwardPairTgConflictError({
+        tgChatId,
+        tgThreadId: normalizedThreadId,
+        instanceId: owner.instanceId,
+        pairId: owner.pairId,
+        qqRoomId: owner.qqRoomId,
+      })
+    }
+
     if (existingByQQ) {
       await db.execute(sql`
         UPDATE "ForwardPair"
