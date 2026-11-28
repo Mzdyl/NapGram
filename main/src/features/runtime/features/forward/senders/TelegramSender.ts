@@ -18,13 +18,19 @@ import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { formatSenderLabel } from '../utils/emoji.js'
 import { formatForwardBrief } from '../utils/forwardBrief.js'
-import { renderContent } from '../utils/render.js'
+import { isTextTooLongError, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
 import { MediaSender } from './MediaSender.js'
 import { RichHeaderBuilder } from './RichHeaderBuilder.js'
 
 const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳', '🎰'])
+
+/**
+ * Telegram 的媒体 caption 上限（服务端超了直接 MEDIA_CAPTION_TOO_LONG）。
+ * 昵称 + 正文超出这个长度时不能硬塞：切一段留在 caption 上，剩下的另发一条文本。
+ */
+const TG_CAPTION_MAX_LENGTH = 1024
 
 export class TelegramSender {
   private readonly logger = getLogger('ForwardFeature')
@@ -56,21 +62,20 @@ export class TelegramSender {
     // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
     // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
     const senderLabel = formatSenderLabel(msg.sender.name, msg.sender.id)
-    let header = showQQToTGNickname && senderLabel ? `${senderLabel}:\n` : ''
+    // 昵称头现在只剩「一段纯文本」这一种形态：要么并进文本消息，要么并进媒体的 caption，
+    // 绝不单独发一条（用户要的是「一条 QQ 消息 = 一个气泡」，对齐 Q2TG）。
+    let pendingLabel = showQQToTGNickname && senderLabel ? `${senderLabel}:` : ''
     let textParts: string[] = []
-
-    let richHeaderUsed = false
 
     const disableFlag = pair ? ((pair.flags | this.instance.flags) & flags.DISABLE_RICH_HEADER) : 0
     const useRichHeader = pair && env.WEB_ENDPOINT && !disableFlag && showQQToTGNickname
 
+    // 富头卡片（small web preview）只能挂在「纯文本消息」上：它和文本是同一条气泡，不增加条数。
+    // 一旦本条 QQ 消息里出现媒体，卡片没有位置可挂（caption 只放纯文本），
+    // 身份信息退回文本昵称 —— 气泡数优先。
     let richHeaderUrl: string | undefined
     if (useRichHeader) {
       richHeaderUrl = this.richHeaderBuilder.generateRichHeaderUrl(pair.apiKey, msg.sender.id, showQQToTGNickname ? (msg.sender.name || '') : ' ')
-      richHeaderUsed = true
-      // Rich Header已包含用户信息，文本消息不再重复显示 Header；
-      // 媒体前会单独发一张富头卡片（sendMediaHeader），不再把昵称挂到 caption 上
-      header = ''
     }
 
     const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
@@ -83,82 +88,96 @@ export class TelegramSender {
     }
 
     let lastSent: any = null
-    // Media batching for Media Group支持
+    // 同一条 QQ 消息里的图片/视频攒成一个相册（Telegram 的 media group 只收 photo/video）
     const mediaBatch: MessageContent[] = []
 
     /**
-     * 把「昵称头 + 已攒的文本」合成一条发出去。
-     * 注意：TG 的 caption 永远在媒体下方，所以昵称要在媒体上方就只能先单独发一条。
+     * 取出「昵称 + 待发文本」并把两者消费掉：一条 QQ 消息只带一次昵称，
+     * 卡片 URL 一并消费，避免后面的气泡把人名再重复一遍。
      */
-    const sendPendingText = async (): Promise<any> => {
-      if (textParts.length === 0 && !header) {
-        return null
-      }
-      const { text, params } = this.richHeaderBuilder.applyRichHeader(
-        header + textParts.join(' '),
-        richHeaderUsed ? richHeaderUrl : undefined,
-      )
-      const sent = await chat.sendMessage(text, telegramSend.applyTelegramReplyTo(params, replyTo))
+    const takeCaption = (): string => {
+      const body = textParts.join(' ').trim()
+      const label = pendingLabel
       textParts = []
-      richHeaderUsed = false
-      header = ''
-      return sent
+      pendingLabel = ''
+      richHeaderUrl = undefined
+      return [label, body].filter(Boolean).join('\n')
     }
 
     /**
-     * 媒体发送前把「昵称头」落到一条独立消息（群/频道），保证顺序是「昵称在上、媒体在下」。
-     * - 有文本：昵称 + 文本合成一条，不拆成两条
-     * - 富头模式：发富头卡片（"发来一张图片" 之类），卡片只用于这种独立文本消息
-     * - 私聊：header 已经在入口清空，这里什么都不发
-     * replyTo（含 forum topic 的 threadId）与后续媒体完全一致，两条消息落在同一个 topic。
+     * caption 上限 1024（服务端 MEDIA_CAPTION_TOO_LONG）。
+     * 超出的部分切出来单发：宁可多一个气泡，也不能吞字。尽量切在换行/空格处，别把词劈开。
      */
-    const sendMediaHeader = async (actionText: string): Promise<void> => {
-      if (textParts.length > 0) {
-        await sendPendingText()
+    const splitCaption = (text: string): { caption: string, overflow: string } => {
+      if (text.length <= TG_CAPTION_MAX_LENGTH)
+        return { caption: text, overflow: '' }
+      const head = text.slice(0, TG_CAPTION_MAX_LENGTH)
+      const cut = Math.max(head.lastIndexOf('\n'), head.lastIndexOf(' '))
+      const keep = cut >= Math.floor(TG_CAPTION_MAX_LENGTH / 2) ? head.slice(0, cut) : head
+      return { caption: keep.trimEnd(), overflow: text.slice(keep.length).trim() }
+    }
+
+    const sendPlainText = async (text: string, richHeader?: string): Promise<void> => {
+      if (!text)
+        return
+      const { text: out, params } = this.richHeaderBuilder.applyRichHeader(text, richHeader)
+      const body = typeof out === 'string' ? out : String((out as any)?.text ?? '')
+      const sent = await this.sendTextChunked(chat, body, params, replyTo)
+      if (sent)
+        lastSent = sent
+    }
+
+    /**
+     * 把攒下的「文本 + 媒体」一次发完（Q2TG 的形态）：
+     * - 只有文本：一条消息（富头卡片也挂这条）→ 1 个气泡
+     * - 有媒体：文本进 caption，媒体本体同一条 → 1 个气泡；invert 让文字在上、媒体在下
+     * - caption 装不下：媒体照发，溢出的文本在媒体之后补一条
+     */
+    const flushPending = async (): Promise<void> => {
+      if (mediaBatch.length === 0) {
+        const body = textParts.join(' ').trim()
+        if (!body && !pendingLabel)
+          return
+        const card = richHeaderUrl
+        const label = pendingLabel
+        textParts = []
+        pendingLabel = ''
+        richHeaderUrl = undefined
+        // 有富头卡片时人名由卡片承担，同一条消息里不再重复
+        await sendPlainText(card ? (body || label) : [label, body].filter(Boolean).join('\n'), card)
         return
       }
-      if (richHeaderUsed && richHeaderUrl) {
-        const { text, params } = this.richHeaderBuilder.applyRichHeader(actionText, richHeaderUrl)
-        try {
-          await chat.sendMessage(text, telegramSend.applyTelegramReplyTo(params, replyTo))
-        }
-        catch (e) {
-          this.logger.warn(e, 'Failed to send Rich Header before media:')
-        }
-        richHeaderUsed = false
-        header = ''
-        return
-      }
-      if (header) {
-        await sendPendingText()
+
+      const { caption, overflow } = splitCaption(takeCaption())
+      const items = mediaBatch.splice(0, mediaBatch.length)
+      // 单张也走 sendMediaGroup：它内部会把单张转给 sendMediaToTG（caption 一路传下去），
+      // 保证「1 张」和「1 组」是同一条代码路径，不会各自漂移。
+      const sent = await this.mediaSender.sendMediaGroup(
+        chat,
+        items,
+        caption,
+        replyToMsgId,
+        pair,
+        '',
+        false,
+        undefined,
+        msg.id,
+        this.sendMediaToTG.bind(this),
+      )
+      if (sent)
+        lastSent = sent
+
+      if (overflow) {
+        this.logger.warn(`[Forward] caption 超过 ${TG_CAPTION_MAX_LENGTH} 字符，多出的 ${overflow.length} 字符另发一条文本（qqMsgId=${msg.id || '-'}）`)
+        await sendPlainText(overflow)
       }
     }
 
-    const flushMediaBatch = async () => {
-      if (mediaBatch.length > 0) {
-        // 一条相册只发一次昵称，且在相册前面（富头模式下卡片文案按条数区分）
-        const single = mediaBatch.length === 1 ? mediaBatch[0] : undefined
-        const actionText = single
-          ? (single.type === 'video' ? '发来一段视频' : '发来一张图片')
-          : '发来一组图文消息：'
-        await sendMediaHeader(actionText)
-        lastSent = await this.mediaSender.sendMediaGroup(
-          chat,
-          mediaBatch,
-          '', // 昵称已在上面单独发过，媒体组不再挂 caption
-          replyToMsgId,
-          pair,
-          '',
-          richHeaderUsed,
-          richHeaderUrl,
-          msg.id,
-          this.sendMediaToTG.bind(this), // Pass sendMediaToTG as callback
-        ) || lastSent
-
-        mediaBatch.length = 0
-        richHeaderUsed = false // Consumed by media
-        header = ''
-      }
+    // 相册成员判定：只有图片/视频能进 Telegram 相册；闪照不带 spoiler 语义，必须单发。
+    const isAlbumItem = (item: MessageContent): boolean => {
+      if (item.type !== 'image' && item.type !== 'video')
+        return false
+      return !(item.type === 'image' && (item as any).data?.isSpoiler === true)
     }
 
     for (const content of msg.content) {
@@ -172,99 +191,74 @@ export class TelegramSender {
         case 'text':
         case 'at':
         case 'face':
-          if (content.type === 'text' && content.data.text) {
-            const text = content.data.text.trim()
-            if (text === '[图片]' || text === '[视频]' || text === '[语音]') {
-              break
-            }
-          }
+          // 占位符哨兵改成**内部字段**（`data.placeholder === true`），不再匹配正文：
+          // 以前正文恰好等于 `[图片]`/`[视频]`/`[语音]` 就整段吞掉，用户手打这三个字也会消失。
+          if ((content.data as any)?.placeholder === true)
+            break
 
-          // 昵称在上、媒体在下：文本绝不能进 caption（caption 天生在媒体下方）。
-          // 媒体组进行中先把它落盘成相册，文本再进下一个待发批次。
-          if (mediaBatch.length > 0) {
-            await flushMediaBatch()
-          }
+          // 文本不再抢在媒体前面单发：它并进本条消息里媒体的 caption，
+          // 由 invert 保证「文字在上、图片在下」，整条只占 1 个气泡。
           textParts.push(this.contentRenderer(content))
           break
 
         case 'image':
         case 'video': {
-          // R5: 闪照不能进 Media Group —— MediaSender.sendMediaGroup 自己组包时不带 spoiler，
-          // 一旦混进批次语义就丢了。先把已攒的媒体发掉，再单独发这一张。
-          if (content.type === 'image' && (content as any).data?.isSpoiler === true) {
-            await flushMediaBatch()
-            await sendMediaHeader('发来一张图片')
-            lastSent = await this.sendMediaToTG(chat, '', content, replyToMsgId, pair, richHeaderUsed, richHeaderUrl, msg.id) || lastSent
-            richHeaderUsed = false
-            header = ''
-            break
+          // 相册里混进不可成组的成员（闪照）时先把已攒的相册落盘
+          if (mediaBatch.length > 0 && (!isAlbumItem(content) || !isAlbumItem(mediaBatch[0]))) {
+            await flushPending()
           }
-
-          // Send any pending text first (昵称也要先于媒体落地)
-          if (textParts.length > 0) {
-            await sendPendingText()
-          }
-
-          // Add to media batch
           mediaBatch.push(content)
           break
         }
 
         case 'sticker': {
           // R6: QQ 商城表情（mface）以前落到 default，被 renderContent 变成 "[sticker]" 文本。
-          // 贴纸不能进 Media Group（TG 只允许 photo/video），所以先 flush 再单发。
           const stickerSrc = (content as any).data?.file || (content as any).data?.url
           if (!stickerSrc) {
             // 没有媒体源（NapCat 只给了 emoji/summary）时退回文本，别让整条消息消失
-            await flushMediaBatch()
             textParts.push(this.contentRenderer(content))
             break
           }
-
-          await flushMediaBatch()
-          await sendMediaHeader('发来一个表情')
-
-          lastSent = await this.sendMediaToTG(chat, '', content, replyToMsgId, pair, richHeaderUsed, richHeaderUrl, msg.id) || lastSent
-          richHeaderUsed = false
-          header = ''
+          if (mediaBatch.length > 0) {
+            await flushPending()
+          }
+          mediaBatch.push(content)
           break
         }
 
         case 'audio':
         case 'file':
-          // These can't be in Media Group, flush batch first
-          await flushMediaBatch()
-
-          // 昵称先落地（富头模式则发对应卡片），再发媒体本体
-          await sendMediaHeader(content.type === 'audio' ? '发来一条语音' : '发来一个文件')
-
-          lastSent = await this.sendMediaToTG(chat, '', content, replyToMsgId, pair, richHeaderUsed, richHeaderUrl, msg.id) || lastSent
-          richHeaderUsed = false
-          header = ''
+          // 相册只为图片/视频服务：先把相册落盘，语音/文件自己带上 caption（1 个气泡）
+          if (mediaBatch.length > 0) {
+            await flushPending()
+          }
+          lastSent = (await this.sendMediaToTG(chat, takeCaption(), content, replyToMsgId, pair, false, undefined, msg.id)) || lastSent
           break
 
-        case 'forward':
-          await flushMediaBatch()
-          await sendMediaHeader('发来一条转发消息：')
-          lastSent = await this.sendForwardToTG(chat, content, pair, replyToMsgId, '', richHeaderUsed) || lastSent
+        case 'forward': {
+          if (mediaBatch.length > 0) {
+            await flushPending()
+          }
+          const caption = takeCaption()
+          lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '', false)) || lastSent
           break
+        }
 
         case 'location':
-          await flushMediaBatch()
-          await sendMediaHeader('发来一个位置')
-
-          lastSent = await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, '', richHeaderUsed, richHeaderUrl) || lastSent
-          richHeaderUsed = false
-          header = ''
+          if (mediaBatch.length > 0) {
+            await flushPending()
+          }
+          // 位置卡片支持 caption + invert（文字在上、地图在下）
+          lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, takeCaption())) || lastSent
           break
 
         case 'dice':
-          await flushMediaBatch()
-          await sendMediaHeader('发来一个骰子')
-
-          lastSent = await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '', richHeaderUsed, richHeaderUrl, pair) || lastSent
-          richHeaderUsed = false
-          header = ''
+          // 骰子没有 caption 通道：有正文就先落一条（顺序优先）；只有昵称时不再多一条气泡
+          if (mediaBatch.length > 0 || textParts.length > 0) {
+            await flushPending()
+          }
+          pendingLabel = ''
+          lastSent = (await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '', false, undefined, pair)) || lastSent
           break
 
         default:
@@ -273,15 +267,8 @@ export class TelegramSender {
       }
     }
 
-    // Flush any remaining media batch
-    await flushMediaBatch()
-
-    // 只剩文本时一次性发出（header 会跟着合并进来）；媒体前的昵称已由 sendMediaHeader 消耗
-    if (textParts.length > 0) {
-      const textSent = await sendPendingText()
-      if (textSent)
-        return textSent
-    }
+    // 收尾：剩下的媒体/文本一次发完
+    await flushPending()
     return lastSent
   }
 
@@ -387,7 +374,57 @@ export class TelegramSender {
     return await toStaticPng(normalized.data)
   }
 
-  private async sendMediaToTG(chat: any, header: string, content: MessageContent, replyToMsgId?: number, pair?: any, richHeaderUsed?: boolean, richHeaderUrl?: string, qqMsgId?: string) {
+  /**
+   * 文本发送的**唯一出口**：按 Telegram 单条上限切段、串行发完，一段都不许丢。
+   *
+   * - 超 4096 字符服务端回 `TEXT_TOO_LONG`（mtcute 侧叫 `MESSAGE_TOO_LONG`），整条消息直接消失，
+   *   所以这里先切：断点优先 `\n\n` → `\n` → 句读标点 → 硬切，按**码点**计长（emoji 不会被劈成两半），
+   *   同时盯 UTF-16 码元数（TG 真正数的是它：4096 个 emoji = 8192 码元）；
+   * - `replyTo` / 富头卡片只挂**第一段**：续篇每段再挂一遍就是 N 个回复头 + N 张预览卡；
+   * - `await` 串行：Telegram 不保证并发请求的落地顺序，切段一旦并发就会乱序。
+   */
+  private async sendTextChunked(
+    chat: any,
+    text: string,
+    baseParams: any = {},
+    replyTo?: number,
+  ): Promise<any> {
+    const chunks = splitTelegramText(text)
+    if (chunks.length > 1) {
+      this.logger.info(
+        `[Forward][QQ->TG] 文本 ${text.length} 字符超过单条上限 ${TELEGRAM_TEXT_LIMIT}，切 ${chunks.length} 段串行发送`,
+      )
+    }
+    let last: any = null
+    for (let i = 0; i < chunks.length; i++) {
+      const params = i === 0
+        ? telegramSend.applyTelegramReplyTo(baseParams, replyTo)
+        : { linkPreview: { disable: true } }
+      try {
+        const sent = await chat.sendMessage(chunks[i], params)
+        if (sent)
+          last = sent
+      }
+      catch (e) {
+        // 我们算的长度和 TG 的真实上限（UTF-16 + 实体）可能差一点：仍被判超长就砍半重切一次，
+        // 宁可多一个气泡也不让整条消息消失。
+        if (!isTextTooLongError(e) || chunks[i].length <= TELEGRAM_TEXT_LIMIT / 2)
+          throw e
+        this.logger.warn(
+          `[Forward][QQ->TG] Telegram 仍判超长（${chunks[i].length} 字符），按半长重切：${String((e as any)?.message ?? e)}`,
+        )
+        const smaller = splitTelegramText(chunks[i], Math.max(1, Math.floor(TELEGRAM_TEXT_LIMIT / 2)))
+        for (let j = 0; j < smaller.length; j++) {
+          const sent = await chat.sendMessage(smaller[j], { linkPreview: { disable: true } })
+          if (sent)
+            last = sent
+        }
+      }
+    }
+    return last
+  }
+
+  private async sendMediaToTG(chat: any, captionInput: string, content: MessageContent, replyToMsgId?: number, pair?: any, richHeaderUsed?: boolean, richHeaderUrl?: string, qqMsgId?: string) {
     let fileSrc: any
 
     try {
@@ -406,23 +443,19 @@ export class TelegramSender {
 
     const commonParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
 
-    // 准备 caption - 将 header（昵称/头像）作为媒体说明
+    // caption = 昵称 + 正文：媒体和文字落在同一条消息里（1 个气泡，对齐 Q2TG）。
+    // 只在媒体上挂纯文本 —— 带 web preview 的富头卡片塞进 caption 会变成一张超大卡片。
     let captionText: any
     let formattingParams: any = {}
 
-    if (header) {
-      // Media messages carry the header as a plain caption: attaching a web
-      // preview here merges into one oversized card, which is what Q2TG avoids.
-      const { text, params } = this.richHeaderBuilder.applyRichHeader(header, undefined)
-      // mtcute InputText check: if string and empty, or TextWith Entities and text empty
+    if (captionInput && captionInput.trim()) {
+      const { text, params } = this.richHeaderBuilder.applyRichHeader(captionInput, undefined)
+      // mtcute InputText check: if string and empty, or TextWithEntities and text empty
       const isEmpty = typeof text === 'string' ? !text.trim() : !text.text.trim()
       if (!isEmpty) {
         captionText = text
         formattingParams = params
-        this.logger.debug(`Using header as media caption: ${typeof text === 'string' ? text : text.text}`)
-      }
-      else {
-        this.logger.debug('Header is empty, skipping caption')
+        this.logger.debug(`Using caption for media: ${typeof text === 'string' ? text : text.text}`)
       }
     }
 
@@ -437,7 +470,7 @@ export class TelegramSender {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'image.jpg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'image.jpg')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'image'), qqMsgId)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'image'), qqMsgId, captionInput)
 
         const asGif = this.fileNormalizer.isGifMedia(normalized)
         // gif 与动图 webp 都是「会动的图」：TG 动图只认 TGS 贴纸，动画表情只能走 animation。
@@ -486,8 +519,15 @@ export class TelegramSender {
         })
 
         const stickerMedia = await this.buildStickerMedia(normalized, content)
-        if (stickerMedia)
+        if (stickerMedia && captionText) {
+          // TG 贴纸没有 caption 通道（Bot API 的 sendSticker 也没有 caption 参数）：
+          // 要挂「昵称 + 正文」就只能退成图片/动图 —— 这样文字能随 caption 贴在同一个气泡里，
+          // 而且 invert 保证文字在上。宁可换形态，也不让图跑到文字上面去。
+          this.logger.debug(`[Forward] sticker 不能带 caption，改走图片/动图以携带昵称与正文（QQ msg ${qqMsgId || ''}）`)
+        }
+        else if (stickerMedia) {
           chain.push({ label: 'sticker', build: () => stickerMedia })
+        }
         if (animated)
           chain.push({ label: 'animation', build: buildAnimationMedia })
         chain.push({ label: 'photo', build: buildPhotoMedia })
@@ -499,7 +539,7 @@ export class TelegramSender {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'video.mp4')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'video.mp4')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId, captionInput)
         chain.push({
           label: 'video',
           build: () => ({
@@ -516,7 +556,7 @@ export class TelegramSender {
           || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file).replace(/\.amr$/, '.ogg') : 'audio.ogg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'audio.ogg')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'audio'), qqMsgId)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'audio'), qqMsgId, captionInput)
         chain.push({ label: 'voice', build: () => this.audioConverter.prepareVoiceMedia(normalized) })
       }
       else if (content.type === 'file') {
@@ -525,7 +565,8 @@ export class TelegramSender {
         if (!normalized) {
           this.logger.warn(`File source not available, sending placeholder. src=${fileSrc}`)
           try {
-            await chat.sendMessage(`[文件不可用] ${filename || ''}`.trim(), commonParams)
+            // 降级也要保住昵称和正文：它们本来在 caption 上，媒体没了不能一起消失
+            await chat.sendMessage([captionInput?.trim(), `[文件不可用] ${filename || ''}`.trim()].filter(Boolean).join('\n'), commonParams)
           }
           catch (e) {
             this.logger.warn(e, 'Failed to send file placeholder:')
@@ -550,7 +591,11 @@ export class TelegramSender {
         const params: any = {
           ...commonParams,
           ...formattingParams,
-          caption: captionText, // 使用 caption 传递 header
+          caption: captionText, // 昵称 + 正文与媒体同一条消息
+          // 文字在上、媒体在下。mtcute 这个名字不统一：
+          // sendMedia 的这个参数叫 `invert`（send-media.d.ts:44，实现里映射到 TL 的 invertMedia，
+          // send-media.js:63），sendMediaGroup 那边才叫 `invertMedia`。写错就静默失效。
+          ...(captionText ? { invert: true } : {}),
         }
 
         const sendMediaWithTtlRetry = async (input: any) => {
@@ -611,7 +656,7 @@ export class TelegramSender {
     }
     catch (e) {
       // 契约「失败降级」：媒体任一步失败都不许整条丢弃 → 降级成一条文本提示 + logger.warn
-      return await this.sendMediaFailureNotice(chat, content, commonParams, e, qqMsgId)
+      return await this.sendMediaFailureNotice(chat, content, commonParams, e, qqMsgId, captionInput)
     }
     return null
   }
@@ -644,8 +689,10 @@ export class TelegramSender {
     params: any,
     reason: unknown,
     qqMsgId?: string,
+    caption?: string,
   ): Promise<null> {
-    const text = this.mediaFailureText(content, reason)
+    // 媒体挂掉的降级提示，昵称/正文仍要跟着出现（否则用户只看到「[图片发送失败]」）
+    const text = [caption?.trim(), this.mediaFailureText(content, reason)].filter(Boolean).join('\n')
     const elapsedMs = isMediaFetchError(reason) && reason.elapsedMs > 0 ? reason.elapsedMs : undefined
     // 失败必须可查：qqMsgId + 源地址 + 耗时，一个都不能少（以前这里只有一句 warn，图就没了）
     this.logger.warn(
@@ -665,9 +712,12 @@ export class TelegramSender {
 
   private async sendForwardToTG(chat: any, content: MessageContent, pair: any, replyToMsgId?: number, header: string = '', richHeaderUsed?: boolean) {
     if (content.type !== 'forward' || !content.data.id) {
-      return await chat.sendMessage(
-        this.contentRenderer(content).replace(/\\n/g, '\n'),
-        telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)),
+      // 合并转发摊出来的简报可能很长：走切分出口，别在 4096 处整条丢
+      return await this.sendTextChunked(
+        chat,
+        unescapeLiteralNewlines(this.contentRenderer(content)),
+        {},
+        this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId),
       )
     }
 
@@ -709,9 +759,12 @@ export class TelegramSender {
     }
     catch (e) {
       this.logger.error(e, 'Failed to send forward message:')
-      return await chat.sendMessage(
-        this.contentRenderer(content).replace(/\\n/g, '\n'),
-        telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)),
+      // 合并转发摊出来的简报可能很长：走切分出口，别在 4096 处整条丢
+      return await this.sendTextChunked(
+        chat,
+        unescapeLiteralNewlines(this.contentRenderer(content)),
+        {},
+        this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId),
       )
     }
   }

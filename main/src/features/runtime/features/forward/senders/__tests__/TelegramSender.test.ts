@@ -318,9 +318,12 @@ describe('telegramSender', () => {
     expect(buildUrlSpy).toHaveBeenCalled()
     expect(applyHeaderSpy).toHaveBeenCalled()
 
-    // Should send header message separate from media
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('Rich', expect.any(Object))
+    // 昵称并进语音的 caption：不再单发一条头 → 1 个气泡，且 invert 让文字在上
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
     expect(mockChat.client.sendMedia).toHaveBeenCalled()
+    const params = mockChat.client.sendMedia.mock.calls[0][2]
+    expect(params.caption).toBe('Rich')
+    expect(params.invert).toBe(true)
   })
 
   it('handles rich header failure gracefully', async () => {
@@ -598,10 +601,12 @@ describe('telegramSender', () => {
 
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
-    // Text should be sent first
-    expect(mockChat.sendMessage).toHaveBeenCalled()
-    // Then image
+    // 「字在前」并进图片 caption：1 个气泡，invert 保证文字在上、图片在下
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
     expect(mockChat.client.sendMedia).toHaveBeenCalled()
+    const params = mockChat.client.sendMedia.mock.calls[0][2]
+    expect(params.caption).toBe('Look at this:')
+    expect(params.invert).toBe(true)
   })
 
   it('handles audio content', async () => {
@@ -676,7 +681,9 @@ describe('telegramSender', () => {
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
     expect(sendMediaGroupSpy).toHaveBeenCalled()
-    expect(mockChat.sendMessage).toHaveBeenCalled()
+    // 文本并进相册 caption：不再额外单发一条
+    expect(String(sendMediaGroupSpy.mock.calls[0][2])).toBe('initial')
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
   })
 
   it('handles error when sending file placeholder fails', async () => {
@@ -723,14 +730,111 @@ describe('telegramSender', () => {
   })
 
   it('suppresses media placeholder texts', async () => {
+    // 占位符哨兵是内部字段 data.placeholder：正文恰好写「[图片]」不再被吞
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: '[图片]', placeholder: true } }],
+    }
+    const result = await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
+    expect(result).toBeNull()
+  })
+
+  it('keeps a user-typed "[图片]" instead of swallowing it as a placeholder', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'text', data: { text: '[图片]' } }],
     }
-    const result = await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
-    expect(mockChat.sendMessage).not.toHaveBeenCalled()
-    expect(result).toBeNull()
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[图片]', expect.any(Object))
+  })
+
+  it('splits an over-limit text into ordered chunks (4000 stays one, 4200 splits)', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const sent: string[] = []
+    mockChat.sendMessage.mockImplementation((text: string) => {
+      sent.push(text)
+      return Promise.resolve({ id: 700 + sent.length })
+    })
+
+    await sender.sendToTelegram(
+      mockChat,
+      { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'text', data: { text: 'a'.repeat(4000) } }] } as any,
+      {},
+      undefined,
+      '00',
+    )
+    expect(sent).toHaveLength(1) // 4000 < 4096：不切
+
+    sent.length = 0
+    mockChat.sendMessage.mockClear()
+    await sender.sendToTelegram(
+      mockChat,
+      { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'text', data: { text: 'b'.repeat(4200) } }] } as any,
+      {},
+      42,
+      '00',
+    )
+    // 4200 超限：以前 400 MESSAGE_TOO_LONG 整条丢，现在切成两段串行发完
+    expect(sent).toHaveLength(2)
+    expect(sent.join('')).toBe('b'.repeat(4200))
+    expect(sent[0].length).toBeLessThanOrEqual(4096)
+    // replyTo 只挂第一段（续篇再挂就是两条「回复同一条消息」）
+    expect(mockChat.sendMessage.mock.calls[0][1].replyTo).toBe(42)
+    expect(mockChat.sendMessage.mock.calls[1][1].replyTo).toBeUndefined()
+  })
+
+  it('keeps emoji intact when a long text has to be split', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const text = '文😀'.repeat(2100) // 4200 码点 / 6300 个 UTF-16 码元
+    const sent: string[] = []
+    mockChat.sendMessage.mockImplementation((chunk: string) => {
+      sent.push(chunk)
+      return Promise.resolve({ id: 900 + sent.length })
+    })
+
+    await sender.sendToTelegram(
+      mockChat,
+      { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'text', data: { text } }] } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sent.length).toBeGreaterThan(1)
+    expect(sent.join('')).toBe(text)
+    // 劈开代理对会留下孤立的半对（U+D83D 后没有 U+DE00…），正文里不该出现
+    expect(sent.some(chunk => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(chunk))).toBe(false)
+    expect(sent.every(chunk => chunk.length <= 4096)).toBe(true)
+  })
+
+  it('re-splits a chunk the server still rejects as too long', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const text = 'c'.repeat(4200)
+    const sent: string[] = []
+    let attempts = 0
+    mockChat.sendMessage.mockImplementation((chunk: string) => {
+      // 第一次投递被判超长（mtcute 抛 TL 侧的 MESSAGE_TOO_LONG，Bot API 叫 TEXT_TOO_LONG）
+      if (attempts++ === 0)
+        return Promise.reject(Object.assign(new Error('MESSAGE_TOO_LONG'), { code: 400 }))
+      sent.push(chunk)
+      return Promise.resolve({ id: 1000 + sent.length })
+    })
+
+    await sender.sendToTelegram(
+      mockChat,
+      { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'text', data: { text } }] } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    // 被判超长的那段砍半重发，整条内容仍然完整落地
+    expect(sent.join('')).toBe(text)
+    expect(sent[0].length).toBe(2048)
+    expect(sent[1].length).toBe(2048)
   })
 
   it('flushes the album and sends following text as its own message (no caption under media)', async () => {
@@ -748,10 +852,10 @@ describe('telegramSender', () => {
       return Promise.resolve({ id: 7 }) as any
     })
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
-    // 文本不再进 album caption（caption 天生在媒体下方），而是单发一条
+    // 「图在前、字在后」并成 1 条：文字进相册 caption（invert 让它显示在上），不再单发
     expect(calls).toHaveLength(1)
     expect(calls[0][1]).toEqual([msg.content[0]])
-    expect(calls[0][2]).toBe('')
+    expect(calls[0][2]).toBe('caption text')
     expect(calls[0][3]).toBe(undefined)
     expect(calls[0][4]).toEqual({})
     expect(calls[0][5]).toBe('')
@@ -759,7 +863,7 @@ describe('telegramSender', () => {
     expect(calls[0][7]).toBe(undefined)
     expect(calls[0][8]).toBe(msg.id)
     expect(typeof calls[0][9]).toBe('function')
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('caption text', expect.any(Object))
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
   })
 
   it('flushes pending text before audio, location and dice content', async () => {
@@ -776,7 +880,9 @@ describe('telegramSender', () => {
       ],
     }
     await sender.sendToTelegram(mockChat, audioMsg, {}, undefined, '00')
-    expect(mockChat.sendMessage).toHaveBeenCalledWith(expect.stringContaining('before audio'), expect.any(Object))
+    // 语音挂 caption：正文并进媒体那一条，不再单独发
+    expect(String(mockChat.client.sendMedia.mock.calls.at(-1)![2].caption)).toContain('before audio')
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
 
     mockChat.sendMessage.mockClear()
     const locationMsg: any = {
@@ -787,7 +893,10 @@ describe('telegramSender', () => {
       ],
     }
     await sender.sendToTelegram(mockChat, locationMsg, {}, undefined, '00')
-    expect(mockChat.sendMessage).toHaveBeenCalledWith(expect.stringContaining('before location'), expect.any(Object))
+    // 位置卡片同样带 caption（文字在上、地图在下）
+    expect(String(mockChat.client.sendMedia.mock.calls.at(-1)![2].caption)).toContain('before location')
+    expect(mockChat.client.sendMedia.mock.calls.at(-1)![2].invert).toBe(true)
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
 
     mockChat.sendMessage.mockClear()
     const diceMsg: any = {
@@ -813,9 +922,10 @@ describe('telegramSender', () => {
 
     await sender.sendToTelegram(mockChat, msg, { apiKey: 'key', flags: 0 }, undefined, '10')
 
-    expect(applySpy).toHaveBeenCalledWith('发来一个文件', 'http://header.url')
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('Rich', expect.any(Object))
-    expect(mockChat.client.sendMedia).toHaveBeenCalledWith(100, expect.objectContaining({ type: 'document' }), expect.any(Object))
+    // 昵称进文档 caption：不再单发「发来一个文件」卡片，气泡数 1
+    expect(applySpy).toHaveBeenCalledWith(expect.stringContaining('QQUser'), undefined)
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
+    expect(mockChat.client.sendMedia).toHaveBeenCalledWith(100, expect.objectContaining({ type: 'document' }), expect.objectContaining({ caption: 'Rich', invert: true }))
   })
 
   it('falls back to the raw file/url when resolving media input throws', async () => {
@@ -845,7 +955,7 @@ describe('telegramSender', () => {
 
     const ascii = (buf: Uint8Array, start: number, end: number) => new TextDecoder().decode(buf.subarray(start, end))
 
-    it('sends a QQ sticker as a native TG sticker with the nickname above it', async () => {
+    it('puts the nickname in the sticker caption instead of burning a second bubble', async () => {
       const sender = new TelegramSender(mockInstance)
       const order: string[] = []
       mockChat.sendMessage.mockImplementation(async () => {
@@ -865,24 +975,21 @@ describe('telegramSender', () => {
       // flags=1 关掉富头，昵称以纯文本形式出现
       await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
 
-      // 昵称在上、贴纸在下
-      expect(order).toEqual(['text', 'media'])
-      expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
-      const headerText = String(mockChat.sendMessage.mock.calls[0][0])
-      // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
-      expect(headerText).toContain(`${forwardColorEmoji('q1')}QQUser:`)
-      expect(headerText).not.toContain('(q1)')
+      // 1 个气泡：贴纸不能带 caption，所以带昵称时退成图片，文字随 caption 在上
+      expect(order).toEqual(['media'])
+      expect(mockChat.sendMessage).not.toHaveBeenCalled()
 
       const [chatId, mediaInput, params] = mockChat.client.sendMedia.mock.calls[0]
       expect(chatId).toBe(100)
-      expect(mediaInput.type).toBe('sticker')
-      expect(mediaInput.alt).toBe('😊')
-      expect(mediaInput.fileName).toMatch(/\.webp$/)
+      expect(mediaInput.type).toBe('photo')
       expect(mediaInput.file).toBeInstanceOf(Uint8Array)
-      expect(ascii(mediaInput.file, 0, 4)).toBe('RIFF')
-      expect(ascii(mediaInput.file, 8, 12)).toBe('WEBP')
-      // 昵称已单独发过，媒体不再挂 caption
-      expect(params.caption).toBeUndefined()
+      expect(ascii(mediaInput.file, 1, 4)).toBe('PNG')
+      const headerText = String(params.caption)
+      // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
+      expect(headerText).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(headerText).not.toContain('(q1)')
+      // 文字在上、媒体在下
+      expect(params.invert).toBe(true)
     })
 
     it('treats image sub_type stickers as native stickers too', async () => {
@@ -973,10 +1080,11 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(privateChat, msg, {}, undefined, '10')
 
-      // 私聊：文本不带昵称头，媒体不带 caption
-      expect(privateChat.sendMessage).toHaveBeenCalledTimes(1)
-      expect(String(privateChat.sendMessage.mock.calls[0][0])).toBe('hi')
-      expect(privateChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
+      // 私聊：1 条消息，正文并进图片 caption，且不带昵称
+      expect(privateChat.sendMessage).not.toHaveBeenCalled()
+      expect(privateChat.client.sendMedia).toHaveBeenCalledTimes(1)
+      expect(privateChat.client.sendMedia.mock.calls[0][2].caption).toBe('hi')
+      expect(String(privateChat.client.sendMedia.mock.calls[0][2].caption)).not.toContain('QQUser')
     })
 
     it('keeps the header off for a friend pair even though its TG chat is a group', async () => {
@@ -1037,11 +1145,12 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(mockChat, msg, pair, undefined, '10')
 
-      expect(mockChat.sendMessage.mock.calls[0][1].replyTo).toBe(42)
+      // 昵称进 caption 后只剩一条消息，replyTo（forum topic）跟着它走
+      expect(mockChat.sendMessage).not.toHaveBeenCalled()
       expect(mockChat.client.sendMedia.mock.calls[0][2].replyTo).toBe(42)
     })
 
-    it('sends a rich header card before the media (card never rides on media)', async () => {
+    it('drops the rich header card when the message carries media (caption takes the nickname)', async () => {
       const sender = new TelegramSender(mockInstance)
       const order: string[] = []
       mockChat.sendMessage.mockImplementation(async () => {
@@ -1060,16 +1169,17 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(mockChat, msg, pair, undefined, '10')
 
-      expect(order).toEqual(['text', 'media'])
-      const [text, textParams] = mockChat.sendMessage.mock.calls[0]
-      expect(String(text)).toBe('发来一个表情')
-      expect(textParams.media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
-      // 媒体本身不挂卡片也不挂 caption
-      expect(mockChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
-      expect(mockChat.client.sendMedia.mock.calls[0][2].media).toBeUndefined()
+      // 有媒体时富头卡片没有位置可挂：身份信息退回文本昵称，气泡数优先
+      expect(order).toEqual(['media'])
+      expect(mockChat.sendMessage).not.toHaveBeenCalled()
+      const params = mockChat.client.sendMedia.mock.calls[0][2]
+      expect(String(params.caption)).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(params.invert).toBe(true)
+      // 媒体本身不挂卡片
+      expect(params.media).toBeUndefined()
     })
 
-    it('sends the album nickname once and keeps the album caption empty', async () => {
+    it('puts the album nickname in the album caption (one bubble)', async () => {
       const sender = new TelegramSender(mockInstance)
       const groupSpy = spyOn((sender as any).mediaSender, 'sendMediaGroup').mockResolvedValue({ id: 9 })
       const msg: any = {
@@ -1082,19 +1192,18 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
 
-      expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
-      const albumHeaderText = String(mockChat.sendMessage.mock.calls[0][0])
+      // 相册不再单发一条昵称：昵称直接进第一张的 caption，整组 1 个气泡
+      expect(mockChat.sendMessage).not.toHaveBeenCalled()
+      const albumCaption = String(groupSpy.mock.calls[0][2])
       // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
-      expect(albumHeaderText).toContain(`${forwardColorEmoji('q1')}QQUser:`)
-      expect(albumHeaderText).not.toContain('(q1)')
-      // sendMediaGroup(chat, items, caption, ...) → 昵称不再走 caption，header 也传空
-      expect(groupSpy.mock.calls[0][2]).toBe('')
+      expect(albumCaption).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(albumCaption).not.toContain('(q1)')
       expect(groupSpy.mock.calls[0][5]).toBe('')
     })
 
-    it('merges nickname and text into one message above the media', async () => {
+    it('merges nickname and text into the media caption (one bubble, text above)', async () => {
       const sender = new TelegramSender(mockInstance)
-      spyOn((sender as any).mediaSender, 'sendMediaGroup').mockResolvedValue({ id: 9 })
+      const groupSpy = spyOn((sender as any).mediaSender, 'sendMediaGroup').mockResolvedValue({ id: 9 })
       const msg: any = {
         sender: { id: 'q1', name: 'QQUser' },
         content: [
@@ -1105,11 +1214,12 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
 
-      expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
-      const text = String(mockChat.sendMessage.mock.calls[0][0])
-      expect(text).toContain(`${forwardColorEmoji('q1')}QQUser:`)
-      expect(text).not.toContain('(q1)')
-      expect(text).toContain('hello there')
+      expect(mockChat.sendMessage).not.toHaveBeenCalled()
+      const caption = String(groupSpy.mock.calls[0][2])
+      expect(caption).toContain(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(caption).not.toContain('(q1)')
+      expect(caption).toContain('hello there')
+      expect(caption.split('\n')[0]).toContain('QQUser:')
     })
   })
 
@@ -1175,5 +1285,221 @@ describe('telegramSender / 图片取不到时必须可见', () => {
     expect(warnText).toContain('qqMsgId=qq-msg-42')
     expect(warnText).toContain('multimedia.nt.qq.com.cn')
     expect(warnText).toContain('[图片获取失败]')
+  })
+})
+
+/**
+ * QQ→TG 气泡数矩阵（对齐 Q2TG）。
+ *
+ * 这里不做任何 mediaSender 打桩：单张走 sendMedia（1 个气泡）、相册走 sendMediaGroup（1 个气泡），
+ * 所以「气泡数」= sendMessage + client.sendMedia + client.sendMediaGroup 的调用次数，
+ * 数出来的就是用户在 Telegram 里真会看到几条消息。
+ */
+describe('telegramSender / QQ→TG 一条 QQ 消息 = 一个气泡', () => {
+  const pngBytes = Uint8Array.from(atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  ), char => char.charCodeAt(0))
+
+  const instance = { id: 1, flags: 0, tgBot: { downloadMedia: mock() } } as any
+
+  let chat: any
+  let sender: TelegramSender
+
+  const bubbles = () =>
+    chat.sendMessage.mock.calls.length
+    + chat.client.sendMedia.mock.calls.length
+    + chat.client.sendMediaGroup.mock.calls.length
+
+  /** 从所有发出物里取「媒体那一条」的 params */
+  const mediaParams = (): any => {
+    if (chat.client.sendMedia.mock.calls.length > 0)
+      return chat.client.sendMedia.mock.calls[0][2]
+    if (chat.client.sendMediaGroup.mock.calls.length > 0)
+      return chat.client.sendMediaGroup.mock.calls[0][2]
+    return undefined
+  }
+  const mediaCaption = (): string => {
+    if (chat.client.sendMedia.mock.calls.length > 0)
+      return String(chat.client.sendMedia.mock.calls[0][2].caption ?? '')
+    const items = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
+    return String(items[0].caption ?? '')
+  }
+
+  beforeEach(() => {
+    chat = {
+      id: 100,
+      sendMessage: mock().mockResolvedValue({ id: 1 }),
+      client: {
+        sendMedia: mock().mockResolvedValue({ id: 2 }),
+        sendMediaGroup: mock().mockResolvedValue([{ id: 3 }]),
+      },
+    }
+    sender = new TelegramSender(instance)
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue(pngBytes)
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: pngBytes, fileName: 'a.png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+    spyOn((sender as any).fileNormalizer, 'ensureTelegramPhotoCompatible').mockImplementation(async (input: any) => input)
+  })
+
+  const groupPair = { id: 1, flags: 0, qqChatType: 'group' } as any
+  const mode = '10'
+
+  it('纯文本 → 1（昵称并进同一条文本）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: 'hello' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toContain('hello')
+  })
+
+  it('单图 → 1，文字在上（invert）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: pngBytes } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
+    expect(mediaParams().invert).toBe(true)
+    expect(mediaCaption()).toContain('QQUser:')
+  })
+
+  it('图+文字（字在前）→ 1，caption = 昵称换行正文', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'text', data: { text: 'caption text' } },
+        { type: 'image', data: { file: pngBytes } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(mediaParams().invert).toBe(true)
+    expect(mediaCaption().split('\n')[1]).toBe('caption text')
+  })
+
+  it('图+文字（图在前，QQ 默认）→ 1，文字仍在上面', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'text', data: { text: 'caption text' } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(chat.sendMessage).not.toHaveBeenCalled()
+    expect(mediaParams().invert).toBe(true)
+    expect(mediaCaption().split('\n')[1]).toBe('caption text')
+  })
+
+  it('相册 3 张 → 1，整组一个 caption 且 invertMedia 翻转', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'image', data: { file: pngBytes } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(chat.client.sendMediaGroup).toHaveBeenCalledTimes(1)
+    expect((chat.client.sendMediaGroup.mock.calls[0][1] as any[]).length).toBe(3)
+    expect(mediaCaption()).toContain('QQUser:')
+    expect(mediaParams().invertMedia).toBe(true)
+  })
+
+  it('相册 3 张 + 文字 → 1', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'text', data: { text: '九宫格' } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(mediaCaption()).toContain('九宫格')
+    expect(mediaParams().invertMedia).toBe(true)
+  })
+
+  it('语音 / 文件 → 各自 1（正文进 caption）', async () => {
+    spyOn((sender as any).audioConverter, 'prepareVoiceMedia').mockResolvedValue({ type: 'voice', file: bytesFromUtf8('v') })
+
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'audio', data: { file: '/tmp/a.amr' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(mediaParams().caption).toContain('QQUser:')
+
+    chat.sendMessage.mockClear()
+    chat.client.sendMedia.mockClear()
+    chat.client.sendMediaGroup.mockClear()
+
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'file', data: { file: pngBytes, filename: 'doc.pdf' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(mediaCaption()).toContain('QQUser:')
+  })
+
+  it('合并转发 → 1', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'forward', data: { id: 'f1', messages: ['m1'] } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toContain('QQUser:')
+  })
+
+  it('表情包 → 1（贴纸不能带 caption，带昵称时退成图片并 invert）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'sticker', data: { file: pngBytes, emoji: '😊' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(mediaParams().invert).toBe(true)
+    expect(mediaCaption()).toContain('QQUser:')
+  })
+
+  it('连发 3 条短消息 → 3（不做 debounce）', async () => {
+    for (const text of ['a', 'b', 'c']) {
+      await sender.sendToTelegram(chat, {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'text', data: { text } }],
+      } as any, groupPair, undefined, mode)
+    }
+    expect(bubbles()).toBe(3)
+  })
+
+  it('正文超过 caption 上限 1024 → 媒体 1 条 + 溢出文本 1 条，一个字都不丢', async () => {
+    const body = `${'A'.repeat(1500)}END`
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'text', data: { text: body } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    // 媒体 1 + 溢出文本 1：宁可多一个气泡也不丢字
+    expect(bubbles()).toBe(2)
+    const caption = mediaCaption()
+    expect(caption.length).toBeLessThanOrEqual(1024)
+    const overflow = String(chat.sendMessage.mock.calls[0][0])
+    expect(overflow).toContain('END')
+    // 一个字都不能丢：1500 个 A 全在（caption 里 + 溢出那条里）
+    expect((`${caption}\n${overflow}`.match(/A/g) || []).length).toBe(1500)
   })
 })

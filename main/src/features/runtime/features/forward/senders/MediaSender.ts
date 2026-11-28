@@ -55,11 +55,11 @@ export class MediaSender {
     if (mediaItems.length === 0)
       return null
 
-    // Single media: use existing sendMediaToTG
+    // Single media: use existing sendMediaToTG (caption 由它挂到媒体上)
     if (mediaItems.length === 1 && sendMediaToTG) {
       return await sendMediaToTG(
         chat,
-        header || '',
+        `${header || ''}${caption || ''}`,
         mediaItems[0],
         replyToMsgId,
         pair,
@@ -70,22 +70,9 @@ export class MediaSender {
     }
 
     // Multiple media: build Media Group
+    // 相册不再单发一条「发来一组图文消息」的富头卡片：昵称/正文并进第一张的 caption，
+    // 整组仍然只有 1 个气泡（用户对齐 Q2TG 的核心诉求）。
     this.logger.info(`Sending Media Group with ${mediaItems.length} items`)
-
-    // Send separate Rich Header message before Media Group
-    if (richHeaderUsed && richHeaderUrl) {
-      const actionText = '发来一组图文消息：'
-      const { text, params } = this.richHeaderBuilder.applyRichHeader(actionText, richHeaderUrl)
-
-      try {
-        await chat.sendMessage(text, telegramSend.applyTelegramReplyTo(params, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)))
-        this.logger.info('[Forward] Sent Rich Header before Media Group')
-        richHeaderUsed = false // Mark as consumed
-      }
-      catch (e) {
-        this.logger.warn(e, 'Failed to send Rich Header before Media Group:')
-      }
-    }
 
     const mediaInputs: any[] = []
     // 相册里单张失败以前是 `continue` —— 用户只看到「少了一张图」，日志里也只有一行 warn。
@@ -157,25 +144,28 @@ export class MediaSender {
       return null
     }
 
-    // Combine header + caption for Media Group
-    // Do NOT use Rich Header URL (already sent separately)
+    // 相册的 caption 只放纯文本（昵称 + 正文）：不带富头卡片，也不设 parseMode ——
+    // 昵称/正文是任意用户文本，按 HTML 解析会把 `<` `&` 当成标签。
+    // header 一律进 caption：这是昵称唯一还能落地的地方（不再有独立的富头卡片）。
+    // richHeaderUsed 只为兼容老调用点保留：它现在不再意味着「卡片已经发过了」。
     let fullCaption = ''
-    if (header && !richHeaderUsed) {
-      // Only use text header if Rich Header was not sent separately
+    if (header) {
       fullCaption += header
     }
     if (caption) {
       fullCaption += caption
     }
 
-    // Use plain text caption (no Rich Header link preview)
     if (fullCaption && mediaInputs[0]) {
       mediaInputs[0].caption = fullCaption
-      mediaInputs[0].parseMode = 'html'
     }
 
     // Build send parameters
     const sendParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
+    // 文字在上、相册在下。注意这里的参数名和 sendMedia 不一样：
+    // sendMediaGroup 用 `invertMedia`（send-media-group.d.ts:22），sendMedia 用 `invert`。
+    if (fullCaption)
+      sendParams.invertMedia = true
 
     try {
       let sentMessages: any
@@ -235,6 +225,8 @@ export class MediaSender {
     const captionText = header && header.trim() ? header : undefined
     const sendParams: any = telegramSend.applyTelegramReplyTo({
       caption: captionText,
+      // 文字在上、地图在下（sendMedia 的翻转参数叫 invert，不是 invertMedia）
+      ...(captionText ? { invert: true } : {}),
     }, replyTo ?? messageThreadId)
     if (!captionText)
       delete sendParams.caption

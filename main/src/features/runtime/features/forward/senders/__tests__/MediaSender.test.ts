@@ -159,7 +159,7 @@ describe('mediaSender', () => {
     expect(chat.client.sendMedia).toHaveBeenCalled()
   })
 
-  it('sends rich header before media group', async () => {
+  it('puts the nickname in the album caption instead of sending a separate header', async () => {
     const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
     const chat = {
       id: 100,
@@ -187,11 +187,16 @@ describe('mediaSender', () => {
       'qq3',
     )
 
-    expect(chat.sendMessage).toHaveBeenCalledWith('rich header', expect.objectContaining({ replyTo: 77 }))
+    // 不再单发富头卡片：昵称进第一张的 caption，整组 1 个气泡
+    expect(chat.sendMessage).not.toHaveBeenCalled()
     expect(chat.client.sendMediaGroup).toHaveBeenCalled()
+    const inputs = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
+    expect(inputs[0].caption).toBe('header:caption')
+    expect(inputs[0].parseMode).toBeUndefined()
+    expect(chat.client.sendMediaGroup.mock.calls[0][2].invertMedia).toBe(true)
   })
 
-  it('handles rich header send failure gracefully', async () => {
+  it('ignores a failing sendMessage since no separate header is sent', async () => {
     const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
     const chat = {
       id: 100,
@@ -219,8 +224,9 @@ describe('mediaSender', () => {
       'qq4',
     )
 
-    // Should still send media group despite rich header failure
+    // 相册照发，且不再依赖 sendMessage
     expect(chat.client.sendMediaGroup).toHaveBeenCalled()
+    expect(chat.sendMessage).not.toHaveBeenCalled()
   })
 
   it('returns null when all media normalization fails', async () => {
