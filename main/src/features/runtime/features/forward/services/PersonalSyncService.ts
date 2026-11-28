@@ -157,9 +157,11 @@ export class PersonalSyncService {
         let prevHash = this.avatarHashCache.get(cacheKey)
         if (prevHash === undefined)
           prevHash = (await this.readAvatarHash(pair.id)) ?? undefined
+        // Populate the memory cache even when nothing changed, otherwise every
+        // hourly round falls back to a database read for every pair.
+        this.avatarHashCache.set(cacheKey, hash)
         if (prevHash !== hash) {
           await tgChat.setProfilePhoto(avatarBuffer)
-          this.avatarHashCache.set(cacheKey, hash)
           await this.writeAvatarHash(pair.id, hash)
           logger.info(`Updated TG photo from QQ avatar for pair ${pair.id}`)
         }
