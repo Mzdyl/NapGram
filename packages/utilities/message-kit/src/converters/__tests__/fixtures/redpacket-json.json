@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900005,
+  "message_seq": 900005,
+  "real_id": 900005,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:json,data={\"app\": \"com.tencent.miniapp_01\", \"desc\": \"\", \"view\": \"view_8C8E89B49BE609866298ADDFF2DBABA4\", \"ver\": \"1.0.0.15\", \"prompt\": \"[QQ红包]恭喜发财，大吉大利\", \"appID\": \"1109937557\", \"sourceName\": \"\", \"meta\": {\"detail_1\": {\"appid\": \"1109937557\", \"title\": \"QQ红包\", \"desc\": \"恭喜发财，大吉大利\", \"icon\": \"https://open.gtimg.cn/openapp/icon/redbag.png\", \"preview\": \"https://open.gtimg.cn/openapp/preview/redbag.png\", \"url\": \"mqqapi://redbag/open?_atype=0&appid=1109937557\"}}, \"config\": {\"ctime\": 1732881200, \"forward\": 1, \"autosize\": 1, \"type\": \"card\"}}]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "json",
+      "data": {
+        "data": "{\"app\":\"com.tencent.miniapp_01\",\"desc\":\"\",\"view\":\"view_8C8E89B49BE609866298ADDFF2DBABA4\",\"ver\":\"1.0.0.15\",\"prompt\":\"[QQ红包]恭喜发财，大吉大利\",\"appID\":\"1109937557\",\"sourceName\":\"\",\"meta\":{\"detail_1\":{\"appid\":\"1109937557\",\"title\":\"QQ红包\",\"desc\":\"恭喜发财，大吉大利\",\"icon\":\"https://open.gtimg.cn/openapp/icon/redbag.png\",\"preview\":\"https://open.gtimg.cn/openapp/preview/redbag.png\",\"url\":\"mqqapi://redbag/open?_atype=0&appid=1109937557\"}},\"config\":{\"ctime\":1732881200,\"forward\":1,\"autosize\":1,\"type\":\"card\"}}"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

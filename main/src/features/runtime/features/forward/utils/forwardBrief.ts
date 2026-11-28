@@ -45,6 +45,131 @@ const SEGMENT_PLACEHOLDERS: Record<string, string> = {
   forward: '[转发消息]',
   location: '[位置]',
   dice: '[骰子]',
+  // 卡片类：红包 / 转账 / 小程序 / 其它 xml·json 卡片。少这几个键，一行里就只剩
+  // 空字符串，简报会把这条消息写成 `[消息]`，和正文里那条 `[红包] …` 对不上。
+  xml: '[卡片消息]',
+  json: '[卡片消息]',
+  miniapp: '[QQ小程序]',
+  card: '[卡片消息]',
+  redbag: '[红包]',
+  red_packet: '[红包]',
+  hongbao: '[红包]',
+  transfer: '[转账]',
+}
+
+/** 卡片段落的标签（与 message-kit `NapCatConverter` 的 `[红包]/[转账]/[QQ小程序]/[卡片消息]` 对齐） */
+const CARD_LABELS = {
+  redpacket: '[红包]',
+  transfer: '[转账]',
+  miniapp: '[QQ小程序]',
+  card: '[卡片消息]',
+} as const
+
+/**
+ * 卡片原文（xml / json 字符串）→ `[红包] 恭喜发财`。
+ *
+ * 合并转发里的卡片有两条来路：
+ *   - 段本身是 `xml` / `json` / `miniapp`（插件段、`raw` 段）；
+ *   - 上游把卡片摊成了**纯文本**（json 段常常直接塞原文，xml 段可能被摊成空串）。
+ * 前一种在这里认类型，后一种靠这段「像不像卡片原文」的嗅探，两边都不至于只剩 `[消息]`。
+ */
+function describeCard(payload: string, fallbackKind: keyof typeof CARD_LABELS = 'card'): string | null {
+  const text = typeof payload === 'string' ? payload : ''
+  if (!text.trim()) {
+    return null
+  }
+
+  const looksLikeCard = /^\s*<\?xml|^\s*<msg\b/i.test(text)
+    || /^\s*\{\s*"(app|appid|meta|prompt|view)"/i.test(text)
+  if (!looksLikeCard) {
+    return null
+  }
+
+  // 转账先判：QQ 钱包转账卡片的 brief 也是 `[QQ红包] 转账 ￥90`
+  let kind: keyof typeof CARD_LABELS = fallbackKind
+  if (/转账|收款|付款|点击收取|transfer/i.test(text)) {
+    kind = 'transfer'
+  }
+  else if (/红包|redpacket|red_packet|redbag|hongbao|qianbao\.qq\.com/i.test(text)) {
+    kind = 'redpacket'
+  }
+  else if (/com\.tencent\.miniapp|QQ小程序|mini_?app|com\.tencent\.news|com\.tencent\.structmsg/i.test(text)) {
+    kind = 'miniapp'
+  }
+
+  const title = extractCardTitle(text)
+  const label = CARD_LABELS[kind]
+  return title ? `${label} ${title}` : label
+}
+
+/** 卡片标题：xml `<title>` → `brief` 属性 → json `prompt` / `meta.*.title`。取不到返回 '' */
+function extractCardTitle(payload: string): string {
+  const candidates: string[] = []
+
+  const xmlTitle = payload.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1]
+  if (xmlTitle) {
+    candidates.push(xmlTitle)
+  }
+  const brief = payload.match(/\bbrief\s*=\s*(?:"([^"]*)"|'([^']*)')/i)
+  if (brief) {
+    candidates.push(brief[1] ?? brief[2] ?? '')
+  }
+
+  const trimmed = payload.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      const meta = parsed?.meta ?? {}
+      const detail = meta.detail_1 || meta.news || meta.detail || meta.card || meta.miniapp || meta.mini_app || {}
+      candidates.push(
+        asText(parsed.prompt),
+        asText(detail?.title),
+        asText(detail?.desc),
+        asText(meta?.title),
+      )
+    }
+    catch {
+      // 半截 JSON 就当没有标题，标签本身已经够用
+    }
+  }
+
+  for (const candidate of candidates) {
+    const cleaned = cleanCardTitle(asText(candidate))
+    if (cleaned) {
+      return cleaned
+    }
+  }
+  return ''
+}
+
+/** 卡片标题清洗：CDATA / xml 实体 / JSON 转义斜杠 / 前置 `[QQ红包]` 标签 / 换行 */
+function cleanCardTitle(raw: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return ''
+  }
+  return raw
+    .replace(/^\s*<!\[CDATA\[/, '')
+    .replace(/\]\]>\s*$/, '')
+    .replace(/\\\//g, '/')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, '\'')
+    .replace(/&amp;/g, '&')
+    // `[QQ红包]恭喜发财` → `恭喜发财`：标签由 `[红包]` 提供
+    .replace(/^\s*[[［][^\]］]{1,12}[\]］]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function asText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value)
+  }
+  return ''
 }
 
 export interface ForwardBriefLine {
@@ -65,6 +190,15 @@ type UnknownRecord = Record<string, unknown>
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === 'object' && value !== null
+}
+
+/** 只有 type=text 却一个字都没有的段：卡片被上游摊平的痕迹 */
+function isEmptyTextSegment(segment: unknown): boolean {
+  if (!isRecord(segment) || segment.type !== 'text') {
+    return false
+  }
+  const text = isRecord(segment.data) ? segment.data.text : undefined
+  return typeof text === 'string' && text.trim() === ''
 }
 
 /** 取第一个「有内容」的字符串候选（数字也认，字符串化） */
@@ -99,14 +233,49 @@ function renderSegment(segment: unknown): string {
   const data = isRecord(segment.data) ? segment.data : {}
 
   switch (type) {
-    case 'text':
-      return typeof data.text === 'string' ? data.text : ''
+    case 'text': {
+      const text = typeof data.text === 'string' ? data.text : ''
+      if (!text) {
+        return ''
+      }
+      // 卡片被摊成纯文本的情况（json 段塞原文、message-kit 之前的旧报文）：
+      // 认出来就给 `[红包] …`，别让简报里出现 `{"app":"com.tencent…` 这种预览
+      return describeCard(text) ?? text
+    }
     case 'at': {
       const name = firstText(data.userName, data.userId)
       return name ? `@${name}` : ''
     }
     case 'reply':
       return ''
+    case 'xml':
+    case 'json':
+    case 'miniapp':
+    case 'card':
+    case 'redbag':
+    case 'red_packet':
+    case 'hongbao':
+    case 'transfer': {
+      const kind: keyof typeof CARD_LABELS = type === 'miniapp'
+        ? 'miniapp'
+        : type === 'transfer'
+          ? 'transfer'
+          : type === 'redbag' || type === 'red_packet' || type === 'hongbao'
+            ? 'redpacket'
+            : 'card'
+      const payload = typeof data.data === 'string'
+        ? data.data
+        : data.data && typeof data.data === 'object'
+          ? JSON.stringify(data.data)
+          : ''
+      const fromPayload = describeCard(payload, kind)
+      if (fromPayload) {
+        return fromPayload
+      }
+      // 段里没有原文、只有标题字段（`miniapp` 段常见）：照样给 `[QQ小程序] 标题`
+      const title = cleanCardTitle(firstText(data.title, data.desc))
+      return title ? `${CARD_LABELS[kind]} ${title}` : CARD_LABELS[kind]
+    }
     default:
       return SEGMENT_PLACEHOLDERS[type] ?? ''
   }
@@ -130,7 +299,19 @@ function messageText(entry: unknown): string {
       ? entry.content
       : undefined
   if (segments) {
-    return segments.map(renderSegment).join('')
+    const rendered = segments.map(renderSegment).join('')
+    if (rendered.trim()) {
+      return rendered
+    }
+    // 段都在、却一个字都提不出来：先看原始字段
+    const raw = firstText(entry.raw_message, entry.title, entry.summary)
+    if (raw) {
+      return raw
+    }
+    // 空文本段基本只有一种来源：合并转发的节点映射把 xml / miniapp 这类卡片摊成了
+    // `{ type: 'text', data: { text: '' } }`（正文本身会渲染成 `[红包] …`）。
+    // 普通文本不可能一个字都没有，所以这里按卡片认，别让简报写 `[消息]`、正文写 `[红包]`。
+    return segments.some(isEmptyTextSegment) ? CARD_LABELS.card : ''
   }
   if (typeof entry.content === 'string') {
     return entry.content

@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900002,
+  "message_seq": 900002,
+  "real_id": 900002,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:xml,data=<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><msg serviceID=\"146\" templateID=\"1\" action=\"web\" brief=\"[QQ红包]恭喜发财\" sourceMsgId=\"0\" url=\"https://h5.qianbao.qq.com/redpacket/index.html\" flag=\"0\" adverSign=\"0\" multiMsgFlag=\"0\"><item layout=\"0\"><title size=\"30\" color=\"#000000\"></title></item><source name=\"QQ钱包\" icon=\"\" action=\"\" appid=\"-1\" /></msg>]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "xml",
+      "data": {
+        "data": "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><msg serviceID=\"146\" templateID=\"1\" action=\"web\" brief=\"[QQ红包]恭喜发财\" sourceMsgId=\"0\" url=\"https://h5.qianbao.qq.com/redpacket/index.html\" flag=\"0\" adverSign=\"0\" multiMsgFlag=\"0\"><item layout=\"0\"><title size=\"30\" color=\"#000000\"></title></item><source name=\"QQ钱包\" icon=\"\" action=\"\" appid=\"-1\" /></msg>"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

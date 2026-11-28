@@ -1,4 +1,7 @@
 import { describe, expect, it, mock } from 'bun:test'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { NapCatConverter } from '../NapCatConverter.js'
 
 mock.module('@napgram/infra-kit', () => ({
@@ -88,8 +91,9 @@ describe('napCatConverter', () => {
       data: { id: 'resid', messages: [] },
     })
 
-    const longText = result.content.find(item => item.type === 'text' && item.data.text.length === 500)
-    expect(longText?.data.text.endsWith('...')).toBe(true)
+    const longText = result.content.find(item => item.type === 'text' && item.data.text.endsWith('...'))
+    expect(longText?.data.text.startsWith('[卡片消息] ')).toBe(true)
+    expect(longText!.data.text.length).toBeGreaterThan(500)
   })
 
   it('falls back to sender nickname and private chat id', () => {
@@ -279,11 +283,11 @@ describe('napCatConverter', () => {
       const content = convert([{ type: 'xml', data: { data: '<msg><title>群公告</title></msg>' } }])
       expect(content).toHaveLength(1)
       expect(content[0].type).toBe('text')
-      expect(content[0].data.text).toBe('[不支持的消息类型: xml] 群公告')
+      expect(content[0].data.text).toBe('[卡片消息] 群公告')
     })
 
     it('renders a bare placeholder when no title can be parsed', () => {
-      for (const type of ['miniapp', 'contact', 'music', 'node', 'something-new']) {
+      for (const type of ['contact', 'music', 'node', 'something-new']) {
         const content = convert([{ type, data: {} }])
         expect(content).toHaveLength(1)
         expect(content[0].data.text).toBe(`[不支持的消息类型: ${type}]`)
@@ -295,12 +299,12 @@ describe('napCatConverter', () => {
         type: 'xml',
         data: { data: '<msg brief="[卡片]"><item><title><![CDATA[投票 &amp; 报名]]></title></item></msg>' },
       }])
-      expect(content[0].data.text).toBe('[不支持的消息类型: xml] 投票 & 报名')
+      expect(content[0].data.text).toBe('[卡片消息] 投票 & 报名')
     })
 
     it('prefers data.title when the card carries one', () => {
       const content = convert([{ type: 'miniapp', data: { title: ' 小程序卡片 ' } }])
-      expect(content[0].data.text).toBe('[不支持的消息类型: miniapp] 小程序卡片')
+      expect(content[0].data.text).toBe('[QQ小程序] 小程序卡片')
     })
 
     it('keeps sibling text segments intact and does not mark it as a skipped placeholder', () => {
@@ -311,6 +315,148 @@ describe('napCatConverter', () => {
       expect(content).toHaveLength(2)
       expect(content[0].data.text).toBe('hi')
       expect(content[1].data.placeholder).toBeUndefined()
+    })
+  })
+
+  // 用户的实测现象：「收到红包消息，会没有提醒发一个空消息」。
+  //
+  // 红包/转账在 NapCat 里不是文本段，而是 `<msg serviceID="…">` 的 xml 卡片
+  // （小程序红包是 `com.tencent.miniapp_01` 的 json 卡片）。这些段常常是整条消息里
+  // **唯一**的一段：解析不出标题时若产出空文本，发送侧会当成空正文整条丢掉，
+  // 用户那边就只剩一个没有任何内容的气泡。所以这里锁死「永远非空 + 可读」。
+  describe('cash cards (红包 / 转账 / 小程序)', () => {
+    /**
+     * fixture 只在 `src/` 下有一份（真实 NapCat 报文，别复制第二份）。
+     * `bun test` / `tsc` 会把测试一并编译到 `dist/`，那里没有 fixtures 目录，
+     * 所以向上找到包根再回到 `src/converters/__tests__/fixtures`。
+     */
+    const fixtureDir = (() => {
+      let dir = dirname(fileURLToPath(import.meta.url))
+      for (let depth = 0; depth < 6; depth++) {
+        if (existsSync(join(dir, 'package.json'))) {
+          return join(dir, 'src', 'converters', '__tests__', 'fixtures')
+        }
+        dir = dirname(dir)
+      }
+      return join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
+    })()
+
+    const fixture = (name: string) =>
+      JSON.parse(readFileSync(join(fixtureDir, name), 'utf8'))
+
+    const convertEvent = (name: string) => {
+      const converter = new NapCatConverter()
+      return converter.fromNapCat(fixture(name)).content
+    }
+
+    const textOf = (name: string) => {
+      const content = convertEvent(name)
+      expect(content.length).toBeGreaterThan(0)
+      expect(content[0].type).toBe('text')
+      return String(content[0].data.text)
+    }
+
+    it('renders a typical group red packet xml as `[红包] …`', () => {
+      // 真实报文：brief="[QQ红包]恭喜发财，大吉大利"，<title> 是同一句话
+      const text = textOf('redpacket-xml.json')
+      expect(text).toBe('[红包] 恭喜发财，大吉大利')
+    })
+
+    it('renders a transfer xml as `[转账] …` (before the 红包 keyword)', () => {
+      // QQ 钱包的转账卡片 brief 同样以 `[QQ红包]` 开头，不能因此被叫成红包
+      const text = textOf('transfer-xml.json')
+      expect(text).toBe('[转账] 转账 ￥90')
+    })
+
+    it('renders a red packet json card as `[红包] …`', () => {
+      const text = textOf('redpacket-json.json')
+      expect(text).toBe('[红包] 恭喜发财，大吉大利')
+    })
+
+    it('renders a miniapp json card as `[QQ小程序] …` with title / desc / link', () => {
+      const text = textOf('miniapp-json.json')
+      expect(text.startsWith('[QQ小程序] 哔哩哔哩')).toBe(true)
+      expect(text).toContain('看视频，追番剧')
+      expect(text).toContain('https://m.q.qq.com/a/s/abcdef')
+    })
+
+    it('falls back to the brief when <title> is empty', () => {
+      // 结构异常的红包卡：`<title size="30" color="#000000"></title>`（空标题）
+      const text = textOf('redpacket-xml-empty-title.json')
+      expect(text).toBe('[红包] 恭喜发财')
+    })
+
+    it('still yields a readable placeholder for a truncated / empty xml payload', () => {
+      for (const name of ['broken-xml.json', 'broken-xml-no-payload.json']) {
+        const text = textOf(name)
+        expect(text.trim().length).toBeGreaterThan(0)
+        expect(text.startsWith('[')).toBe(true)
+      }
+      // 截断的 xml 里连红包关键词都没有 → 只能落 `[卡片消息]`
+      expect(textOf('broken-xml.json').startsWith('[卡片消息]')).toBe(true)
+      expect(textOf('broken-xml-no-payload.json')).toBe('[卡片消息]')
+    })
+
+    it('never produces an empty text segment for any card shape', () => {
+      const shapes = [
+        { type: 'xml', data: { data: '' } },
+        { type: 'xml', data: {} },
+        { type: 'xml' },
+        { type: 'json', data: { data: '' } },
+        { type: 'json', data: {} },
+        { type: 'json' },
+        { type: 'json', data: { data: 'not json at all' } },
+        { type: 'miniapp', data: {} },
+        { type: 'redbag', data: {} },
+      ]
+      for (const segment of shapes) {
+        const converter = new NapCatConverter()
+        const content = converter.fromNapCat({
+          message_id: 12,
+          message_type: 'group',
+          time: 1,
+          group_id: 1,
+          sender: { user_id: 1, nickname: 'N' },
+          message: [segment],
+        } as any).content
+        expect(content.length).toBe(1)
+        expect(content[0].type).toBe('text')
+        const text = String(content[0].data.text ?? '')
+        expect(text.trim().length).toBeGreaterThan(0)
+      }
+    })
+
+    it('uses the QQ wallet serviceID when title / brief / keywords are all missing', () => {
+      // `serviceID=146` 是 QQ 钱包卡片（红包与转账共用），没有标题时也能定到 `[红包]`
+      const converter = new NapCatConverter()
+      const content = converter.fromNapCat({
+        message_id: 14,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{ type: 'xml', data: { data: '<msg serviceID="146" url="https://h5.qianbao.qq.com/" />' } }],
+      } as any).content
+
+      expect(content[0].data.text).toBe('[红包]')
+    })
+
+    it('truncates a long card title at 40 characters', () => {
+      const longTitle = '恭喜发财'.repeat(20)
+      const converter = new NapCatConverter()
+      const content = converter.fromNapCat({
+        message_id: 13,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{ type: 'xml', data: { data: `<msg><title>${longTitle}</title></msg>` } }],
+      } as any).content
+      const text = String(content[0].data.text)
+      expect(text.startsWith('[卡片消息] ')).toBe(true)
+      // 40 字上限（37 字 + `...`）
+      expect(text.slice('[卡片消息] '.length)).toHaveLength(40)
+      expect(text.endsWith('...')).toBe(true)
     })
   })
 })

@@ -150,3 +150,81 @@ describe('formatForwardBrief', () => {
     expect(brief.split('\n')).toEqual([FORWARD_BRIEF_TITLE, `张三: abc${FORWARD_BRIEF_ELLIPSIS}`, '共 3 条'])
   })
 })
+
+/**
+ * 合并转发内部的卡片占位：正文那边已经会出 `[红包] …`，
+ * 简报这边不能只剩 `[消息]`（否则同一条消息在正文和简报里两副面孔）。
+ */
+describe('formatForwardBrief - 卡片（红包 / 转账 / 小程序）', () => {
+  const REDPACKET_XML = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+    + '<msg serviceID="35" templateID="1" action="web" brief="[QQ红包]恭喜发财，大吉大利" '
+    + 'sourceMsgId="0" url="https://h5.qianbao.qq.com/redpacket/index.html" flag="0" adverSign="0" multiMsgFlag="0">'
+    + '<item layout="2"><picture cover="http://gchat.qpic.cn/a.png" w="0" h="0" />'
+    + '<title>恭喜发财，大吉大利</title><summary>群红包</summary></item>'
+    + '<source name="QQ钱包" icon="" action="app" appid="-1" /></msg>'
+
+  const REDPACKET_JSON = JSON.stringify({
+    app: 'com.tencent.miniapp_01',
+    prompt: '[QQ红包]恭喜发财，大吉大利',
+    meta: { detail_1: { appid: '1109937557', title: 'QQ红包', desc: '恭喜发财，大吉大利' } },
+  })
+
+  const TRANSFER_XML = '<msg serviceID="146" brief="[QQ红包] 转账 ￥90" url="https://h5.qianbao.qq.com/transfer">'
+    + '<item layout="2"><title>转账 ￥90</title><summary>点击收取</summary></item></msg>'
+
+  it('labels an xml red packet segment instead of dropping the line', () => {
+    const [line] = normalizeForwardMessages([
+      { userName: '张三', segments: [{ type: 'xml', data: { data: REDPACKET_XML } }] },
+    ])
+
+    expect(line.preview.startsWith('[红包] ')).toBe(true)
+    expect(line.preview).toContain('恭喜发财')
+  })
+
+  it('labels a transfer xml as [转账], not as a red packet', () => {
+    const [line] = normalizeForwardMessages([
+      { userName: '张三', segments: [{ type: 'xml', data: { data: TRANSFER_XML } }] },
+    ])
+
+    expect(line.preview.startsWith('[转账] ')).toBe(true)
+  })
+
+  it('labels a card that upstream already flattened into raw json text', () => {
+    const [line] = normalizeForwardMessages([
+      { id: '1', sender: { id: '2', name: '李四' }, content: [{ type: 'text', data: { text: REDPACKET_JSON } }] },
+    ])
+
+    expect(line.preview.startsWith('[红包] ')).toBe(true)
+    expect(line.preview).not.toContain('{')
+  })
+
+  it('labels miniapp and unknown card segments', () => {
+    const lines = normalizeForwardMessages([
+      { userName: '张三', segments: [{ type: 'miniapp', data: { title: '哔哩哔哩' } }] },
+      { userName: '李四', segments: [{ type: 'json', data: { data: '{"app":"com.tencent.foo"}' } }] },
+      { userName: '王五', segments: [{ type: 'xml', data: {} }] },
+    ])
+
+    expect(lines[0].preview.startsWith('[QQ小程序] ')).toBe(true)
+    expect(lines[1].preview).toBe('[卡片消息]')
+    expect(lines[2].preview).toBe('[卡片消息]')
+  })
+
+  it('falls back to raw fields when a card segment flattens to empty text', () => {
+    const [line] = normalizeForwardMessages([
+      { userName: '张三', raw_message: '恭喜发财', segments: [{ type: 'text', data: { text: '' } }] },
+    ])
+
+    expect(line.preview).toBe('恭喜发财')
+  })
+
+  it('labels an xml card that upstream flattened into an empty text segment', () => {
+    // `forwardElemToContent` 把 xml 节点映射成 `{ type:'text', data:{ text:'' } }`，
+    // 正文那边是 `[红包] …`，简报这边至少要是 `[卡片消息]` 而不是 `[消息]`
+    const [line] = normalizeForwardMessages([
+      { id: '7', sender: { id: '8', name: '王五' }, content: [{ type: 'text', data: { text: '' } }] },
+    ])
+
+    expect(line.preview).toBe('[卡片消息]')
+  })
+})

@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900006,
+  "message_seq": 900006,
+  "real_id": 900006,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:xml,data=<msg serviceID=\"35\" brief=\"\" ><item layout=\"2\"><title><![CDATA[]]></title>]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "xml",
+      "data": {
+        "data": "<msg serviceID=\"35\" brief=\"\" ><item layout=\"2\"><title><![CDATA[]]></title>"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}
