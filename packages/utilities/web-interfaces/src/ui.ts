@@ -5,8 +5,13 @@ const bunRuntime = (globalThis as typeof globalThis & { Bun: { file(path: string
 
 import { env } from './web-deps.js'
 import { ErrorResponses, getMimeType } from './web-http.js'
+import chatRecordRoutes from './chatRecord.js'
 
 export default async function (fastify: FastifyInstance) {
+  // 「合并转发」查看页与公开接口。必须在 SPA 兜底 `/*`（以及 UI_PROXY 全量代理）
+  // 之前注册：静态路由优先于通配符，否则任何 `/chatRecord` 都会被当成管理后台首页。
+  await fastify.register(chatRecordRoutes)
+
   if (env.UI_PROXY) {
     fastify.all('/*', async (request: any, reply: any) => {
       const targetUrl = new URL(env.UI_PROXY!)
