@@ -1,6 +1,26 @@
 import type { MessageContent } from '../../types.js'
 
 /**
+ * R13 · QQ **商城表情（mface）** 判据。
+ *
+ * NapCat 入站把商城表情转成 `image` 段：带 `raw300.gif` + `emoji_package_id`（+ `emoji_id` / `key`），
+ * **没有 `sub_type`**。旧判据只看 `sub_type > 0`，于是商城表情被当普通动图发出去（表情语义丢了）。
+ * Q2TG 的判据就是属性存在性：`'emoji_package_id' in elem`
+ * （research/q2tg/main/src/services/ForwardService.ts:351）。部分 NapCat 版本还会给
+ * `summary`（如「[动画表情]」），所以三条任一命中即算表情。
+ */
+const STICKER_SUMMARY_RE = /动画表情|商城表情/
+
+function hasEmojiPackageId(data: any): boolean {
+  if (!data || typeof data !== 'object' || !('emoji_package_id' in data))
+    return false
+  const id = data.emoji_package_id
+  // `0` / `'0'` / 空串只可能是「上游把字段一律补齐」的普通图片（真实包 id 恒为非 0），
+  // 不当作表情判据；这类图片仍可靠 summary 命中。
+  return id !== null && id !== undefined && id !== '' && id !== 0 && id !== '0'
+}
+
+/**
  * 媒体类型消息段转换器（图片、视频、音频）
  */
 export class MediaSegmentConverter {
@@ -12,12 +32,16 @@ export class MediaSegmentConverter {
     // 0=正常图片 / 1=表情包 / 7=贴图），它既不等于闪照、也不等于动图。
     // 闪照只认入站的独立 `flash` 段（见 convertFlash）与 OneBot 的 image type=flash。
     const subType = Number.parseInt(String(data.sub_type ?? '0')) || 0
+    // R13: 商城表情（mface）没有 sub_type，靠 emoji_package_id / summary 认，见文件顶部注释。
+    const isSticker = hasEmojiPackageId(data)
+      || subType > 0
+      || STICKER_SUMMARY_RE.test(String(data.summary ?? ''))
     return {
       type: 'image',
       data: {
         url,
         file: httpUrl || data.file,
-        isSticker: subType > 0,
+        isSticker,
         isSpoiler: false,
       },
     }

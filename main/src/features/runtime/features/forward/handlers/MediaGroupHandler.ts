@@ -8,6 +8,51 @@ import { ForwardMapper } from '../services/MessageMapper.js'
 const logger = getLogger('MediaGroupHandler')
 
 /**
+ * R13 · 相册（TG media group）里允许进合并的媒体类型。
+ *
+ * 旧白名单只有 `image/video`：TG 动图（GIF / 无声 mp4 的 animation）是 `animation` 段，
+ * 被整条过滤掉且**没有任何占位**，相册里发一张 GIF 就像消息消失了一样。`sticker` 同理
+ * （打包成相册的贴纸 / message-kit 的 sticker 内容半途进入相册路径时不再静默）。
+ * 这些类型 `messageConverter.toNapCat` 都能转成 NapCat 段（animation → image+gif 路径）。
+ */
+const MEDIA_CONTENT_TYPES = ['image', 'video', 'animation', 'sticker']
+
+/**
+ * R13 · 可转发媒体判定。
+ *
+ * 用 `String(c.type)` 比较：`animation` 是 message-kit 契约新增的内容类型，
+ * 与 TelegramMessageHandler 里 `['audio','image','animation','video']` 的写法保持一致，
+ * 避免在这里 import 一个可能还不存在的字面量类型。
+ */
+function isForwardableMedia(content: any): boolean {
+  return MEDIA_CONTENT_TYPES.includes(String(content?.type))
+}
+
+/**
+ * R13 · 遮罩（spoiler）判定。
+ *
+ * 相机胶卷相册里一旦混入一张遮罩图，就不能整相册合并：合并转发节点没有闪照语义，
+ * 遮罩会被渲染成普通图片（等于泄露）。所以这种相册逐条单独发 —— 带遮罩的那条会回到
+ * TelegramMessageHandler 的单条路径，由那里的 `sendSpoilerCard` 单独做成提示卡片。
+ * 两种形态都认：TL 的 Photo/Document getter `hasSpoiler`（或 `spoiler`），以及
+ * message-kit 统一格式里的 `isSpoiler`。
+ */
+function hasSpoilerContent(unified: any): boolean {
+  const content = Array.isArray(unified?.content) ? unified.content : []
+  return content.some((c: any) => {
+    const data = c?.data ?? {}
+    return data.isSpoiler === true || data.hasSpoiler === true || data.spoiler === true
+  })
+}
+
+function describeError(error: any): string {
+  if (!error)
+    return 'unknown'
+  const message = typeof error?.message === 'string' && error.message ? error.message : String(error)
+  return message.length > 200 ? `${message.slice(0, 200)}…` : message
+}
+
+/**
  * Handles Telegram Media Group batching for TG→QQ forwarding.
  *
  * Buffers incoming media group messages with a delay, then forwards them
@@ -38,6 +83,133 @@ export class MediaGroupHandler {
     return pair?.qqChatType === 'private' ? 'private' : pair?.qqChatType === 'channel' ? 'channel' : 'group'
   }
 
+  /** 组一条 QQ 消息（`__napCatSegments` = 段链已经就绪，QQ 客户端不必再转换）。 */
+  private createQqMessage(base: UnifiedMessage, pair: any, content: any[]): UnifiedMessage {
+    const msg: UnifiedMessage = {
+      ...base,
+      chat: { ...(base.chat || {}), id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
+      content: content as any,
+    }
+    ;(msg as any).__napCatSegments = true
+    return msg
+  }
+
+  /**
+   * R13 · 失败可见化：整条相册静默消失是旧行为（只 `logger.error`），群里/私聊里什么都看不到，
+   * 发送方以为已经发出去。现在至少回一条文本，把原因带到 QQ 侧。
+   */
+  private async sendFailureNotice(pair: any, reason: string): Promise<void> {
+    const qqRoomId = String(pair?.qqRoomId ?? '')
+    if (!qqRoomId) {
+      logger.warn('[MediaGroup] no qqRoomId, cannot deliver failure notice')
+      return
+    }
+    const text = `❌ 相册转发失败：${reason}`
+    const segments = [{ type: 'text', data: { text } }]
+    try {
+      const notice: UnifiedMessage = {
+        id: `mediagroup-${Date.now()}`,
+        platform: 'qq' as const,
+        chat: { id: qqRoomId, type: this.getQqChatType(pair), name: '' },
+        sender: { id: '0', name: '', avatar: '' },
+        timestamp: Math.floor(Date.now() / 1000),
+        content: segments as any,
+      }
+      await this.qqClient.sendMessage(qqRoomId, this.createQqMessage(notice, pair, segments))
+    }
+    catch (e) {
+      logger.warn(`[MediaGroup] failed to deliver failure notice to QQ ${qqRoomId}: ${text}`, e)
+    }
+  }
+
+  /** 一条 TG 消息 → (qq 段链, 统一消息)。相册合并与逐条单发共用。 */
+  private async collectSegments(tgMsg: Message): Promise<{ segments: any[], unified: UnifiedMessage }> {
+    const unified = messageConverter.fromTelegram(tgMsg as any)
+    await this.prepareMediaForQQ(unified)
+
+    const mediaContent = (unified.content ?? []).filter(isForwardableMedia)
+    if (mediaContent.length === 0) {
+      logger.warn(`[MediaGroup] message ${tgMsg.id} has no forwardable media (types: ${(unified.content ?? []).map((c: any) => String(c?.type)).join(',') || 'none'})`)
+      return { segments: [], unified }
+    }
+    const segments = await messageConverter.toNapCat({ ...unified, content: mediaContent }, this.convertCtx)
+    return { segments: Array.isArray(segments) ? segments : [], unified }
+  }
+
+  /** 该消息是否带遮罩媒体（相册里混 spoiler 时不合并）。 */
+  private messageHasSpoiler(tgMsg: Message): boolean {
+    const media: any = (tgMsg as any).media
+    if (media && (media.hasSpoiler === true || media.spoiler === true))
+      return true
+    try {
+      return hasSpoilerContent(messageConverter.fromTelegram(tgMsg as any))
+    }
+    catch (e) {
+      // 转换失败不该在这里炸：交给正常 flush 路径去报错/给提示。
+      logger.debug(`[MediaGroup] spoiler probe failed for message ${tgMsg?.id}`, e)
+      return false
+    }
+  }
+
+  /** R13 · 逐条单独发送（相册含遮罩时用），遮罩图本身留给单条路径的卡片。 */
+  private async sendIndividually(messages: Message[], pair: any): Promise<void> {
+    const showHeader = this.getNicknameMode(pair)[1] === '1'
+    let failed = 0
+    let lastReason = 'unknown'
+
+    for (const msg of messages) {
+      try {
+        const { segments, unified } = await this.collectSegments(msg)
+        const segmentsOut = [...segments]
+
+        const text = String(msg.text ?? '').trim()
+        if (text)
+          segmentsOut.push({ type: 'text', data: { text } })
+
+        if (segmentsOut.length === 0) {
+          failed++
+          lastReason = '没有可发送的媒体'
+          continue
+        }
+        if (showHeader)
+          segmentsOut.unshift({ type: 'text', data: { text: `${unified.sender.name}:\n` } })
+
+        const out: UnifiedMessage = {
+          ...unified,
+          id: String(msg.id),
+          chat: { id: String(pair.qqRoomId), type: this.getQqChatType(pair), name: '' },
+          sender: { id: String(msg.sender?.id || '0'), name: '', avatar: '' },
+          timestamp: Math.floor(msg.date.getTime() / 1000),
+        }
+        const msgWithSegments = this.createQqMessage(out, pair, segmentsOut)
+        const receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), msgWithSegments)
+
+        if (receipt?.success) {
+          await this.mapper.saveTgToQqMapping(msgWithSegments, msg, receipt, pair)
+        }
+        else {
+          failed++
+          lastReason = String((receipt as any)?.error || 'unknown')
+          logger.warn(`[MediaGroup] individual send rejected: tg=${msg.id} reason=${lastReason}`)
+        }
+      }
+      catch (e) {
+        failed++
+        lastReason = describeError(e)
+        logger.error(`[MediaGroup] individual send failed: tg=${msg.id}`, e)
+      }
+    }
+
+    if (failed > 0)
+      await this.sendFailureNotice(pair, `${failed}/${messages.length} 条未送达：${lastReason}`)
+  }
+
+  private scheduleFlush(groupId: string): void {
+    this.flushMediaGroup(groupId).catch((err) => {
+      logger.error('Failed to flush media group:', err)
+    })
+  }
+
   /**
    * Handle Media Group batching for TG->QQ
    * @returns true if the message is part of a media group and is buffered
@@ -48,6 +220,20 @@ export class MediaGroupHandler {
     if (!groupId)
       return false // Not a media group
 
+    // R13: 相册里混遮罩时**不合并** —— 合并转发没有闪照语义，遮罩会漏成普通图片。
+    // 返回 false 让这条消息走 TelegramMessageHandler 的单条路径（sendSpoilerCard 单独发卡片），
+    // 已经进缓冲的同一相册先冲掉，避免它被后来的 timer 一起合并。
+    if (this.messageHasSpoiler(tgMsg)) {
+      logger.info(`[MediaGroup] Message ${tgMsg.id} in group ${groupId} has spoiler media → send individually, no merge`)
+      if (this.mediaGroupBuffer.has(groupId)) {
+        const pending = this.mediaGroupBuffer.get(groupId)!
+        clearTimeout(pending.timer)
+        this.mediaGroupBuffer.delete(groupId)
+        await this.sendIndividually(pending.messages, pending.pair)
+      }
+      return false
+    }
+
     logger.info(`[MediaGroup] Message ${tgMsg.id} belongs to group ${groupId}`)
 
     if (!this.mediaGroupBuffer.has(groupId)) {
@@ -55,9 +241,7 @@ export class MediaGroupHandler {
       this.mediaGroupBuffer.set(groupId, {
         messages: [tgMsg],
         timer: setTimeout(() => {
-          this.flushMediaGroup(groupId).catch((err) => {
-            logger.error('Failed to flush media group:', err)
-          })
+          this.scheduleFlush(groupId)
         }, 1000), // 1 second delay
         pair,
       })
@@ -71,9 +255,7 @@ export class MediaGroupHandler {
       // Reset timer
       clearTimeout(buffer.timer)
       buffer.timer = setTimeout(() => {
-        this.flushMediaGroup(groupId).catch((err) => {
-          logger.error('Failed to flush media group:', err)
-        })
+        this.scheduleFlush(groupId)
       }, 1000)
       logger.info(`[MediaGroup] Added message to group ${groupId} (total: ${buffer.messages.length})`)
     }
@@ -95,43 +277,60 @@ export class MediaGroupHandler {
     // Sort by message ID to preserve order
     buffer.messages.sort((a, b) => a.id - b.id)
 
-    // Build QQ message chain
-    const napCatSegments: any[] = []
-
-    for (const msg of buffer.messages) {
-      const unified = messageConverter.fromTelegram(msg as any)
-      await this.prepareMediaForQQ(unified)
-
-      // Extract media elements (image/video)
-      const mediaContent = unified.content.filter(c => ['image', 'video'].includes(c.type))
-      const segments = await messageConverter.toNapCat({ ...unified, content: mediaContent }, this.convertCtx)
-      napCatSegments.push(...segments)
-    }
-
-    // Get caption/text from any message in the group (find first non-empty text)
-    // In Telegram Media Groups, caption can be on any photo, usually the first one
-    let caption = ''
-    for (const msg of buffer.messages) {
-      if (msg.text && msg.text.trim()) {
-        caption = msg.text
-        break // Use first non-empty caption found
+    // R13: 兜底 —— 缓冲里只要有遮罩就整组拆开单发（handleMediaGroup 已经在入缓冲前拦掉，
+    // 这里防的是同组消息乱序/竞态时把遮罩合并进来）。
+    if (buffer.messages.some(msg => this.messageHasSpoiler(msg))) {
+      logger.info(`[MediaGroup] group ${groupId} contains spoiler media → send individually instead of merging`)
+      try {
+        await this.sendIndividually(buffer.messages, buffer.pair)
       }
-    }
-    if (caption) {
-      napCatSegments.push({ type: 'text', data: { text: caption } })
-    }
-
-    const nicknameMode = this.getNicknameMode(buffer.pair)
-    const showTGToQQNickname = nicknameMode[1] === '1'
-    if (showTGToQQNickname) {
-      const firstMsg = buffer.messages[0]
-      const unified = messageConverter.fromTelegram(firstMsg as any)
-      const headerText = `${unified.sender.name}:\n`
-      napCatSegments.unshift({ type: 'text', data: { text: headerText } })
+      catch (e) {
+        logger.error(`[MediaGroup] Failed to send group ${groupId} individually:`, e)
+        await this.sendFailureNotice(buffer.pair, describeError(e))
+      }
+      return
     }
 
-    // Send to QQ
     try {
+      // Build QQ message chain
+      const napCatSegments: any[] = []
+
+      for (const msg of buffer.messages) {
+        const { segments } = await this.collectSegments(msg)
+        napCatSegments.push(...segments)
+      }
+
+      // Get caption/text from any message in the group (find first non-empty text)
+      // In Telegram Media Groups, caption can be on any photo, usually the first one
+      let caption = ''
+      for (const msg of buffer.messages) {
+        if (msg.text && msg.text.trim()) {
+          caption = msg.text
+          break // Use first non-empty caption found
+        }
+      }
+
+      // R13: 一条媒体都没转出来（旧代码在过滤掉 animation 后就是这样）时不要静默 return，
+      // 至少让 QQ 侧看到「这条相册没送到」。
+      if (napCatSegments.length === 0 && !caption) {
+        logger.warn(`[MediaGroup] group ${groupId} produced no sendable content`)
+        await this.sendFailureNotice(buffer.pair, '没有可发送的媒体')
+        return
+      }
+
+      if (caption) {
+        napCatSegments.push({ type: 'text', data: { text: caption } })
+      }
+
+      const nicknameMode = this.getNicknameMode(buffer.pair)
+      const showTGToQQNickname = nicknameMode[1] === '1'
+      if (showTGToQQNickname) {
+        const firstMsg = buffer.messages[0]
+        const unified = messageConverter.fromTelegram(firstMsg as any)
+        const headerText = `${unified.sender.name}:\n`
+        napCatSegments.unshift({ type: 'text', data: { text: headerText } })
+      }
+
       // Use last message for metadata (ID, timestamp, etc)
       const lastMsg = buffer.messages[buffer.messages.length - 1]
       const msgWithSegments: UnifiedMessage = {
@@ -146,14 +345,22 @@ export class MediaGroupHandler {
 
       const receipt = await this.qqClient.sendMessage(String(buffer.pair.qqRoomId), msgWithSegments)
 
-      if (receipt.success) {
+      if (receipt?.success) {
         const msgId = receipt.messageId || (receipt as any).data?.message_id || (receipt as any).id
         logger.info(`[MediaGroup] Flushed group ${groupId} -> QQ ${buffer.pair.qqRoomId} (seq: ${msgId})`)
         await this.mapper.saveTgToQqMapping(msgWithSegments, lastMsg, receipt, buffer.pair)
       }
+      else {
+        // R13: 回执失败以前什么都不做（用户侧完全静默）。
+        const reason = String((receipt as any)?.error || 'unknown')
+        logger.warn(`[MediaGroup] Flush of group ${groupId} rejected by QQ: ${reason}`)
+        await this.sendFailureNotice(buffer.pair, reason)
+      }
     }
     catch (error) {
       logger.error(`[MediaGroup] Failed to flush group ${groupId}:`, error)
+      // R13: 异常也不静默 —— 相册没送到时 QQ 侧必须看到一句话。
+      await this.sendFailureNotice(buffer.pair, describeError(error))
     }
   }
 

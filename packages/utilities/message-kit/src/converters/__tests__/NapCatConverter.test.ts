@@ -147,6 +147,67 @@ describe('napCatConverter', () => {
     expect((result.content[0].type as string)).toBe('json_card')
   })
 
+  // R13: 商城表情（mface）在 NapCat 入站里是 image 段 + emoji_package_id，没有 sub_type
+  //（Q2TG 判据 'emoji_package_id' in elem）。旧判据只看 sub_type>0，商城表情会被当普通动图。
+  describe('market emoji (mface) sticker detection', () => {
+    const convert = (data: Record<string, any>) => {
+      const converter = new NapCatConverter()
+      const result = converter.fromNapCat({
+        message_id: 9,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{ type: 'image', data }],
+      } as any)
+      return result.content[0].data
+    }
+
+    it('marks image with emoji_package_id as sticker (no sub_type)', () => {
+      const data = convert({
+        url: 'https://multimedia.nt.qq.com.cn/raw300.gif',
+        file: 'raw300.gif',
+        emoji_package_id: 100001,
+        emoji_id: 'abc',
+        summary: '[动画表情]',
+      })
+      expect(data.isSticker).toBe(true)
+    })
+
+    it('marks image with emoji_package_id only (no summary) as sticker', () => {
+      const data = convert({
+        url: 'https://multimedia.nt.qq.com.cn/raw300.gif',
+        file: 'raw300.gif',
+        emoji_package_id: 100001,
+      })
+      expect(data.isSticker).toBe(true)
+    })
+
+    it('marks image whose summary says 动画表情 as sticker', () => {
+      const data = convert({
+        url: 'https://gchat.qpic.cn/gchatpic_new/a.gif',
+        file: 'a.gif',
+        summary: '动画表情',
+      })
+      expect(data.isSticker).toBe(true)
+    })
+
+    it('keeps plain gif as non-sticker', () => {
+      const data = convert({
+        url: 'https://gchat.qpic.cn/gchatpic_new/plain.gif',
+        file: 'plain.gif',
+        sub_type: 0,
+        summary: '[图片]',
+      })
+      expect(data.isSticker).toBe(false)
+    })
+
+    it('still treats sub_type>0 as sticker', () => {
+      const data = convert({ url: 'https://gchat.qpic.cn/gchatpic_new/x.gif', file: 'x.gif', sub_type: '1' })
+      expect(data.isSticker).toBe(true)
+    })
+  })
+
   it('handles segment converter returning array', () => {
     const converter = new NapCatConverter()
     // Mock textConverter to return array
