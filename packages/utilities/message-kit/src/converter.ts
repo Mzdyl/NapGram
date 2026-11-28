@@ -51,6 +51,55 @@ function readTelegramSpoiler(media: any): boolean {
   return media.hasSpoiler === true || media.spoiler === true
 }
 
+/**
+ * 贴纸真实容器判定（**看字节，不看 mimeType**）。
+ *
+ * 线上事故：TG 视频贴纸（webm）的 `mimeType` 是 `video/webm`，但旧代码只认 TGS 的 gzip magic，
+ * 其余一律丢给 `new Transformer(file).png()`，Transformer 解不了视频容器 →
+ * `Guess format from input image failed` → 整条贴纸退化成 `[贴纸]` 文本。
+ * `fileTypeFromBuffer` 其实已经探测出 `detectedExt: "webm"`，只是没人用。
+ *
+ * 顺序：gzip magic（TGS，Lottie JSON）优先，其次视频容器，然后 gif，最后才是静态图。
+ * mimeType 只作为兜底提示（TG 侧有时缺 mime，有时 mime 与字节不一致）。
+ */
+interface StickerContainer {
+  isTgs: boolean
+  isVideo: boolean
+  /** 视频容器是否 webm/EBML：决定 `convert.video2gif` 的第三个参数（ffmpeg 解 vp8/vp9） */
+  isWebm: boolean
+  isGif: boolean
+}
+
+function detectStickerContainer(
+  buffer: Uint8Array,
+  detected?: { ext?: string, mime?: string },
+  declaredMime?: string,
+): StickerContainer {
+  // gzip magic 1f 8b：TGS = gzip 压缩的 Lottie JSON
+  const isTgs = buffer.length >= 2 && buffer[0] === 0x1F && buffer[1] === 0x8B
+  // EBML magic 1a 45 df a3：webm / mkv 的容器头
+  const isEbml = buffer.length >= 4 && buffer[0] === 0x1A && buffer[1] === 0x45 && buffer[2] === 0xDF && buffer[3] === 0xA3
+
+  const mime = (detected?.mime || '').toLowerCase()
+  const ext = (detected?.ext || '').toLowerCase()
+  const declared = (declaredMime || '').toLowerCase()
+
+  const isVideo = !isTgs && (
+    isEbml
+    || mime.startsWith('video/')
+    || ext === 'webm' || ext === 'mp4' || ext === 'mkv' || ext === 'mov' || ext === 'm4v'
+    || declared.startsWith('video/')
+  )
+
+  return {
+    isTgs,
+    isVideo,
+    isWebm: isVideo && (isEbml || ext === 'webm' || mime.includes('webm') || declared.includes('webm')),
+    // 已经是 gif 的贴纸没必要再解码一轮，直接按 .gif 发（QQ 靠扩展名拿 NEWPIC_GIF）
+    isGif: !isTgs && !isVideo && (mime === 'image/gif' || ext === 'gif'),
+  }
+}
+
 /** 只抽 `toNapCat` 用到的那一点能力，任何 TG 客户端（含 main 的 Telegram 类）都结构化匹配。 */
 export interface TelegramMediaDownloader {
   downloadMedia?: (media: unknown) => Promise<Uint8Array | null>
@@ -491,18 +540,23 @@ export class MessageConverter {
                 logger.debug('fileTypeFromBuffer failed for image buffer', e)
               }
               if (content.data.isSticker) {
+                // 「只降级一次」：所有失败都写进 fallbackText，函数尾部**统一** push 一个文本段。
+                // 以前是在 TGS catch / 外层 catch 里各自 `push` + `break`，一旦将来有人给
+                // 某一层再加一条兜底（或在循环里重试），QQ 侧就会出现两份 `[贴纸]`。
+                let fallbackText: string | null = null
+                const container = detectStickerContainer(file, detected, content.data.mimeType)
                 try {
                   logger.debug('Converting sticker buffer for QQ', {
                     mimeType: content.data.mimeType,
                     detectedExt: detected?.ext,
+                    detectedMime: detected?.mime,
+                    isTgs: container.isTgs,
+                    isVideo: container.isVideo,
+                    isWebm: container.isWebm,
                     bufferSize: file.length,
                   })
 
-                  // 检查是否是 TGS (gzip 压缩的 JSON)
-                  // TGS 文件以 0x1f 0x8b 开头（gzip magic number）
-                  const isTGS = file.length >= 2 && file[0] === 0x1F && file[1] === 0x8B
-
-                  if (isTGS) {
+                  if (container.isTgs) {
                     logger.info('Detected TGS sticker, converting to GIF...')
                     const tempDir = joinPath(env.DATA_DIR, 'temp')
                     await runtimeFileIO.mkdir(tempDir, { recursive: true })
@@ -516,12 +570,26 @@ export class MessageConverter {
                     }
                     catch (tgsErr) {
                       logger.error('TGS to GIF conversion failed', tgsErr)
-                      segments.push({
-                        type: 'text',
-                        data: { text: '[动画贴纸转换失败]' },
-                      })
-                      break
+                      fallbackText = '[动画贴纸转换失败]'
                     }
+                  }
+                  else if (container.isVideo) {
+                    // TG 视频贴纸 = webm（VP9），QQ 侧没有视频贴纸这种元素，只能先转 gif 再按
+                    // 图片段发（sub_type 仍取表情值 7）。第三个参数 webm=true 让 ffmpeg 用
+                    // libvpx-vp9 解容器里那条 vp8/vp9 流。
+                    logger.info(`Detected video sticker (${container.isWebm ? 'webm' : 'video container'}), converting to GIF...`)
+                    const videoKey = `video-sticker-${Date.now()}-${Math.random().toString(16).slice(2)}`
+                    const gifPath = await convert.video2gif(videoKey, () => Promise.resolve(file), container.isWebm)
+                    const gifBytes = Uint8Array.from(await runtimeFileIO.readBytes(gifPath))
+                    if (gifBytes.length === 0)
+                      throw new Error(`video sticker gif is empty: ${gifPath}`)
+                    logger.info(`Video sticker converted to GIF: ${gifPath} (${gifBytes.length} B)`)
+                    targetUint8Array = gifBytes
+                    targetExt = '.gif'
+                  }
+                  else if (container.isGif) {
+                    // 本来就是 gif（防御性分支）：原样发，QQ 靠 .gif 扩展名播放动画
+                    targetExt = '.gif'
                   }
                   else {
                     // 静态贴纸：转成 png，避免 WEBP 直接当 jpg 触发 QQ 富媒体失败
@@ -532,13 +600,19 @@ export class MessageConverter {
                 }
                 catch (e) {
                   logger.warn('Failed to convert sticker buffer, fallback to text', e)
+                  fallbackText = fallbackText ?? '[贴纸]'
+                }
+
+                if (fallbackText) {
+                  // 唯一的一处降级出口：一个文本段，绝不重复 push，也不再发图片段
                   segments.push({
                     type: 'text',
-                    data: { text: '[贴纸]' },
+                    data: { text: fallbackText },
                   })
                   break
                 }
               }
+
               else if (content.data.mimeType) {
                 if (content.data.mimeType.includes('webp'))
                   targetExt = '.webp'

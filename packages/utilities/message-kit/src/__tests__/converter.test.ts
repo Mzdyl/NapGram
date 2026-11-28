@@ -43,6 +43,7 @@ class TransformerMock {
 
 const convertMocks = (() => ({
   tgs2gif: mock(),
+  video2gif: mock(),
 }))()
 
 mock.module('@napgram/runtime-kit', () => ({
@@ -385,6 +386,10 @@ describe('messageConverter', () => {
     })
 
     const expectedName = `image-${Date.now()}-${Math.random().toString(16).slice(2)}.png`
+    // 静态 webp 仍然走 Transformer → png（不能被视频分支抢走）
+    expect(nativeImageMocks.constructor).toHaveBeenCalled()
+    expect(convertMocks.video2gif).not.toHaveBeenCalled()
+    expect(convertMocks.tgs2gif).not.toHaveBeenCalled()
     expect(fsMocks.mkdir).toHaveBeenCalledWith('/app/.config/QQ/NapCat/temp', { recursive: true })
     expect(fsMocks.writeFile).toHaveBeenCalledWith(`/app/.config/QQ/NapCat/temp/${expectedName}`, pngBuffer)
     expect(result).toEqual([
@@ -707,6 +712,90 @@ describe('messageConverter', () => {
     ]))
 
     expect(result).toEqual([{ type: 'text', data: { text: '[动画贴纸转换失败]' } }])
+  })
+
+  // 线上事故：TG 视频贴纸（webm/VP9）喂给 Transformer → "Guess format from input image failed"
+  // → 整条贴纸退化成 `[贴纸]`。webm 必须走 convert.video2gif（第三参数 webm=true），
+  // 转出的 gif 仍按「表情」语义发（sub_type 7）。
+  it('converts webm video stickers to gif and sends them as a sticker image', async () => {
+    const converter = new MessageConverter()
+    convertMocks.video2gif.mockResolvedValue('/tmp/video-sticker.gif')
+    fsMocks.readFile.mockResolvedValue(bytes('gif'))
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'webm', mime: 'video/webm' })
+    spyOn(Date, 'now').mockReturnValue(1700000000000)
+    spyOn(Math, 'random').mockReturnValue(0.4)
+
+    // EBML magic：1a 45 df a3 —— 真实 webm 容器头
+    const webmBytes = bytes([0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81])
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: webmBytes,
+          isSticker: true,
+          mimeType: 'video/webm',
+        },
+      },
+    ]))
+
+    expect(convertMocks.video2gif).toHaveBeenCalledTimes(1)
+    // 第三个参数必须是 true：webm 容器要用 libvpx-vp9 解码
+    expect(convertMocks.video2gif.mock.calls[0][2]).toBe(true)
+    // 绝不能再把视频容器丢给 Transformer
+    expect(nativeImageMocks.constructor).not.toHaveBeenCalled()
+    expect(convertMocks.tgs2gif).not.toHaveBeenCalled()
+
+    expect(result).toHaveLength(1)
+    expect(result[0].type).toBe('image')
+    expect(result[0].data.sub_type).toBe(7)
+    expect(result[0].data.file.endsWith('.gif')).toBe(true)
+  })
+
+  it('converts non-webm video stickers through video2gif without the webm decoder flag', async () => {
+    const converter = new MessageConverter()
+    convertMocks.video2gif.mockResolvedValue('/tmp/mp4-sticker.gif')
+    fsMocks.readFile.mockResolvedValue(bytes('gif'))
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'mp4', mime: 'video/mp4' })
+    spyOn(Date, 'now').mockReturnValue(1700000000000)
+    spyOn(Math, 'random').mockReturnValue(0.5)
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: bytes([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+          isSticker: true,
+          mimeType: 'video/mp4',
+        },
+      },
+    ]))
+
+    expect(convertMocks.video2gif).toHaveBeenCalledTimes(1)
+    expect(convertMocks.video2gif.mock.calls[0][2]).toBe(false)
+    expect(result[0].type).toBe('image')
+    expect(result[0].data.sub_type).toBe(7)
+  })
+
+  // 「只降级一次」：视频贴纸转换失败只能产出**一个**文本段（线上曾出现两份 `[贴纸]`）
+  it('emits exactly one text segment when video sticker conversion fails', async () => {
+    const converter = new MessageConverter()
+    convertMocks.video2gif.mockRejectedValue(new Error('ffmpeg is not installed'))
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'webm', mime: 'video/webm' })
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: bytes([0x1A, 0x45, 0xDF, 0xA3]),
+          isSticker: true,
+          mimeType: 'video/webm',
+        },
+      },
+    ]))
+
+    expect(result).toHaveLength(1)
+    expect(result).toEqual([{ type: 'text', data: { text: '[贴纸]' } }])
   })
 
   it('falls back to text when sticker conversion fails', async () => {
