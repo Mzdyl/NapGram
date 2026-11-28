@@ -1213,6 +1213,8 @@ describe('forwardFeature', () => {
       expect(render({ type: 'reply', data: { messageId: '42', text: 'ref' } })).toBe('(回复 42:ref)')
       expect(render({ type: 'reply', data: { messageId: '42' } })).toBe('(回复 42)')
       expect(render({ type: 'forward', data: { messages: [1, 2, 3] } })).toBe('[转发消息x3]')
+      expect(render({ type: 'forward', data: { id: 'resid', messages: [] } })).toBe('[转发消息]')
+      expect(render({ type: 'forward', data: {} })).toBe('[转发消息]')
       expect(render({ type: 'location', data: { title: 'Home', latitude: 30.5, longitude: 120.1 } })).toBe('[位置:Home 30.5,120.1]')
       expect(render({ type: 'unknown', data: {} })).toBe('[unknown]')
     })
@@ -1650,12 +1652,65 @@ describe('forwardFeature', () => {
       }))
     })
 
-    it('ignores bot-authored TG messages before any mapping work', async () => {
+    it('ignores the bot\'s own TG messages before any mapping work', async () => {
+      const bot = { ...createTgBot(), me: { id: 55 } }
+      const { tgBot } = buildFeature(createInstance(), bot)
+      const handler = getTgHandler(tgBot)
+      const msg = createTgMessage({ sender: { id: 55, displayName: 'Self' } })
+      await handler(msg)
+      expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('Ignored self TG message'))
+      expect(findPairByTGWithChatType).not.toHaveBeenCalled()
+    })
+
+    it('forwards messages from other bots by default (RSS bot / other bridges)', async () => {
+      const pair = createPair()
+      findPairByTGWithChatType.mockResolvedValue(pair)
       const { tgBot } = buildFeature()
       const handler = getTgHandler(tgBot)
-      const msg = createTgMessage({ sender: { id: 55, isBot: true, displayName: 'Bot' } })
-      await handler(msg)
-      expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('Ignored self/bot TG message'))
+
+      await handler(createTgMessage({ sender: { id: 55, isBot: true, displayName: 'RSSBot' } }))
+
+      // 只挡自己：其他 bot 的消息默认照转
+      expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).toHaveBeenCalled()
+      expect(loggerMocks.debug).not.toHaveBeenCalledWith(expect.stringContaining('Ignored other-bot'))
+    })
+
+    it('drops other bots only when DISABLE_FORWARD_OTHER_BOT is set on the pair', async () => {
+      const pair = createPair({ flags: 512 })
+      findPairByTGWithChatType.mockResolvedValue(pair)
+      const { tgBot } = buildFeature()
+      const handler = getTgHandler(tgBot)
+
+      await handler(createTgMessage({ sender: { id: 55, isBot: true, displayName: 'RSSBot' } }))
+
+      expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+      expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('Ignored other-bot TG message'))
+    })
+
+    it('drops other bots when the instance-wide flag is set', async () => {
+      const pair = createPair()
+      findPairByTGWithChatType.mockResolvedValue(pair)
+      const instance = createInstance({ flags: 512 })
+      const { tgBot } = buildFeature(instance)
+      const handler = getTgHandler(tgBot)
+
+      await handler(createTgMessage({ sender: { id: 55, isBot: true, displayName: 'RSSBot' } }))
+
+      expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+    })
+
+    it('silently skips TG service messages (chat title / pin) before any pair lookup', async () => {
+      const { tgBot } = buildFeature()
+      const handler = getTgHandler(tgBot)
+
+      // mtcute 的 service message：raw._ === 'messageService'，没有 content
+      await handler(createTgMessage({ isService: true, text: undefined, sender: { id: 7, displayName: 'YG' } }))
+
+      expect(findPairByTGWithChatType).not.toHaveBeenCalled()
+      expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+      expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('Ignored TG service message'))
+      // 也不能触发「未绑定 QQ 群」提示（否则改个群名就在 TG 里刷一条）
+      expect(tgBot.getChat).not.toHaveBeenCalled()
     })
 
     it('edited /rm with no QQ mapping only deletes the command message', async () => {

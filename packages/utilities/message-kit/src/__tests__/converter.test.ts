@@ -950,6 +950,25 @@ describe('messageConverter', () => {
     ])
   })
 
+  // 其他 bot 的消息默认也转发（ForwardFeature 的 DISABLE_FORWARD_OTHER_BOT 才丢），
+  // 名字上加 [bot]，QQ 侧才不会把 RSS bot 当成真人。
+  it('appends a [bot] marker to bot senders', () => {
+    const converter = new MessageConverter()
+
+    const botMsg = buildTelegram({ sender: { id: 55, displayName: 'RSSBot', isBot: true } })
+    const humanMsg = buildTelegram({ sender: { id: 56, displayName: 'YG', isBot: false } })
+
+    expect(converter.fromTelegram(botMsg).sender.name).toBe('RSSBot [bot]')
+    expect(converter.fromTelegram(humanMsg).sender.name).toBe('YG')
+  })
+
+  it('does not double-mark a bot name that already carries [bot]', () => {
+    const converter = new MessageConverter()
+    const msg = buildTelegram({ sender: { id: 55, displayName: 'RSS [bot]', isBot: true } })
+
+    expect(converter.fromTelegram(msg).sender.name).toBe('RSS [bot]')
+  })
+
   it('reads spoiler from mtcute media.spoiler too (Video / raw TL shape)', () => {
     const converter = new MessageConverter()
     const tgMsg = buildTelegram({ media: { type: 'video', duration: 3, spoiler: true } })

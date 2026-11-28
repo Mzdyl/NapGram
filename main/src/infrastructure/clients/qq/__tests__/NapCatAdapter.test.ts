@@ -246,10 +246,12 @@ describe('napCatAdapter', () => {
     const lastCall = mockNapLinkConstructor.mock.calls.at(-1)
     expect(lastCall).toBeDefined()
     const config = lastCall![0]
+    // `interval` 只是首次退避，之后按 multiplier 翻倍、封顶 60s（见 NapCatAdapter 的
+    // DEFAULT/MAX_RECONNECT_INTERVAL_MS + RECONNECT_BACKOFF_MULTIPLIER）
     expect(config.reconnect).toEqual({
       enabled: true,
       maxAttempts: 3,
-      backoff: { initial: 5000, max: 5000, multiplier: 1 },
+      backoff: { initial: 5000, max: 60000, multiplier: 2 },
     })
     // NapLink's built-in retry amplifies permanent errors (retcode 1200) into
     // four useless requests, so the adapter disables it and retries selectively.
@@ -633,10 +635,16 @@ describe('napCatAdapter', () => {
     })
 
     it('should handle sendMessage error', async () => {
-      // Use __napCatSegments to bypass converter and force error in sendMessage call
+      // Use __napCatSegments to bypass converter and force error in sendMessage call。
+      // 段不能为空：`hasNothingToSend()` 的空段守卫会直接返回 success:true（根本不发），
+      // 那样 `this.client.sendMessage` 的 rejection 永远到不了 catch。
       mockNapLinkInstance.sendMessage.mockRejectedValue(new Error('Send fail'))
 
-      const receipt = await adapter.sendMessage('300', { chat: { type: 'private' }, content: [], __napCatSegments: true } as any)
+      const receipt = await adapter.sendMessage('300', {
+        chat: { type: 'private' },
+        content: [{ type: 'text', data: { text: 'hi' } }],
+        __napCatSegments: true,
+      } as any)
       expect(receipt).toEqual({ messageId: '', timestamp: expect.any(Number), success: false, error: 'Send fail' })
     })
 
@@ -715,6 +723,58 @@ describe('napCatAdapter', () => {
       // normalizeMediaIds modifies 'message' in place, hard to check directly unless we check hydrate call arg
       expect(mockNapLinkInstance.hydrateMessage).toHaveBeenCalled()
       expect(res).toEqual(expected)
+    })
+
+    it('should reuse the ResID result instead of refetching (idempotent)', async () => {
+      const nodes = [
+        { message: [{ type: 'text', text: 'hi' }], sender: { card: '', nickname: 'A', user_id: 1 }, message_id: 1, time: 1, raw_message: 'hi', message_type: 'group', group_id: 100 },
+      ]
+      mockNapLinkInstance.getForwardMessage.mockResolvedValue({ messages: nodes })
+
+      const first = await adapter.getForwardMsg('res-cache')
+      const second = await adapter.getForwardMsg('res-cache')
+
+      expect(mockNapLinkInstance.getForwardMessage).toHaveBeenCalledTimes(1)
+      expect(second).toEqual(first)
+    })
+
+    it('should collapse concurrent fetches of the same ResID into one request', async () => {
+      const nodes = [
+        { message: [{ type: 'text', text: 'hi' }], sender: { card: '', nickname: 'A', user_id: 1 }, message_id: 1, time: 1, raw_message: 'hi', message_type: 'group', group_id: 100 },
+      ]
+      mockNapLinkInstance.getForwardMessage.mockResolvedValue({ messages: nodes })
+
+      const [a, b] = await Promise.all([
+        adapter.getForwardMsg('res-inflight'),
+        adapter.getForwardMsg('res-inflight'),
+      ])
+
+      expect(mockNapLinkInstance.getForwardMessage).toHaveBeenCalledTimes(1)
+      expect(a).toEqual(b)
+    })
+
+    it('should return an empty list once the fetch budget is blown', async () => {
+      mockNapLinkInstance.getForwardMessage.mockReturnValue(new Promise(() => {}))
+
+      const res = await adapter.getForwardMsg('res-slow', undefined, { timeoutMs: 20 })
+
+      expect(res).toEqual([])
+    })
+
+    it('should not cache failures so a retry can still succeed', async () => {
+      mockNapLinkInstance.getForwardMessage.mockRejectedValueOnce(new Error('boom'))
+      expect(await adapter.getForwardMsg('res-retry')).toEqual([])
+
+      mockNapLinkInstance.getForwardMessage.mockResolvedValueOnce({
+        messages: [
+          { message: [{ type: 'text', text: 'ok' }], sender: { card: '', nickname: 'B', user_id: 2 }, message_id: 2, time: 2, raw_message: 'ok', message_type: 'group', group_id: 100 },
+        ],
+      })
+      const retried = await adapter.getForwardMsg('res-retry')
+
+      expect(mockNapLinkInstance.getForwardMessage).toHaveBeenCalledTimes(2)
+      expect(retried).toHaveLength(1)
+      expect(retried[0].nickname).toBe('B')
     })
 
     it('should get file', async () => {

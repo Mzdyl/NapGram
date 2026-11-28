@@ -109,6 +109,25 @@ describe('telegramMessageHandler', () => {
     logMocks.warn.mockClear()
   })
 
+  it('skips a TG service message without touching QQ (no empty segment send)', async () => {
+    await handler.handleTGMessage(
+      makeTgMsg({ isService: true, text: undefined }),
+      makePair(),
+      {
+        id: 'u1',
+        platform: 'telegram',
+        sender: { id: '100', name: 'TgUser' },
+        chat: { id: '-100400', type: 'group' },
+        content: [],
+      } as any,
+    )
+
+    // 改群标题 / 置顶那种 service message：一条都不发，也不进媒体组
+    expect(deps.qqClient.sendMessage).not.toHaveBeenCalled()
+    expect(deps.mediaGroupHandler.handleMediaGroup).not.toHaveBeenCalled()
+    expect(logMocks.debug).toHaveBeenCalledWith(expect.stringContaining('skip service message'))
+  })
+
   it('passes the owning instance to messageConverter.toNapCat (sticker download ctx)', async () => {
     const { messageConverter } = await import('@napgram/message-kit')
     ;(messageConverter.toNapCat as any).mockClear()
@@ -137,6 +156,57 @@ describe('telegramMessageHandler', () => {
     await handler.handleTGMessage(makeTgMsg(), makePair())
     expect(deps.qqClient.sendMessage).not.toHaveBeenCalled()
     expect(deps.prepareMediaForQQ).not.toHaveBeenCalled()
+  })
+
+  it('keeps a TG @mention as visible text instead of dropping it', async () => {
+    // TG 的 mention entity 已经把 `@张三` 从正文里切走了，以前整个 at 段被过滤，
+    // 再到末尾用正则剥一遍前缀 —— QQ 侧就只剩「你看」。
+    await handler.handleTGMessage(makeTgMsg(), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [
+        { type: 'at', data: { userId: '777', userName: '张三' } },
+        { type: 'text', data: { text: ' 你看' } },
+      ],
+    } as any)
+
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    const texts = sent.content.filter((seg: any) => seg.type === 'text').map((seg: any) => String(seg.data.text))
+    expect(texts.join('')).toContain('@张三')
+    expect(texts.join('')).toContain('你看')
+  })
+
+  it('sends a real QQ at segment only when the mention carries a QQ uin', async () => {
+    await handler.handleTGMessage(makeTgMsg(), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [
+        { type: 'at', data: { userId: '777', userName: '张三', qq: '123456' } },
+        { type: 'text', data: { text: ' 你看' } },
+      ],
+    } as any)
+
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    const mention = sent.content.find((seg: any) => seg.type === 'at')
+    expect(mention?.data.userId).toBe('123456')
+  })
+
+  it('does not strip a leading @name from the message body', async () => {
+    await handler.handleTGMessage(makeTgMsg(), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [{ type: 'text', data: { text: '@张三 你看' } }],
+    } as any)
+
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    const texts = sent.content.filter((seg: any) => seg.type === 'text').map((seg: any) => String(seg.data.text))
+    expect(texts.join('')).toContain('@张三 你看')
   })
 
   it('forwards plain text with nickname disabled', async () => {
@@ -209,7 +279,7 @@ describe('telegramMessageHandler', () => {
     expect(String(deps.qqClient.sendMessage.mock.calls[0][1].content[0].data.text)).toContain('发来一个文件')
   })
 
-  it('splits image messages into header and media sends', async () => {
+  it('merges the action header and the image into a single message', async () => {
     deps.getNicknameMode.mockReturnValue('11')
     await handler.handleTGMessage(makeTgMsg(), makePair(), {
       id: 'u1',
@@ -219,10 +289,79 @@ describe('telegramMessageHandler', () => {
       content: [{ type: 'image', data: { file: 'i.jpg' } }],
     } as any)
 
-    const firstCall = deps.qqClient.sendMessage.mock.calls[0][1]
-    expect(String(firstCall.content[0].data.text)).toContain('发来一张图片')
-    const mediaCall = deps.qqClient.sendMessage.mock.calls.at(-1)[1]
-    expect(mediaCall.content).toEqual([{ type: 'image', data: { file: 'i.jpg' } }])
+    // 一条消息、两次发送那是老行为：头像/文字头 + 媒体现在是同一条
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    expect(String(sent.content[0].data.text)).toContain('发来一张图片')
+    expect(sent.content.at(-1)).toEqual({ type: 'image', data: { file: 'i.jpg' } })
+  })
+
+  it('merges text + image into one message with the text on top', async () => {
+    await handler.handleTGMessage(makeTgMsg(), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [
+        { type: 'text', data: { text: 'hello' } },
+        { type: 'image', data: { file: 'i.jpg' } },
+      ],
+    } as any)
+
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    // 段顺序：文本在前、媒体在后
+    const textIdx = sent.content.findIndex((seg: any) => seg.type === 'text')
+    const imageIdx = sent.content.findIndex((seg: any) => seg.type === 'image')
+    expect(textIdx).toBe(0)
+    expect(imageIdx).toBeGreaterThan(textIdx)
+    expect(String(sent.content[textIdx].data.text)).toBe('hello')
+    expect(sent.content[imageIdx]).toEqual({ type: 'image', data: { file: 'i.jpg' } })
+  })
+
+  it('does not repeat the action text when the message already has real text', async () => {
+    deps.getNicknameMode.mockReturnValue('11')
+    await handler.handleTGMessage(makeTgMsg(), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [
+        { type: 'text', data: { text: 'hello' } },
+        { type: 'image', data: { file: 'i.jpg' } },
+      ],
+    } as any)
+
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    const texts = sent.content.filter((seg: any) => seg.type === 'text').map((seg: any) => String(seg.data.text)).join('')
+    expect(texts).toContain('hello')
+    expect(texts).not.toContain('发来一张图片')
+  })
+
+  it('falls back to two sends when QQ rejects the merged text+media message', async () => {
+    deps.qqClient.sendMessage
+      .mockResolvedValueOnce({ success: false, messageId: '', error: 'MESSAGE_TOO_LONG' })
+      .mockResolvedValue({ success: true, messageId: 'ok' })
+
+    await handler.handleTGMessage(makeTgMsg(), makePair(), {
+      id: 'u1',
+      platform: 'telegram',
+      sender: { id: '100', name: 'TgUser' },
+      chat: { id: '-100400', type: 'group' },
+      content: [
+        { type: 'text', data: { text: 'hello' } },
+        { type: 'image', data: { file: 'i.jpg' } },
+      ],
+    } as any)
+
+    // 合并那条 + 回退的文本气泡 + 回退的媒体气泡
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(3)
+    const [merged, header, media] = deps.qqClient.sendMessage.mock.calls.map((c: any[]) => c[1])
+    expect(merged.content.some((seg: any) => seg.type === 'image')).toBe(true)
+    expect(String(header.content.at(-1).data.text)).toContain('hello')
+    expect(header.content.some((seg: any) => seg.type === 'image')).toBe(false)
+    expect(media.content).toEqual([{ type: 'image', data: { file: 'i.jpg' } }])
+    expect(logMocks.debug).toHaveBeenCalledWith(expect.stringContaining('falling back to two sends'))
   })
 
   it('splits audio messages with the voice action text', async () => {
@@ -265,7 +404,10 @@ describe('telegramMessageHandler', () => {
     } as any)
 
     expect(deps.qqClient.sendGroupForwardMsg).not.toHaveBeenCalled()
-    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(2) // hint + fallback message
+    // 昵称头 + 视频合成一条，不再「先发头再发媒体」
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = deps.qqClient.sendMessage.mock.calls[0][1]
+    expect(sent.content.at(-1)).toEqual({ type: 'video', data: { file: 'v.mp4' } })
   })
 
   it('warns on failure receipts', async () => {
@@ -397,7 +539,7 @@ describe('telegramMessageHandler', () => {
     expect(texts.some((text: string) => text.includes('文件发送失败') && text.includes('报告.pdf'))).toBe(true)
   })
 
-  // ── R12: TG 遮罩图 → QQ「闪照」卡片 ──────────────────────────────────────
+  // ── R13（用户要求）: 遮罩图当普通照片发，不做卡片、不加任何标注 ──────────
 
   function spoilerUnified(content: any[]) {
     return {
@@ -409,83 +551,25 @@ describe('telegramMessageHandler', () => {
     } as any
   }
 
-  it('sends a spoiler image as a merged-forward card with the Q2TG prompt', async () => {
+  it('sends a spoiler photo as a plain photo: no card, no flash marker', async () => {
     await handler.handleTGMessage(
       makeTgMsg(),
       makePair(),
       spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
     )
 
-    // NapCat 没有出站闪照，只有 send_*_forward_msg 的顶层 prompt 能做出「点击查看」卡片
-    expect(deps.qqClient.callApi).toHaveBeenCalledTimes(1)
-    const [method, params] = deps.qqClient.callApi.mock.calls[0]
-    expect(method).toBe('send_group_forward_msg')
-    expect(params.group_id).toBe('20002')
-    expect(params.prompt).toBe('[Spoiler 图片]')
-    expect(params.messages).toHaveLength(1)
-    expect(params.messages[0]).toMatchObject({ type: 'node', data: { uin: '88888', name: 'Anonymous' } })
-    expect(params.messages[0].data.content).toEqual([
-      { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
-    ])
-    // 纯遮罩图消息不再重复直发一张普通图片
-    expect(deps.qqClient.sendMessage).not.toHaveBeenCalled()
+    // 不走合并转发卡片（callApi / sendGroupForwardMsg / sendPrivateForwardMessage 全都不该被碰）
+    expect(deps.qqClient.callApi).not.toHaveBeenCalled()
     expect(deps.qqClient.sendGroupForwardMsg).not.toHaveBeenCalled()
-  })
-
-  it('falls back to the plain merged forward when the raw forward API is missing', async () => {
-    delete deps.qqClient.callApi
-    await handler.handleTGMessage(
-      makeTgMsg(),
-      makePair(),
-      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
-    )
-
-    // prompt 丢了，但卡片（节点）还在，图不会丢
-    expect(deps.qqClient.sendGroupForwardMsg).toHaveBeenCalledTimes(1)
-    const nodes = deps.qqClient.sendGroupForwardMsg.mock.calls[0][1]
-    expect(nodes[0].data.content[0]).toMatchObject({ type: 'image' })
-    expect(deps.qqClient.sendMessage).not.toHaveBeenCalled()
-  })
-
-  it('carries the prompt through sendPrivateForwardMessage for private chats', async () => {
-    delete deps.qqClient.callApi
-    const sendPrivateForwardMessage = mock().mockResolvedValue({ message_id: 77 })
-    deps.qqClient.sendPrivateForwardMessage = sendPrivateForwardMessage
-
-    await handler.handleTGMessage(
-      makeTgMsg(),
-      makePair({ qqChatType: 'private' }),
-      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
-    )
-
-    expect(sendPrivateForwardMessage).toHaveBeenCalledWith(expect.objectContaining({
-      user_id: '20002',
-      prompt: '[Spoiler 图片]',
-      summary: '点击查看闪照',
-    }))
-  })
-
-  it('degrades a broken spoiler card to a plain image instead of dropping it', async () => {
-    deps.qqClient.callApi.mockRejectedValue(new Error('card boom'))
-    deps.qqClient.sendGroupForwardMsg.mockRejectedValue(new Error('forward boom'))
-
-    await handler.handleTGMessage(
-      makeTgMsg(),
-      makePair(),
-      spoilerUnified([{ type: 'image', data: { file: 'secret.jpg', isSpoiler: true } }]),
-    )
-
+    expect(deps.qqClient.sendPrivateForwardMessage).toBeUndefined()
+    // 一条直发；isSpoiler 已被摘掉（message-kit 见到它才会翻成 OneBot 的 type: 'flash'）
     expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
     expect(deps.qqClient.sendMessage.mock.calls[0][1].content).toEqual([
-      { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
+      { type: 'image', data: { file: 'secret.jpg' } },
     ])
-    expect(logMocks.warn).toHaveBeenCalled()
-    expect(
-      logMocks.warn.mock.calls.some((call: any[]) => String(call[0]).includes('spoiler')),
-    ).toBe(true)
   })
 
-  it('splits a mixed message: spoiler image into the card, the rest stays inline', async () => {
+  it('sends a spoiler photo with a caption as one plain message, without any annotation', async () => {
     await handler.handleTGMessage(
       makeTgMsg(),
       makePair(),
@@ -495,16 +579,28 @@ describe('telegramMessageHandler', () => {
       ]),
     )
 
-    const [method, params] = deps.qqClient.callApi.mock.calls[0]
-    expect(method).toBe('send_group_forward_msg')
-    expect(params.messages[0].data.content).toEqual([
-      { type: 'image', data: { file: 'secret.jpg', isSpoiler: true } },
-    ])
-    // 文本仍走原来的直发路径，且遮罩图没有被重复发出
     expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
     const sent = deps.qqClient.sendMessage.mock.calls[0][1]
-    expect(sent.content.some((seg: any) => seg.data?.text === 'caption')).toBe(true)
-    expect(sent.content.some((seg: any) => seg.type === 'image')).toBe(false)
+    const texts = sent.content
+      .filter((seg: any) => seg.type === 'text')
+      .map((seg: any) => String(seg.data.text))
+      .join('')
+    expect(texts).toBe('caption')
+    expect(texts).not.toMatch(/Spoiler|遮罩|闪照/i)
+    expect(sent.content.at(-1)).toEqual({ type: 'image', data: { file: 'secret.jpg' } })
+  })
+
+  it('sends a spoiler video as a plain video', async () => {
+    await handler.handleTGMessage(
+      makeTgMsg(),
+      makePair(),
+      spoilerUnified([{ type: 'video', data: { file: 'secret.mp4', isSpoiler: true } }]),
+    )
+
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    expect(deps.qqClient.sendMessage.mock.calls[0][1].content).toEqual([
+      { type: 'video', data: { file: 'secret.mp4' } },
+    ])
   })
 
   it('prepends the QQ_HEADER_IMAGE png instead of a second text bubble', async () => {
@@ -538,7 +634,8 @@ describe('telegramMessageHandler', () => {
       spoilerUnified([{ type: 'image', data: { file: 'photo.jpg' } }]),
     )
 
-    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(2)
+    // 图头渲染失败就退回文字头，但仍然是一条消息
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
     expect(String(deps.qqClient.sendMessage.mock.calls[0][1].content[0].data.text)).toContain('发来一张图片')
   })
 
@@ -554,5 +651,29 @@ describe('telegramMessageHandler', () => {
     expect(deps.qqClient.sendMessage.mock.calls[0][1].content).toEqual([
       { type: 'image', data: { file: 'photo.jpg' } },
     ])
+  })
+})
+
+describe('classifySendFailure / describeSendFailure', () => {
+  let mod: any
+
+  beforeAll(async () => {
+    mod = await import('../TelegramMessageHandler.js')
+  })
+
+  it('treats TEXT_TOO_LONG as a length problem, not a permission problem', () => {
+    // 超长重发也不会成功，但它跟配对权限无关：绝不能把配对标成 degraded
+    expect(mod.classifySendFailure(new Error('400: TEXT_TOO_LONG'))).toBeNull()
+    expect(mod.classifySendFailure({ text: 'MESSAGE_TOO_LONG' })).toBeNull()
+  })
+
+  it('names the real reason in the receipt copy', () => {
+    expect(mod.describeSendFailure({ text: 'MESSAGE_TOO_LONG' })).toContain('消息过长')
+    expect(mod.describeSendFailure(new Error('CHANNEL_PRIVATE'))).toBe('CHANNEL_PRIVATE')
+  })
+
+  it('still catches the non-retryable codes', () => {
+    expect(mod.classifySendFailure(new Error('CHAT_WRITE_FORBIDDEN'))).toBe('CHAT_WRITE_FORBIDDEN')
+    expect(mod.classifySendFailure(new Error('429: FLOOD_WAIT_5'))).toBeNull()
   })
 })

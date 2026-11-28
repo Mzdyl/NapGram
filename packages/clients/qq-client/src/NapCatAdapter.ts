@@ -26,6 +26,34 @@ function getMessageConverter() {
 const DEFAULT_FORWARD_TIMEOUT_MS = 600_000
 const MAX_FORWARD_TIMEOUT_MS = 1_800_000
 
+/**
+ * NapLink 内建重连的指数退避：5s → 10s → 20s → 40s → 60s 封顶。
+ *
+ * 旧实现把 `backoff.max` 压成 `backoff.initial`（multiplier 1）：NapCat 重启后
+ * 就成了"每 5 秒一条 warn，永不退避"。这里恢复真正的指数退避——快速重连用完后
+ * NapLink 的"持续重连"模式也按 `backoff.max`（60s）走，不再刷屏。
+ */
+const DEFAULT_RECONNECT_INTERVAL_MS = 5_000
+const MAX_RECONNECT_INTERVAL_MS = 60_000
+const RECONNECT_BACKOFF_MULTIPLIER = 2
+
+/**
+ * `get_status` 的归一化结果。
+ *
+ * OneBot 11 的 `get_status` 回包是 `{ online: boolean, good: boolean }`，
+ * NapLink 的签名是 `getStatus(): Promise<any>`（原始回包，可能带 `{ status, retcode, data }` 外壳）。
+ */
+export interface NapCatAccountStatus {
+  /** 协议端是否在线（QQ 账号是否还活着）。 */
+  online: boolean
+  /** OneBot 的 `good`：账号是否一切正常（离线 / 风控时为 false）。 */
+  good?: boolean
+  /** 归一化时用的可读原因，供健康巡检写日志 / 通知。 */
+  detail: string
+  /** 原始回包，排查用。 */
+  raw?: any
+}
+
 function resolveForwardTimeoutMs(): number {
   const raw = bunRuntime.env.NAPCAT_FORWARD_TIMEOUT_MS?.trim()
   if (!raw || !/^\d+$/.test(raw)) return DEFAULT_FORWARD_TIMEOUT_MS
@@ -35,12 +63,109 @@ function resolveForwardTimeoutMs(): number {
   return Math.min(value, MAX_FORWARD_TIMEOUT_MS)
 }
 
+/**
+ * `get_forward_msg` 的默认预算。
+ *
+ * NapLink 的 `api.timeout` 是 30s、`api.retries` 是 3 —— 一条拉不动的合并转发
+ * 会把「这条 QQ 消息 → TG」整条链路卡到 ~2 分钟，用户侧看到的是消息凭空消失。
+ * 调用方（转发的处理路径）只愿意为一句简报等 8 秒，超时就让正文保持空、渲染成
+ * `[转发消息]`，别拖死后面的消息。
+ */
+const DEFAULT_GET_FORWARD_TIMEOUT_MS = 8_000
+
+/**
+ * 同一 ResID 的结果缓存时长。
+ *
+ * 一条转发会被多处读：转发的处理路径（简报）、Web 端「查看合并转发」接口
+ * （`/api/messages/merged/:uuid`）、以及重试/重放。ResID 指向的是 NapCat 侧
+ * 不可变的历史消息，短 TTL 内重复拉取纯属浪费一次 RPC（还带媒体水合）。
+ */
+const GET_FORWARD_CACHE_TTL_MS = 120_000
+const GET_FORWARD_CACHE_MAX_ENTRIES = 64
+
+/** 给不认超时参数的 SDK 方法兜一个预算（`Promise.race`，不取消底层请求） */
+function withBudget<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    )
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+/**
+ * 空段守卫的判据：这条请求是不是「什么都没有」。
+ *
+ * 只有 text（空串/纯空白）和 reply（纯引用载体）算空，其它段只要带 data 就算有内容 ——
+ * 这样「空 caption 的纯图片」不会被误杀，而 service message 落下来的
+ * `[{ type: 'text', data: { text: '' } }]` 会被挡住。
+ */
+function hasNothingToSend(segments: any): boolean {
+  if (!Array.isArray(segments) || segments.length === 0)
+    return true
+
+  return segments.every((segment: any) => {
+    if (segment === null || segment === undefined)
+      return true
+    if (typeof segment !== 'object')
+      return typeof segment === 'string' ? segment.trim() === '' : false
+
+    const type = String(segment.type ?? '')
+    if (type === 'reply')
+      return true
+    if (type === 'text')
+      return String(segment.data?.text ?? '').trim() === ''
+    return !segment.data
+  })
+}
+
+/**
+ * 把 `get_status` 的原始回包压成 {@link NapCatAccountStatus}。
+ *
+ * OneBot 11 规范只保证 `online` / `good` 两个布尔值；NapLink 直接把原始 JSON 交回来，
+ * 所以外壳（`{ status, retcode, data }`）要先用 `unwrapApiResult` 剥掉。
+ */
+export function normalizeAccountStatus(raw: any): NapCatAccountStatus {
+  const payload = unwrapApiResult(raw)
+
+  if (typeof payload === 'boolean') {
+    return { online: payload, detail: `online=${payload}`, raw }
+  }
+
+  if (payload && typeof payload === 'object' && typeof payload.online === 'boolean') {
+    const good = typeof payload.good === 'boolean' ? payload.good : undefined
+    return {
+      online: payload.online === true,
+      good,
+      detail: good === undefined ? `online=${payload.online}` : `online=${payload.online}, good=${good}`,
+      raw,
+    }
+  }
+
+  // 回包形态不认识：按离线处理（宁可误报一次离线，也不要漏报账号已掉线）。
+  return { online: false, detail: 'get_status 回包缺少 online 字段', raw }
+}
+
 export class NapCatAdapter extends EventEmitter {
   readonly clientType = 'napcat' as const
   private _uin: number = 0
   private _nickname: string = ''
   private client: NapLink
   private readonly logger = getLogger('NapCatAdapter')
+  /** ResID → 已取到的转发内容（短 TTL，见 GET_FORWARD_CACHE_TTL_MS） */
+  private readonly forwardCache = new Map<string, { messages: ForwardMessage[], expiresAt: number }>()
+  /** ResID → 正在飞的请求：并发取同一条转发只打一次 RPC */
+  private readonly forwardInflight = new Map<string, Promise<ForwardMessage[]>>()
 
   constructor(private readonly params: NapCatCreateParams) {
     const clientLogger = getLogger('NapLink')
@@ -56,15 +181,29 @@ export class NapCatAdapter extends EventEmitter {
       reconnectCfg = undefined
     }
     else if (reconnectOpt === true) {
-      reconnectCfg = { enabled: true }
+      reconnectCfg = {
+        enabled: true,
+        backoff: {
+          initial: DEFAULT_RECONNECT_INTERVAL_MS,
+          max: MAX_RECONNECT_INTERVAL_MS,
+          multiplier: RECONNECT_BACKOFF_MULTIPLIER,
+        },
+      }
     }
     else {
       const maxAttempts = reconnectOpt.maxAttempts ?? 3
-      const interval = reconnectOpt.interval ?? 5000
+      const interval = Number.isFinite(reconnectOpt.interval) && Number(reconnectOpt.interval) > 0
+        ? Number(reconnectOpt.interval)
+        : DEFAULT_RECONNECT_INTERVAL_MS
       reconnectCfg = {
         enabled: true,
         maxAttempts,
-        backoff: { initial: interval, max: interval, multiplier: 1 },
+        // `interval` 只是**首次**退避；之后按 multiplier 翻倍，封顶 60s。
+        backoff: {
+          initial: interval,
+          max: Math.max(interval, MAX_RECONNECT_INTERVAL_MS),
+          multiplier: RECONNECT_BACKOFF_MULTIPLIER,
+        },
       }
     }
 
@@ -129,9 +268,22 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
+  /**
+   * OneBot `get_status` 的归一化封装——健康巡检的唯一数据来源。
+   *
+   * 真实签名：`NapLink.getStatus(): Promise<any>`（原始回包，常见形态是
+   * `{ online: boolean, good: boolean }`，也可能带 `{ status, retcode, data }` 外壳）。
+   * 这里统一压成 {@link NapCatAccountStatus}：`online` 缺失时按离线处理，
+   * 因为账号被踢 / 冻结 / 需要验证时 NapCat 返回的就是 `online: false`，而 WS 本身仍连着。
+   */
+  async getStatus(): Promise<NapCatAccountStatus> {
+    const raw = await this.client.getStatus()
+    return normalizeAccountStatus(raw)
+  }
+
   async isOnline(): Promise<boolean> {
     try {
-      const status = await this.client.getStatus()
+      const status = await this.getStatus()
       return status.online === true
     }
     catch {
@@ -157,6 +309,17 @@ export class NapCatAdapter extends EventEmitter {
     const segments = (message as any).__napCatSegments
       ? message.content
       : await messageConverter.toNapCat(message)
+
+    // 空段守卫（第二道防线）：所有段都空就**不发**。
+    // TG 的 service message（改群标题 / 置顶 / 入群 / 群通话）没有 content，到这儿会变成
+    // `[{ type: 'text', data: { text: '' } }]`；NapCat 的 `send_msg` 对空消息一律报错，
+    // QQ 群里就冒一条 `❌ 消息发送失败`，改一次标题刷一次。入口已经按 mtcute 的 `isService`
+    // 挡过一次，这里兜住任何别的调用方漏进来的空段。
+    // 返回 success: true —— 本来就没内容可发，不该走失败回执那条路。
+    if (hasNothingToSend(segments)) {
+      this.logger.debug?.({ chatId, segments }, 'Skip sending empty message: nothing to send')
+      return { messageId: '', timestamp: Date.now(), success: true }
+    }
 
     try {
       const result = await this.client.sendMessage({
@@ -224,9 +387,49 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
-  async getForwardMsg(messageId: string, _fileName?: string): Promise<ForwardMessage[]> {
+  /**
+   * 取合并转发的真实内容（`get_forward_msg`）。
+   *
+   * QQ 的合并转发在消息体里只有一个 ResID，正文必须现取 —— 转发的处理路径
+   * （`TelegramSender.sendForwardToTG`）和 Web 端「查看合并转发」都从这里拿。
+   *
+   * 幂等：同一 ResID 在 @see GET_FORWARD_CACHE_TTL_MS 内复用结果，并发调用共享
+   * 同一个 in-flight promise（转发 + 网页同时点开也只打一次 RPC）。
+   * 失败/超时返回 `[]`（调用方据此降级成 `[转发消息]`），且**不**写缓存，免得
+   * 一次网络抖动被钉住两分钟。
+   */
+  async getForwardMsg(
+    messageId: string,
+    _fileName?: string,
+    options?: { timeoutMs?: number },
+  ): Promise<ForwardMessage[]> {
+    const resId = String(messageId ?? '')
+    if (!resId)
+      return []
+
+    const cached = this.readForwardCache(resId)
+    if (cached)
+      return cached
+
+    const inflight = this.forwardInflight.get(resId)
+    if (inflight)
+      return inflight
+
+    const task = this.fetchForwardMsg(resId, options?.timeoutMs)
+    this.forwardInflight.set(resId, task)
+    // 单独挂一个清理链：不要用 `.finally()` 派生新 promise，否则任务失败时会多出
+    // 一个没人接的 rejection。
+    void task.then(() => {}, () => {}).then(() => this.forwardInflight.delete(resId))
+    return task
+  }
+
+  private async fetchForwardMsg(resId: string, timeoutMs?: number): Promise<ForwardMessage[]> {
+    const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : DEFAULT_GET_FORWARD_TIMEOUT_MS
+
     try {
-      const data = await this.client.getForwardMessage(messageId) // file_name not supported in SDK types yet or not common
+      const data = await this.callGetForwardMsg(resId, budget) // file_name not supported in SDK types yet or not common
       const rawMessages = (data as any)?.messages || []
 
       await Promise.all(rawMessages.map(async (node: any) => {
@@ -239,11 +442,54 @@ export class NapCatAdapter extends EventEmitter {
         await hydrateIncomingMedia(this.client, segments, this.logger)
       }))
 
-      return napCatForwardMultiple(rawMessages)
+      const messages = napCatForwardMultiple(rawMessages)
+      if (messages.length > 0)
+        this.writeForwardCache(resId, messages)
+      return messages
     }
     catch (e) {
-      this.logger.warn(e, 'get_forward_msg failed')
+      this.logger.warn(e, `get_forward_msg failed (resId=${resId}, budget=${budget}ms)`)
       return []
+    }
+  }
+
+  /**
+   * `get_forward_msg` 只有 `{ id }` 一个参数；超时/重试属于 API 层选项。
+   * 能拿到 `apiClient` 就走它（真超时 + 0 重试，和 {@link getFile} 同款），
+   * 拿不到（老 SDK / 测试替身）就用 race 兜住预算。
+   */
+  private async callGetForwardMsg(resId: string, timeoutMs: number): Promise<any> {
+    const apiClient: any = (this.client as any)?.apiClient
+    if (typeof apiClient?.call === 'function') {
+      return await apiClient.call('get_forward_msg', { id: resId }, {
+        timeout: timeoutMs,
+        retries: 0,
+      })
+    }
+    return await withBudget(this.client.getForwardMessage(resId), timeoutMs, 'get_forward_msg')
+  }
+
+  private readForwardCache(resId: string): ForwardMessage[] | undefined {
+    const hit = this.forwardCache.get(resId)
+    if (!hit)
+      return undefined
+    if (hit.expiresAt <= Date.now()) {
+      this.forwardCache.delete(resId)
+      return undefined
+    }
+    // LRU：命中后重新插入，淘汰时先丢最久未用的
+    this.forwardCache.delete(resId)
+    this.forwardCache.set(resId, hit)
+    return hit.messages
+  }
+
+  private writeForwardCache(resId: string, messages: ForwardMessage[]): void {
+    this.forwardCache.set(resId, { messages, expiresAt: Date.now() + GET_FORWARD_CACHE_TTL_MS })
+    while (this.forwardCache.size > GET_FORWARD_CACHE_MAX_ENTRIES) {
+      const oldest = this.forwardCache.keys().next()
+      if (oldest.done)
+        break
+      this.forwardCache.delete(oldest.value)
     }
   }
 

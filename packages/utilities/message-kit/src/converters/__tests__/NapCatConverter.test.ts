@@ -228,4 +228,89 @@ describe('napCatConverter', () => {
     expect(result.content[0].data.text).toBe('a')
     expect(result.content[1].data.text).toBe('b')
   })
+
+  // NapCat 的 at 段 qq='all' 不是真实 UIN（name 永远 undefined），
+  // 原样透传会让渲染层输出 `@all`；Q2TG 显示 `@全体成员`。
+  describe('at-all (全体成员)', () => {
+    const convert = (data: Record<string, any>) => {
+      const converter = new NapCatConverter()
+      const result = converter.fromNapCat({
+        message_id: 10,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{ type: 'at', data }],
+      } as any)
+      return result.content[0]
+    }
+
+    it('marks qq=all as 全体成员 instead of leaking `all`', () => {
+      const content = convert({ qq: 'all', name: undefined })
+      expect(content.type).toBe('at')
+      expect(content.data).toMatchObject({ userId: 'all', userName: '全体成员', isAll: true })
+    })
+
+    it('treats legacy qq=-1 as 全体成员 too', () => {
+      expect(convert({ qq: -1 }).data).toMatchObject({ userId: 'all', userName: '全体成员' })
+    })
+
+    it('keeps a normal mention untouched', () => {
+      expect(convert({ qq: '12345', name: 'Alice' }).data).toMatchObject({ userId: '12345', userName: 'Alice' })
+      expect(convert({ qq: '12345' }).data).toMatchObject({ userId: '12345', userName: '' })
+    })
+  })
+
+  // 未知段以前 return null 静默消失；只有这一段时整条消息变空。
+  describe('unsupported segment placeholder', () => {
+    const convert = (segments: any[]) => {
+      const converter = new NapCatConverter()
+      return converter.fromNapCat({
+        message_id: 11,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: segments,
+      } as any).content
+    }
+
+    it('keeps a message whose only segment is an xml card', () => {
+      const content = convert([{ type: 'xml', data: { data: '<msg><title>群公告</title></msg>' } }])
+      expect(content).toHaveLength(1)
+      expect(content[0].type).toBe('text')
+      expect(content[0].data.text).toBe('[不支持的消息类型: xml] 群公告')
+    })
+
+    it('renders a bare placeholder when no title can be parsed', () => {
+      for (const type of ['miniapp', 'contact', 'music', 'node', 'something-new']) {
+        const content = convert([{ type, data: {} }])
+        expect(content).toHaveLength(1)
+        expect(content[0].data.text).toBe(`[不支持的消息类型: ${type}]`)
+      }
+    })
+
+    it('unwraps CDATA and entities in the xml title', () => {
+      const content = convert([{
+        type: 'xml',
+        data: { data: '<msg brief="[卡片]"><item><title><![CDATA[投票 &amp; 报名]]></title></item></msg>' },
+      }])
+      expect(content[0].data.text).toBe('[不支持的消息类型: xml] 投票 & 报名')
+    })
+
+    it('prefers data.title when the card carries one', () => {
+      const content = convert([{ type: 'miniapp', data: { title: ' 小程序卡片 ' } }])
+      expect(content[0].data.text).toBe('[不支持的消息类型: miniapp] 小程序卡片')
+    })
+
+    it('keeps sibling text segments intact and does not mark it as a skipped placeholder', () => {
+      const content = convert([
+        { type: 'text', data: { text: 'hi' } },
+        { type: 'xml', data: { data: '<msg><title>T</title></msg>' } },
+      ])
+      expect(content).toHaveLength(2)
+      expect(content[0].data.text).toBe('hi')
+      expect(content[1].data.placeholder).toBeUndefined()
+    })
+  })
 })

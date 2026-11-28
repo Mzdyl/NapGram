@@ -187,6 +187,55 @@ describe('telegramSender', () => {
     )
   })
 
+  it('fetches the real forward content through get_forward_msg before rendering', async () => {
+    // QQ 只给 ResID：不取就是 `messages: []`，TG 侧只剩一句占位，正文全丢
+    const qqClient = {
+      getForwardMsg: mock().mockResolvedValue([
+        { user_id: 111, nickname: '张三', time: 1_700_000_000, seq: 1, raw_message: '明天几点集合', message: [{ type: 'text', text: '明天几点集合' }] },
+        { user_id: 222, nickname: '李四', time: 1_700_000_001, seq: 2, raw_message: '', message: [{ type: 'image', url: 'http://img/1.jpg' }] },
+      ]),
+    }
+    const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
+    const content: any = { type: 'forward', data: { id: 'resid-1', messages: [] } }
+    const msg: any = { sender: { id: 'q1', name: 'QQUser' }, content: [content] }
+
+    await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
+
+    expect(qqClient.getForwardMsg).toHaveBeenCalledWith('resid-1', undefined, { timeoutMs: 8000 })
+    const text = String(mockChat.sendMessage.mock.calls[0][0])
+    expect(text).toContain('转发的消息记录')
+    expect(text).toContain('张三: 明天几点集合')
+    expect(text).toContain('李四: [图片]')
+    expect(text).toContain('共 2 条')
+    // 归一成 UnifiedMessage 并回填：同一 content 再发一次不再拉
+    expect(content.data.messages).toHaveLength(2)
+    expect(content.data.messages[0].sender).toEqual({ id: '111', name: '张三' })
+    expect(content.data.messages[0].content[0]).toEqual({ type: 'text', data: { text: '明天几点集合' } })
+
+    await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
+    expect(qqClient.getForwardMsg).toHaveBeenCalledTimes(1)
+  })
+
+  it('degrades to [转发消息] when get_forward_msg rejects', async () => {
+    const qqClient = { getForwardMsg: mock().mockRejectedValue(new Error('get_forward_msg failed')) }
+    const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
+    const content: any = { type: 'forward', data: { id: 'resid-2', messages: [] } }
+
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
+    expect(content.data.messages).toEqual([])
+  })
+
+  it('degrades to [转发消息] when get_forward_msg returns nothing', async () => {
+    const qqClient = { getForwardMsg: mock().mockResolvedValue([]) }
+    const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
+
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'forward', data: { id: 'resid-3', messages: [] } }] } as any, { id: 1 }, undefined, '00')
+
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
+  })
+
   it('prefixes the nickname with a colour dot and drops the QQ number', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
@@ -570,7 +619,7 @@ describe('telegramSender', () => {
       content: [{ type: 'forward', data: { text: 'fwd text' } }], // No ID
     }
     await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息x0]', expect.any(Object))
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
     expect(db.insert).not.toHaveBeenCalled()
   })
 

@@ -25,7 +25,14 @@ export class MessageUtils {
       }
 
       const userId = String(content.data?.userId ?? '')
-      if (!userId || userId === 'all') {
+      if (!userId) {
+        continue
+      }
+
+      // @全体成员：NapCat 的 at 段 `qq` 是 `all`，不是真实 UIN——查不到群名片，
+      // 也不能把 `all` 当名字发出去。文案对齐 Q2TG 的 `@全体成员`。
+      if (userId === 'all' || content.data?.isAll === true) {
+        content.data.userName = '全体成员'
         continue
       }
 

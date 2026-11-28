@@ -151,22 +151,75 @@ export class NapCatConverter extends BaseConverter {
       }
 
       case 'forward':
-        // 转发消息需要特殊处理
-        // QQ 只发送 ResID, 实际内容需要调用 getForwardMsg API
-        // 这里只保存元数据，内容由下游处理器获取
+        // 合并转发：QQ 只发一个 ResID，这里保持同步、不碰网络。
+        // 正文由转发的处理路径现取 —— TelegramSender.ensureForwardMessages() 拿到
+        // `data.id` 后调 `get_forward_msg`，把结果填回 `data.messages`（UnifiedMessage[]）；
+        // 拉不到时保持空数组，渲染层降级成 `[转发消息]`。
         return {
           type: 'forward',
           data: {
-            id: data.id, // ResID for fetching actual content later
-            // Note: messages will be populated by calling getForwardMsg with this id
-            messages: [], // Empty until fetched
+            id: data.id, // ResID for get_forward_msg
+            messages: [], // 待 TelegramSender.ensureForwardMessages() 填充
           },
         }
 
-      default:
-        this.logger.warn({ type }, 'Unknown NapCat segment type:')
-        return null
+      default: {
+        // NapCat 的段类型枚举里还有 xml / miniapp / contact / music / node 等卡片，
+        // 以前这里 return null 让整段静默消失——消息里只有这一段时，整条消息就空了。
+        // 现在一律降级成占位文本：TG 侧「至少知道有这么条消息」，也不影响同消息里的其它段。
+        // 注意不要打 `data.placeholder = true`：那个标记在发送侧表示「跳过这一段」。
+        const placeholder = this.buildUnsupportedSegmentText(type, data)
+        this.logger.debug({ type, data }, 'Unsupported NapCat segment type, using placeholder text')
+        return {
+          type: 'text',
+          data: {
+            text: placeholder,
+          },
+        }
+      }
     }
+  }
+
+  /** 未支持段的占位文案：`[不支持的消息类型: xml]`，能取到卡片标题就附在后面。 */
+  private buildUnsupportedSegmentText(type: string, data: any): string {
+    const label = `不支持的消息类型: ${type || '未知'}`
+    const title = this.extractUnsupportedSegmentTitle(type, data)
+    return title ? `[${label}] ${title}` : `[${label}]`
+  }
+
+  /**
+   * 卡片标题比裸占位有用得多：xml 段取 `<title>`（可能包 CDATA、带实体转义），
+   * 其余段（miniapp / music 等）看 data.title。取不到就返回 undefined。
+   */
+  private extractUnsupportedSegmentTitle(type: string, data: any): string | undefined {
+    const directTitle = typeof data?.title === 'string' ? data.title.trim() : ''
+    if (directTitle) {
+      return this.truncateText(directTitle, 60)
+    }
+
+    if (type !== 'xml' || typeof data?.data !== 'string') {
+      return undefined
+    }
+
+    const matched = data.data.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+    const rawTitle = matched?.[1]
+    if (!rawTitle) {
+      return undefined
+    }
+
+    const withoutCdata = rawTitle.replace(/^\s*<!\[CDATA\[/, '').replace(/\]\]>\s*$/, '')
+    const title = this.decodeXmlEntities(withoutCdata).trim()
+    return title ? this.truncateText(title, 60) : undefined
+  }
+
+  /** 只处理标题里常见的几个实体，够用且不引依赖。`&amp;` 必须最后还原。 */
+  private decodeXmlEntities(text: string): string {
+    return text
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, '\'')
+      .replace(/&amp;/g, '&')
   }
 
   private truncateText(text: string, maxLength = 500): string {

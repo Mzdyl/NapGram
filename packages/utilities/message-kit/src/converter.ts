@@ -334,7 +334,12 @@ export class MessageConverter {
     }
 
     const senderId = String((tgMsg.sender as any)?.id || (tgMsg.chat as any)?.id || '')
-    const senderName = (tgMsg.sender as any)?.displayName || (tgMsg.chat as any)?.title || 'Unknown'
+    const rawSenderName = (tgMsg.sender as any)?.displayName || (tgMsg.chat as any)?.title || 'Unknown'
+    // 其他 bot 的消息现在也照转（`DISABLE_FORWARD_OTHER_BOT` 打开才丢），
+    // 名字上加 `[bot]` 让 QQ 侧一眼分得清是人在说话还是机器在说话。
+    const senderName = (tgMsg.sender as any)?.isBot === true && !rawSenderName.includes('[bot]')
+      ? `${rawSenderName} [bot]`
+      : rawSenderName
     const chatId = String(tgMsg.chat.id)
     const timestamp = tgMsg.date.getTime()
 

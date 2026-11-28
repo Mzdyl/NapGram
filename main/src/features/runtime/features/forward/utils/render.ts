@@ -121,6 +121,22 @@ function renderQQFace(data: any): string {
   return link ? `${label} ${link}` : label
 }
 
+/**
+ * 「@全体成员」判定：NapCat 的 at 段 `qq` 是 `all`（部分实现 `-1`），转换后统一落成
+ * `userId: 'all'` + `isAll: true`。插件手搓的段可能只有裸 `userId`，这里一并认。
+ */
+function isAtAllMention(data: any): boolean {
+  if (!data)
+    return false
+  if (data.isAll === true)
+    return true
+  const raw = data.userId ?? data.qq
+  if (raw === undefined || raw === null)
+    return false
+  const userId = String(raw).trim().toLowerCase()
+  return userId === 'all' || userId === '-1'
+}
+
 export function renderContent(content: MessageContent): string {
   switch (content.type) {
     case 'text':
@@ -139,6 +155,9 @@ export function renderContent(content: MessageContent): string {
     case 'file':
       return `[文件:${content.data.filename || '文件'}]`
     case 'at': {
+      // @全体成员 不是真实 UIN：Q2TG 显示 `@全体成员`，别把 `all` 当地址发出去
+      if (isAtAllMention(content.data))
+        return '@全体成员'
       const name = (content.data.userName || '').trim() || content.data.userId
       return `@${name}`
     }
@@ -146,8 +165,11 @@ export function renderContent(content: MessageContent): string {
       return renderQQFace(content.data)
     case 'reply':
       return `(回复 ${content.data.messageId}${content.data.text ? `:${content.data.text}` : ''})`
-    case 'forward':
-      return `[转发消息x${content.data.messages?.length ?? 0}]`
+    case 'forward': {
+      // 正文可能没取到（ResID 拉取失败/超时）——那时说「有 0 条」纯属添乱，给个中性占位
+      const count = content.data.messages?.length ?? 0
+      return count > 0 ? `[转发消息x${count}]` : '[转发消息]'
+    }
     case 'location':
       return `[位置:${content.data.title ?? ''} ${content.data.latitude},${content.data.longitude}${content.data.address ? ` ${content.data.address}` : ''}]`
     case 'dice':

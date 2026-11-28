@@ -55,6 +55,23 @@ describe('messageUtils', () => {
       expect(qqClient.getGroupMemberInfo).not.toHaveBeenCalled()
     })
 
+    // @全体成员 没有名片可查：直接盖中文文案，别让下游把 `all` 当名字发出去
+    it('labels at-all mentions as 全体成员 without a member lookup', async () => {
+      const msg: any = { chat: { type: 'group', id: '456' }, content: [{ type: 'at', data: { userId: 'all' } }] }
+      const qqClient: any = { getGroupMemberInfo: mock() }
+      await MessageUtils.populateAtDisplayNames(msg, qqClient)
+      expect(msg.content[0].data.userName).toBe('全体成员')
+      expect(qqClient.getGroupMemberInfo).not.toHaveBeenCalled()
+    })
+
+    it('labels at-all mentions marked with isAll', async () => {
+      const msg: any = { chat: { type: 'group', id: '456' }, content: [{ type: 'at', data: { userId: 'all', isAll: true } }] }
+      const qqClient: any = { getGroupMemberInfo: mock() }
+      await MessageUtils.populateAtDisplayNames(msg, qqClient)
+      expect(msg.content[0].data.userName).toBe('全体成员')
+      expect(qqClient.getGroupMemberInfo).not.toHaveBeenCalled()
+    })
+
     it('skips at mentions with missing userId', async () => {
       const msg: any = { chat: { type: 'group', id: '456' }, content: [{ type: 'at', data: {} }] }
       const qqClient: any = { getGroupMemberInfo: mock() }

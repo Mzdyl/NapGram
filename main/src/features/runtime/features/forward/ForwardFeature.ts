@@ -3,6 +3,7 @@ import type { MessageContent, MessageSegment, UnifiedMessage } from '@napgram/me
 import type { ForwardMap, ForwardPairRecord, Instance, IQQClient, Telegram } from '../../runtime-types.js'
 import type { CommandsFeature } from '../commands/CommandsFeature.js'
 import type { MediaFeature } from '../MediaFeature.js'
+import flags from '../../../../domain/constants/flags.js'
 import { recordFailure } from '../../../../shared/utils/failureLog.js'
 import { bunEnv } from '../../../../shared/utils/runtime.js'
 import { messageConverter } from '@napgram/message-kit'
@@ -105,11 +106,24 @@ export class ForwardFeature {
     if (!hasConfiguredWorkMode(this.instance))
       return
 
-    // Ignore bot's own messages to prevent QQ→TG→QQ echo loop
+    // TG 的 service message（改群标题 / 置顶 / 入群退群 / 群通话 / 频道创建）**没有 content**：
+    // 以前它一路走到转发，被塞成只剩空段的 `{ text: '' }` 发给 NapCat，send_msg 直接失败，
+    // QQ 群里每改一次标题、每置顶一条就冒一条 `❌ 消息发送失败`。
+    // 判据只能是 mtcute 的 `isService`（getter 就是 `raw._ === 'messageService'`，见
+    // @mtcute/core highlevel/types/messages/message.js:70）；`!text && !media` 这种启发式
+    // 会把「空 caption 的纯图片」一起误杀，所以不用。
+    if ((tgMsg as any)?.isService === true) {
+      logger.debug(`[Forward][TG->QQ] Ignored TG service message: ${tgMsg.id} (chat ${(tgMsg as any)?.chat?.id})`)
+      return
+    }
+
+    // 只挡自己：QQ→TG→QQ 回环需要过滤的是**本 bot 自己**（myId）。
+    // 以前这里连 `sender.isBot` 一起挡，群里 RSS bot / 别的桥的消息被整条丢掉；
+    // 其他 bot 默认转发，只有 DISABLE_FORWARD_OTHER_BOT 置位才丢（见下方 pair 判定）。
     const myId = this.tgBot.me?.id
     const senderPeer = tgMsg.sender as any
-    if (senderPeer?.isBot || (myId !== undefined && tgMsg.sender?.id === myId)) {
-      logger.debug(`[Forward][TG->QQ] Ignored self/bot TG message: ${tgMsg.id}`)
+    if (myId !== undefined && senderPeer?.id === myId) {
+      logger.debug(`[Forward][TG->QQ] Ignored self TG message: ${tgMsg.id}`)
       return
     }
 
@@ -163,6 +177,14 @@ export class ForwardFeature {
       threadId,
       qqRoomId: pair.qqRoomId,
     })
+
+    // 其他 bot 的消息：**默认转发**（Q2TG 的默认值就是转发），只有 DISABLE_FORWARD_OTHER_BOT
+    // 置位才丢。位掩码取 pair 与 instance 的并集，与 TelegramMessageHandler.useQQHeaderImage 同款。
+    const mergedFlags = Number((pair as any)?.flags ?? 0) | Number(this.instance?.flags ?? 0)
+    if (senderPeer?.isBot === true && (mergedFlags & flags.DISABLE_FORWARD_OTHER_BOT) !== 0) {
+      logger.debug(`[Forward][TG->QQ] Ignored other-bot TG message (DISABLE_FORWARD_OTHER_BOT): ${tgMsg.id}`)
+      return
+    }
 
     let unified: UnifiedMessage | undefined
     try {
@@ -1127,8 +1149,11 @@ export class ForwardFeature {
         return content.data.text || '[表情]'
       case 'reply':
         return `(回复 ${content.data.messageId}${content.data.text ? `:${content.data.text}` : ''})`
-      case 'forward':
-        return `[转发消息x${content.data.messages?.length ?? 0}]`
+      case 'forward': {
+        // 正文可能没取到（ResID 拉取失败/超时）——那时说「有 0 条」纯属添乱，给个中性占位
+        const count = content.data.messages?.length ?? 0
+        return count > 0 ? `[转发消息x${count}]` : '[转发消息]'
+      }
       case 'location':
         return `[位置:${content.data.title ?? ''} ${content.data.latitude},${content.data.longitude}]`
 

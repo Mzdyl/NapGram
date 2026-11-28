@@ -32,6 +32,152 @@ const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳',
  */
 const TG_CAPTION_MAX_LENGTH = 1024
 
+/**
+ * 合并转发的取内容预算。超过就不等了：正文保持空，渲染成 `[转发消息]`，
+ * 别让一条拉不动的转发把后续消息全堵住（NapCat 侧的真超时由 adapter 兜）。
+ */
+const FORWARD_FETCH_BUDGET_MS = 8_000
+
+/** 取不到正文时的占位文案。带 `x0` 的旧文案已经没人要看「有 0 条」。 */
+const FORWARD_PLACEHOLDER_TEXT = '[转发消息]'
+
+/** 给 `get_forward_msg` 兜一个总预算（含 adapter 内部的媒体水合） */
+function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`forward content fetch timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    )
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+/** 看是不是一个 object 记录（报文可能来自任何适配器） */
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null
+}
+
+/**
+ * 把 `get_forward_msg` 返回的节点（`ForwardMessage`：`{ user_id, nickname, time, message }`，
+ * 来自 `napcatConvert.napCatForwardMultiple`）归一成 `UnifiedMessage`。
+ *
+ * `content.data.messages` 的既定形态是 `UnifiedMessage[]`（见 `ForwardContent` 与
+ * `ForwardFeature.toPluginSegments`），`formatForwardBrief` 也按 `{ sender, content }` 读，
+ * 所以这里补成完整形状，而不是塞 `{ userId, userName, segments }` 那种插件段。
+ */
+function forwardNodesToUnifiedMessages(nodes: unknown, chatId: string): UnifiedMessage[] {
+  if (!Array.isArray(nodes))
+    return []
+
+  const out: UnifiedMessage[] = []
+  nodes.forEach((node, index) => {
+    if (!isRecord(node))
+      return
+
+    // 已经是统一形态（`{ sender, content }`）就原样透传，只补 id/chat
+    const isUnified = isRecord(node.sender) && (Array.isArray(node.content) || Array.isArray(node.segments))
+    const sender = isUnified
+      ? { id: String(node.sender.id ?? ''), name: String(node.sender.name ?? '') }
+      : {
+          id: String(node.user_id ?? node.senderId ?? ''),
+          name: String(node.nickname ?? node.userName ?? node.sender_name ?? ''),
+        }
+
+    const rawSegments = Array.isArray(node.message)
+      ? node.message
+      : Array.isArray(node.segments)
+        ? node.segments
+        : Array.isArray(node.content)
+          ? node.content
+          : []
+
+    const content = rawSegments
+      .map((segment: unknown) => forwardElemToContent(segment))
+      .filter((segment: MessageContent | null): segment is MessageContent => segment !== null)
+
+    // 有正文但一个段都提不出来（纯引用/未知段）：留一条纯文本占位，别让它变成空行
+    if (content.length === 0) {
+      const fallback = typeof node.raw_message === 'string' ? node.raw_message.trim() : ''
+      content.push({ type: 'text', data: { text: fallback } })
+    }
+
+    out.push({
+      id: String(node.seq ?? node.message_id ?? node.id ?? `${chatId}-${index}`),
+      platform: 'qq',
+      sender,
+      chat: { id: chatId, type: 'group' },
+      content,
+      timestamp: Number(node.time) > 0 ? Number(node.time) * 1000 : Date.now(),
+    })
+  })
+  return out
+}
+
+/**
+ * 单个转发节点里的消息段 → `MessageContent`。
+ *
+ * `ForwardMessage.message` 的元素是「摊平」的（`{ type: 'text', text: 'hi' }`），
+ * 既可能带 `data` 也可能字段在顶层，统一按「payload = data ?? 元素本身」处理，
+ * 再映射成 `{ type, data }` —— 简报只认 `data.text`，可直接读。
+ */
+function forwardElemToContent(segment: unknown): MessageContent | null {
+  if (typeof segment === 'string')
+    return { type: 'text', data: { text: segment } }
+  if (!isRecord(segment))
+    return null
+
+  const type = typeof segment.type === 'string' ? segment.type : ''
+  const payload: Record<string, any> = isRecord(segment.data) ? segment.data : segment
+
+  switch (type) {
+    case 'text':
+      return { type: 'text', data: { text: String(payload.text ?? '') } }
+    case 'at': {
+      const uid = payload.userId ?? payload.qq
+      const name = String(payload.userName ?? '').trim()
+        || String(payload.text ?? '').replace(/^@/, '').trim()
+        || String(uid ?? '')
+      return { type: 'at', data: { userId: String(uid ?? ''), userName: name } }
+    }
+    case 'reply':
+      return null
+    case 'face':
+    case 'sface':
+      return { type: 'face', data: { id: payload.id, text: payload.text ?? '' } }
+    case 'image':
+    case 'mface':
+      return { type: 'image', data: { url: payload.url, file: payload.file ?? payload.url } }
+    case 'video':
+      return { type: 'video', data: { url: payload.url, file: payload.file ?? payload.url } }
+    case 'record':
+      return { type: 'audio', data: { url: payload.url, file: payload.file ?? payload.url } }
+    case 'file':
+      return { type: 'file', data: { name: payload.name ?? payload.file, file: payload.file, url: payload.url } }
+    case 'dice':
+    case 'rps':
+      return { type: 'dice', data: { value: payload.result } }
+    case 'json':
+    case 'markdown': {
+      const text = typeof payload.data === 'string' ? payload.data : (payload.text ?? '[卡片消息]')
+      return { type: 'text', data: { text: String(text) } }
+    }
+    case 'forward':
+    // 嵌套转发不再递归拉取（会把 8s 预算吃成指数）：简报里显示 `[转发消息]`
+      return { type: 'forward', data: { messages: [] } }
+    default:
+      return { type: 'text', data: { text: String(payload.text ?? '') } }
+  }
+}
+
 export class TelegramSender {
   private readonly logger = getLogger('ForwardFeature')
   private readonly audioConverter: AudioConverter
@@ -710,6 +856,45 @@ export class TelegramSender {
     return null
   }
 
+  /**
+   * 合并转发的正文：QQ 只给 ResID，真正内容要调 `get_forward_msg` 现取。
+   *
+   * - 已经有 `messages`（插件路径 / 老数据）就直接用，不重复拉；
+   * - 取回来的节点归一成 `UnifiedMessage[]`（`{ sender, content:[{type,data}] }`），
+   *   这样 `formatForwardBrief` 和 `toPluginSegments` 两边都能直接吃；
+   * - 失败/超时（8s 预算）保持 `messages` 原样（空），渲染层降级成 `[转发消息]`；
+   * - 幂等靠 `NapCatAdapter.getForwardMsg` 的 ResID 缓存 + 并发去重，这里只管「填没填」。
+   */
+  private async ensureForwardMessages(content: MessageContent): Promise<UnifiedMessage[]> {
+    const data = content.data as any
+    const existing: UnifiedMessage[] = Array.isArray(data?.messages) ? data.messages : []
+    if (existing.length > 0)
+      return existing
+
+    const resId = data?.id ? String(data.id) : ''
+    const qqClient: any = (this.instance as any)?.qqClient
+    if (!resId || typeof qqClient?.getForwardMsg !== 'function')
+      return existing
+
+    try {
+      const nodes = await withDeadline(
+        qqClient.getForwardMsg(resId, undefined, { timeoutMs: FORWARD_FETCH_BUDGET_MS }),
+        FORWARD_FETCH_BUDGET_MS,
+      )
+      const messages = forwardNodesToUnifiedMessages(nodes, resId)
+      if (messages.length === 0) {
+        this.logger.warn(`[Forward] get_forward_msg returned no messages (resId=${resId}), degrade to placeholder`)
+        return []
+      }
+      data.messages = messages
+      return messages
+    }
+    catch (e) {
+      this.logger.warn(e, `[Forward] get_forward_msg failed or timed out (resId=${resId}), degrade to placeholder`)
+      return []
+    }
+  }
+
   private async sendForwardToTG(chat: any, content: MessageContent, pair: any, replyToMsgId?: number, header: string = '', richHeaderUsed?: boolean) {
     if (content.type !== 'forward' || !content.data.id) {
       // 合并转发摊出来的简报可能很长：走切分出口，别在 4096 处整条丢
@@ -720,6 +905,9 @@ export class TelegramSender {
         this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId),
       )
     }
+
+    // QQ 只给一个 ResID，正文必须现取。取不到就保持空数组，下面渲染成 `[转发消息]`。
+    const forwardMessages = await this.ensureForwardMessages(content)
 
     try {
       const entryArr = await db.insert(schema.forwardMultiple).values({
@@ -732,9 +920,9 @@ export class TelegramSender {
       const baseUrl = env.WEB_ENDPOINT
       // 老行为只发一行 `[转发消息]`，收件人不知道里面丢了什么；
       // 有 messages 就摊成简报（标题 + 最多 4 行「昵称: 前 10 字…」+ 共 N 条），
-      // 没有（缺字段 / 老数据）才回退占位。
-      const brief = formatForwardBrief((content.data as any)?.messages)
-      const forwardText = brief ?? '[转发消息]'
+      // 没有（取失败 / 超时 / 老数据）才回退占位。
+      const brief = formatForwardBrief(forwardMessages)
+      const forwardText = brief ?? FORWARD_PLACEHOLDER_TEXT
       let messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
 
       if (baseUrl) {

@@ -324,6 +324,10 @@ export class TelegramMessageHandler {
   }
 
   /**
+   * @deprecated 用户明确要求「遮罩照片就普通照片，也不要加文字标注」——`handleTGMessage`
+   * 已经不再调用这里，遮罩图摘掉 `isSpoiler` 后和普通图片走同一条直发路径。
+   * 函数保留（别处可能还在引用 / 以后要恢复卡片语义时可直接接回），调用点为零。
+   *
    * R12: TG 遮罩图 → QQ「闪照」。
    * NapCat 4.5.20 没有出站闪照：OB11 的 image 只认 file/url/path/name/summary/sub_type，
    * `type:'flash'` 被静默忽略并降级成普通图片（图还在，遮罩没了）。所以照 Q2TG 的做法
@@ -571,6 +575,15 @@ export class TelegramMessageHandler {
     // 是否已经确认送达：catch 里据此判断要不要再补一条失败回执。
     let delivered = false
     try {
+      // 第二道防线：TG 的 service message（改标题 / 置顶 / 入群 / 群通话 / 频道创建）没有
+      // content，走到这里只会被塞成「只剩空段」的请求，NapCat `send_msg` 必然失败，QQ 群
+      // 就冒一条 `❌ 消息发送失败`。入口（ForwardFeature.processTelegramMessage）已经按
+      // isService 挡过一次，这里兜住任何别的调用方 / 预转换结果漏进来的 service message。
+      if ((tgMsg as any)?.isService === true) {
+        logger.debug(`[Forward][TG->QQ] skip service message ${tgMsg.id} (no content)`)
+        return
+      }
+
       // Check if this is a Media Group message
       const isMediaGroup = await this.mediaGroupHandler.handleMediaGroup(tgMsg, pair)
       if (isMediaGroup) {
@@ -610,36 +623,20 @@ export class TelegramMessageHandler {
       // `at` 段必须留着：以前连它一起过滤，`@张三 你看` 到 QQ 就只剩「你看」。
       unified.content = this.normalizeMentions(unified.content.filter(c => c.type !== 'reply'))
 
-      // R12: TG 遮罩图片先单独发成「闪照」卡片，其余内容照旧走下面的直发路径。
+      // 用户明确要求：TG 的遮罩（spoiler / 敏感内容）照片**当普通照片发**，不做闪照卡片、
+      // 不加任何文字标注。converter 给遮罩图打了 `isSpoiler: true`，message-kit 的 toNapCat
+      // 见到它就翻成 OneBot 11 的 `type: 'flash'`（闪照），所以先把这个标记摘掉再往下走，
+      // 让图片和没遮罩时走同一条路径。
+      unified.content = unified.content.map((c) => {
+        if (c.data?.isSpoiler !== true)
+          return c
+        const { isSpoiler: _dropped, ...restData } = c.data as any
+        return { ...c, data: restData } as MessageContent
+      })
+
       let receipt
-      let handledBySpoilerCard = false
       // 失败出口只走一次：每个分支失败时置 true，末尾兜底就不会再重复回执一遍。
       let failureNotified = false
-      const spoilerImages = unified.content.filter(
-        c => String(c.type) === 'image' && c.data?.isSpoiler === true,
-      )
-      if (spoilerImages.length > 0) {
-        receipt = await this.sendSpoilerCard(pair, unified, spoilerImages, tgMsg.id)
-        if (receipt && receipt.success === false) {
-          // 卡片失败且下面的直发路径可能救回来，但这一张图确实没送到 —— 先记账。
-          failureNotified = await this.notifyFailure(pair, 'image', {
-            unified,
-            error: receipt.error,
-            tgId: tgMsg.id,
-          })
-        }
-        const remaining = unified.content.filter(c => !spoilerImages.includes(c))
-        if (remaining.length === 0) {
-          // 纯图片消息：卡片已经是全部内容，不再重复直发一次普通图。
-          handledBySpoilerCard = true
-        }
-        else {
-          // 混合消息（文本 / 普通图 / 视频 / 文件 …）：遮罩图已经进卡片，
-          // 剩下的内容继续走原路径 —— 普通媒体保留内联预览，遮罩图也不会漏成普通图片。
-          logger.debug(`[Forward][TG->QQ] spoiler card sent separately, ${remaining.length} segment(s) continue on the direct path`)
-          unified.content = remaining
-        }
-      }
 
       // R2: video 不再走合并转发 —— Q2TG 把 video 当「不可链式」元素单独发一条，
       // QQ 端可内联播放；NapGram 的相册路径（MediaGroupHandler.ts:99-101）也早就在
@@ -655,10 +652,7 @@ export class TelegramMessageHandler {
       const nicknameMode = this.getNicknameMode(pair)
       const showTGToQQNickname = nicknameMode[1] === '1'
 
-      if (handledBySpoilerCard) {
-        // R12: 纯遮罩图消息，卡片已经承载了全部内容（receipt 就是卡片回执）。
-      }
-      else if (hasMedia) {
+      if (hasMedia) {
         // R3: 文件优先走 QQ 群文件 / 好友文件上传（可预览、可下载、长期留在文件列表），
         // 只有上传失败的文件才退回合并转发。Q2TG 的做法见 ForwardService.ts:880-910。
         const fileContents = unified.content.filter(c => ['file'].includes(String(c.type)))
@@ -725,9 +719,24 @@ export class TelegramMessageHandler {
         }
       }
       else if (hasSplitMedia) {
-        // 语音、图片、动图、视频消息特殊处理：分两次调用 API 发送
+        // 一条消息只调一次 API：`[reply] + [头像头] + [文本段] + [媒体段]`。
+        // 以前这里先发 headerSegments（reply + headerText + 文本段），再发 mediaSegments，
+        // 于是 TG 上的「文字 + 图片」到 QQ 成了两条气泡。用户要求文字在上、图片在下、合成一条。
+        const splitMediaTypes = ['audio', 'image', 'animation', 'video']
+        const textSegments = unified.content.filter(c =>
+          !splitMediaTypes.includes(String(c.type))
+          && !(c.type === 'text' && !c.data.text),
+        )
+        const mediaSegments = unified.content.filter(c =>
+          splitMediaTypes.includes(String(c.type)),
+        )
+        // 有真实文本（非空 text / at / 贴纸 …）时昵称头只留「名字：」；没有真实文本才补
+        // 「发来一张图片」这类动作描述 —— 合并以后同一行不会既有正文又有动作描述。
+        const hasRealText = textSegments.some(c =>
+          c.type === 'text' ? String(c.data?.text ?? '').trim() !== '' : true,
+        )
         let actionText = ''
-        if (showTGToQQNickname) {
+        if (showTGToQQNickname && !hasRealText) {
           if (unified.content.some(c => ['image', 'animation'].includes(String(c.type))))
             actionText = '发来一张图片'
           else if (unified.content.some(c => String(c.type) === 'audio'))
@@ -737,8 +746,7 @@ export class TelegramMessageHandler {
         }
 
         // QQ_HEADER_IMAGE：把「圆头像 + bold45 彩色名」合成 450×150 PNG，插到**同一条消息**
-        // 的最前面（Q2TG 的 avatar/brief 做法）。命中以后不再单发「名字：\n发来一张图片」文本气泡，
-        // 于是「一张图」从两条气泡变成一条。失败返回 undefined → 继续走原来的文本头。
+        // 的最前面（Q2TG 的 avatar/brief 做法）。命中以后不再有文字头，一条消息 = 图头 + 正文 + 媒体。
         const headerImageSegment = showTGToQQNickname
           ? await this.buildQQHeaderSegment(pair, unified)
           : undefined
@@ -746,59 +754,73 @@ export class TelegramMessageHandler {
         const headerText = showTGToQQNickname && !headerImageSegment
           ? (actionText ? `${this.senderLabel(unified)}：\n${actionText}` : `${this.senderLabel(unified)}：\n`)
           : ''
-        const splitMediaTypes = ['audio', 'image', 'animation', 'video']
-        const textSegments = unified.content.filter(c =>
-          !splitMediaTypes.includes(String(c.type))
-          && !(c.type === 'text' && !c.data.text),
+
+        // 顺序写死：文本在前、媒体在后。toNapCat 按 content 顺序吐段，所以先把两段按
+        // 「文本段 + 媒体段」排好再一次转换 —— 以前这里是两次 sendMessage。
+        const orderedContent = [...textSegments, ...mediaSegments]
+        const bodySegments: any[] = orderedContent.length > 0
+          ? await messageConverter.toNapCat({ ...unified, content: orderedContent }, this.convertCtx)
+          : []
+
+        // 昵称文字头并进第一个 text 段：一条 text 段比「空文字段 + 正文」干净，也避免
+        // 空段被 NapCat 拒掉（NapCatAdapter 的空段守卫是最后一道防线）。
+        if (headerText) {
+          const textIdx = bodySegments.findIndex((s: any) => String(s?.type) === 'text')
+          if (textIdx >= 0) {
+            const target = bodySegments[textIdx]
+            bodySegments[textIdx] = {
+              ...target,
+              data: { ...target.data, text: `${headerText}${target.data?.text ?? ''}` },
+            }
+          }
+          else {
+            bodySegments.unshift({ type: 'text', data: { text: headerText } })
+          }
+        }
+
+        const mergedSegments = [
+          ...replySegment.map(r => ({ type: r.type, data: r.data })),
+          ...(headerImageSegment ? [headerImageSegment] : []),
+          ...bodySegments,
+        ]
+
+        receipt = await this.qqClient.sendMessage(
+          String(pair.qqRoomId),
+          this.createQqMessage(unified, pair, mergedSegments),
         )
 
-        // 有 text 内容时仍然单发一条文本气泡，reply 段跟着它走；纯媒体消息在
-        // 头像头模式下只发一条（头像图 + 媒体），reply 就挂到这条上。
-        const hasTextBubble = Boolean(headerText) || textSegments.length > 0
-        const hasContentToSend = hasTextBubble || (replySegment.length > 0 && !headerImageSegment)
-
-        if (hasContentToSend) {
-          // Convert text segments to NapCat format first
-          const textNapCatSegments = await messageConverter.toNapCat({
-            ...unified,
-            content: textSegments,
-          }, this.convertCtx)
-
-          // Build final segments with reply
+        // 文本段和媒体段都在一条里时，QQ 可能因为「单条太长 / 段数过多」直接拒：这种时候
+        // 退回老的两步发送（文本气泡 + 媒体气泡），debug 记账，别让整条消息消失。
+        const canSplitIntoSends = mediaSegments.length > 0 && (textSegments.length > 0 || Boolean(headerText))
+        if (receipt && receipt.success === false && canSplitIntoSends) {
+          logger.debug(
+            `[Forward][TG->QQ] merged text+media rejected (${receipt.error ?? 'unknown'}), falling back to two sends: tg=${tgMsg.id}`,
+          )
           const headerSegments = [
             ...replySegment.map(r => ({ type: r.type, data: r.data })),
-            { type: 'text', data: { text: headerText } },
-            ...textNapCatSegments,
+            ...(headerText ? [{ type: 'text', data: { text: headerText } }] : []),
+            ...await messageConverter.toNapCat({ ...unified, content: textSegments }, this.convertCtx),
           ]
-
-          const headerMsg = this.createQqMessage(unified, pair, headerSegments)
-
-          // 发送 Header
-          const headerReceipt = await this.qqClient.sendMessage(String(pair.qqRoomId), headerMsg)
-          // 头像头/文本头自己失败也算丢东西（媒体可能随后发成功），单独记一笔。
+          const headerReceipt = await this.qqClient.sendMessage(
+            String(pair.qqRoomId),
+            this.createQqMessage(unified, pair, headerSegments),
+          )
+          // 文本气泡自己失败也算丢东西（媒体可能随后发成功），单独记一笔。
           if (headerReceipt && headerReceipt.success === false)
             failureNotified = await this.notifyFailure(pair, 'text', { unified, error: headerReceipt.error, tgId: tgMsg.id })
-        }
 
-        // 2. 发送媒体 (Audio, Image, Animation, Video)
-        const mediaSegments = unified.content.filter(c =>
-          ['audio', 'image', 'animation', 'video'].includes(String(c.type)),
-        )
-        // 头像头是这条消息的第一个段：和图片/视频同一条气泡，reply 在没有文本气泡时也挂到这里。
-        const mediaMsgContent: any[] = headerImageSegment
-          ? [
-              ...(hasTextBubble ? [] : replySegment.map(r => ({ type: r.type, data: r.data }))),
-              headerImageSegment,
-              ...mediaSegments,
-            ]
-          : mediaSegments
-        const mediaMsg: UnifiedMessage = {
-          ...unified,
-          chat: { ...unified.chat, id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
-          content: mediaMsgContent,
+          // 回退路径仍然是「媒体段直发」，所以这里**不能**用 createQqMessage（那会打上
+          // __napCatSegments，媒体段就不会被 converter 转换了）；头像头本身已经是 NapCat 段。
+          const mediaMsgContent: any[] = headerImageSegment
+            ? [headerImageSegment, ...mediaSegments]
+            : mediaSegments
+          const mediaMsg: UnifiedMessage = {
+            ...unified,
+            chat: { ...unified.chat, id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
+            content: mediaMsgContent,
+          }
+          receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), mediaMsg)
         }
-
-        receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), mediaMsg)
 
         // R2: 内联 video 被 QQ 拒（超大小/超时长/上传超时）时，退回原来的合并转发，
         // 宁可变成聊天记录也不丢消息；连转发都失败才回 `[视频发送失败]`。

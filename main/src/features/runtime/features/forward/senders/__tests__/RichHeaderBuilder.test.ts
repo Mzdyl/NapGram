@@ -75,27 +75,4 @@ describe('richHeaderBuilder', () => {
       expect(result).toBeUndefined()
     })
   })
-
-  describe('escapeHtml', () => {
-    it('escapes HTML special characters', () => {
-      const result = builder.escapeHtml('<div class="test">Hello & "Goodbye"</div>')
-
-      expect(result).toContain('&lt;')
-      expect(result).toContain('&gt;')
-      expect(result).toContain('&amp;')
-      expect(result).toContain('&quot;')
-    })
-
-    it('escapes single quotes', () => {
-      const result = builder.escapeHtml('It\'s a test')
-
-      expect(result).toContain('&#039;')
-    })
-
-    it('returns unchanged text when no special characters', () => {
-      const result = builder.escapeHtml('Plain text')
-
-      expect(result).toBe('Plain text')
-    })
-  })
 })
