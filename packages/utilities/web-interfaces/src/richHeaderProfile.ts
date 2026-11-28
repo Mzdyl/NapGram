@@ -41,7 +41,10 @@ export interface RichHeaderView {
   nickname: string
   card: string
   title: string
+  /** QQ/NapCat 原始枚举（`owner`/`admin`/`member`）。**不要**直接渲染给用户看，用 `roleLabel`。 */
   role: string
+  /** `role` 的中文文案（`群主`/`管理员`/`成员`），渲染层只认这个。 */
+  roleLabel: string
   badgeText: string
   badgeClass: string
   identityLabel: string
@@ -52,6 +55,27 @@ export interface RichHeaderView {
   location: string
   birthday: string
   regTimestamp: number
+}
+
+/**
+ * 群成员身份 → 中文文案。
+ *
+ * 回归背景：QQ（NapCat）`get_group_member_info` 的 `role` 是英文枚举
+ * `owner` / `admin` / `member`，旧实现把它当成展示文案直接塞进
+ * `og:site_name` 和卡片徽章里 —— 于是 Telegram 的网页预览上明晃晃写着
+ * `member`。身份信息本身是有用的（群主/管理员/成员一眼可辨），所以这里**不丢弃**
+ * 这份信息，只把它本地化；未知/缺失的枚举回退成「成员」（群内身份缺省就是成员），
+ * 任何情况下都不会把英文枚举漏到前端。
+ */
+export function richHeaderRoleLabel(role: unknown): string {
+  switch (String(role ?? '').trim().toLowerCase()) {
+    case 'owner':
+      return '群主'
+    case 'admin':
+      return '管理员'
+    default:
+      return '成员'
+  }
 }
 
 /** 与仓库其它位置保持一致的 chatType 归一化：非 private/channel 一律视为 group。 */
@@ -216,7 +240,9 @@ async function fetchRichHeaderView(
   const nickname = pickText(memberInfo?.nickname, friendInfo?.name, strangerInfo?.nickname)
   const title = pickText(memberInfo?.title)
   const role = pickText(memberInfo?.role)
-  const badgeText = isPrivate ? '好友' : pickText(title, role)
+  // 私聊没有身份的概念（徽章写「好友」）；群/频道一律走中文化，绝不回显英文枚举。
+  const roleLabel = isPrivate ? '' : richHeaderRoleLabel(role)
+  const badgeText = isPrivate ? '好友' : pickText(title, roleLabel)
   const badgeClass = isPrivate
     ? 'badge badge-member'
     : `badge badge-${role || 'member'}${title ? ' badge-hasTitle' : ''}`
@@ -232,6 +258,7 @@ async function fetchRichHeaderView(
     card,
     title,
     role,
+    roleLabel,
     badgeText,
     badgeClass,
     identityLabel: isPrivate ? '好友' : '群成员',

@@ -95,10 +95,15 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
             property="og:image"
             content={`${env.WEB_ENDPOINT}/qqAvatar/${params.userId}`}
           />
+          {/*
+            站点名只放中文化后的身份（`群主`/`管理员`/`成员`）：
+            旧实现直接把 `view.role` 这个英文枚举（owner/admin/member）塞进来，
+            Telegram 的网页预览上就出现了 `member`。私聊仍然是「好友」。
+          */}
           {
             view.title
-              ? <meta property="og:site_name" content={`${view.role === 'member' ? '' : view.role}「${view.title}」`} />
-              : <meta property="og:site_name" content={view.isPrivate ? '好友' : view.role} />
+              ? <meta property="og:site_name" content={`${view.roleLabel}「${view.title}」`} />
+              : <meta property="og:site_name" content={view.isPrivate ? '好友' : view.roleLabel} />
           }
           <meta property="og:title" content={view.displayName} />
           <title>

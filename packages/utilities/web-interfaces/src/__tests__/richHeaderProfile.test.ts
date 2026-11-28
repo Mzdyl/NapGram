@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
-import { clearRichHeaderCaches, loadRichHeaderView } from '../richHeaderProfile.js'
+import { clearRichHeaderCaches, loadRichHeaderView, richHeaderRoleLabel } from '../richHeaderProfile.js'
 
 /**
  * `loadRichHeaderView` 的缓存层。
@@ -59,5 +59,35 @@ describe('loadRichHeaderView 缓存', () => {
     await expect(loadRichHeaderView(client, { chatType: 'group', roomId: '1', userId: '2' })).rejects.toThrow('napcat down')
 
     expect(boom).toHaveBeenCalledTimes(2)
+  })
+})
+
+/**
+ * 身份本地化：NapCat 的 `role` 是英文枚举，任何情况下都不能原样回显给用户，
+ * 但身份信息要保留（群主/管理员/成员一眼可辨）。
+ */
+describe('richHeaderRoleLabel 身份中文化', () => {
+  it('三种枚举各自映射成中文', () => {
+    expect(richHeaderRoleLabel('owner')).toBe('群主')
+    expect(richHeaderRoleLabel('admin')).toBe('管理员')
+    expect(richHeaderRoleLabel('member')).toBe('成员')
+  })
+
+  it('大小写/空白/缺失都归一到中文，绝不回显英文枚举', () => {
+    expect(richHeaderRoleLabel(' ADMIN ')).toBe('管理员')
+    expect(richHeaderRoleLabel(undefined)).toBe('成员')
+    expect(richHeaderRoleLabel('')).toBe('成员')
+    expect(richHeaderRoleLabel('somethingElse')).toBe('成员')
+  })
+
+  it('群视图的 badgeText / roleLabel 只用中文，role 原始枚举另外保留', async () => {
+    const client = createClient()
+
+    const view = await loadRichHeaderView(client, { chatType: 'group', roomId: '123456', userId: '789' })
+
+    expect(view).not.toBeNull()
+    expect(view!.role).toBe('member')
+    expect(view!.roleLabel).toBe('成员')
+    expect(view!.badgeText).toBe('成员')
   })
 })
