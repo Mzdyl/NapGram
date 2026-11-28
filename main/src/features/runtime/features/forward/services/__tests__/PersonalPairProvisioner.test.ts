@@ -27,7 +27,8 @@ mock.module('../../../commands/utils/ForwardPairChatType.js', () => ({
 }))
 
 const { addForwardPairWithChatType, findPairByQQWithChatType } = await import('../../../commands/utils/ForwardPairChatType.js')
-const { PersonalPairProvisioner } = await import('../PersonalPairProvisioner.js')
+const { PersonalPairProvisioner, toTelegramPeerId } = await import('../PersonalPairProvisioner.js')
+const { PersonalSyncService } = await import('../PersonalSyncService.js')
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void
@@ -143,7 +144,7 @@ describe('personalPairProvisioner', () => {
     expect(runtime.qqClient.getGroupInfo).toHaveBeenCalledWith('20002')
     expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
       title: 'QQ 群 Group Name',
-      description: 'NapGram personal mode auto-created for QQ 群 20002',
+      description: '群名称：Group Name\n群号：20002',
       forum: false,
     })
     expect(runtime.tgUserClient.addChatMembers).toHaveBeenCalledWith(-10020002, ['NapGramBot'], { forwardCount: 0 })
@@ -246,7 +247,7 @@ describe('personalPairProvisioner', () => {
 
     expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
       title: 'QQ 好友 Fallback Alice',
-      description: 'NapGram personal mode auto-created for QQ 好友 10001',
+      description: '昵称：Fallback Alice\n账号：10001',
       forum: false,
     })
     expect(loggerMocks.debug).toHaveBeenCalledWith(
@@ -264,7 +265,7 @@ describe('personalPairProvisioner', () => {
 
     expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
       title: 'QQ 群 20002',
-      description: 'NapGram personal mode auto-created for QQ 群 20002',
+      description: '群号：20002',
       forum: false,
     })
   })
@@ -367,5 +368,99 @@ describe('personalPairProvisioner', () => {
       expect.objectContaining({ instanceId: 7, qqChatType: 'group', qqRoomId: '20002' }),
       'Personal pair auto provisioning failed',
     )
+  })
+
+  it('writes a Q2TG-style friend description with remark, nickname and account', async () => {
+    const runtime = createRuntime()
+    runtime.qqClient.client = {
+      getFriendList: mock().mockResolvedValue([
+        { user_id: 10001, nickname: 'UYu.', remark: '老板' },
+      ]),
+    }
+    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+
+    await provisioner.ensurePairForQQTarget('10001', 'private')
+
+    expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
+      title: 'QQ 好友 Alice',
+      description: '备注：老板\n昵称：Alice\n账号：10001',
+      forum: false,
+    })
+  })
+
+  it('omits friend fields QQ cannot provide instead of writing undefined', async () => {
+    const runtime = createRuntime()
+    runtime.qqClient.getFriendInfo.mockRejectedValueOnce(new Error('friend lookup failed'))
+    runtime.qqClient.client = { getFriendList: mock().mockResolvedValue([]) }
+    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+
+    await provisioner.ensurePairForQQTarget('10001', 'private')
+
+    const description = runtime.tgUserClient.createSupergroup.mock.calls[0][0].description
+    expect(description).toBe('账号：10001')
+    expect(description).not.toContain('undefined')
+  })
+
+  it('appends the group member count when get_group_info_ex is available', async () => {
+    const runtime = createRuntime()
+    runtime.qqClient.getGroupInfoEx = mock().mockResolvedValue({ group_id: 20002, member_count: 42 })
+    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+
+    await provisioner.ensurePairForQQTarget('20002', 'group')
+
+    expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
+      title: 'QQ 群 Group Name',
+      description: '群名称：Group Name\n群号：20002\n42 名成员',
+      forum: false,
+    })
+  })
+
+  it('drops the member count line when the count lookup fails', async () => {
+    const runtime = createRuntime()
+    runtime.qqClient.getGroupInfoEx = mock().mockRejectedValue(new Error('no member count'))
+    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+
+    await provisioner.ensurePairForQQTarget('20002', 'group')
+
+    const description = runtime.tgUserClient.createSupergroup.mock.calls[0][0].description
+    expect(description).toBe('群名称：Group Name\n群号：20002')
+    expect(description).not.toContain('undefined')
+  })
+
+  it('retries a failed avatar on a short bounded schedule and then hands over to PersonalSyncService', async () => {
+    const runtime = createRuntime()
+    const syncService = new PersonalSyncService(
+      runtime.instance,
+      { getAll: mock().mockReturnValue([]) } as any,
+      {} as any,
+    )
+    const syncPairById = mock().mockResolvedValue(true)
+    ;(syncService as any).syncPairById = syncPairById
+
+    const provisioner: any = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+    const delays: number[] = []
+    provisioner.applyQqChatAvatar = mock().mockRejectedValue(new Error('FLOOD_WAIT_30'))
+    provisioner.deferAvatarRetry = (run: () => void, delayMs: number) => {
+      delays.push(delayMs)
+      run()
+    }
+
+    await provisioner.ensurePairForQQTarget('20002', 'group')
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(delays).toEqual([15_000, 60_000, 180_000])
+    // 第一次失败 + 三次重试全部失败
+    expect(provisioner.applyQqChatAvatar).toHaveBeenCalledTimes(4)
+    expect(loggerMocks.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ pairId: 10, tgChatId: -10020002, attempts: 4 }),
+      'Giving up on QQ avatar for provisioned chat after retries; leaving it to PersonalSyncService',
+    )
+    expect(syncPairById).toHaveBeenCalledWith(10)
+  })
+
+  it('converts bigint chat ids to mtcute-compatible numbers', () => {
+    expect(toTelegramPeerId(BigInt(-10020002))).toBe(-10020002)
+    expect(toTelegramPeerId(-10020002)).toBe(-10020002)
+    expect(() => toTelegramPeerId(BigInt(-10020002))).not.toThrow()
   })
 })

@@ -4,6 +4,7 @@ import type { QqChatType, TypedForwardPair } from '../../commands/utils/ForwardP
 import { bunEnv } from '../../../../../shared/utils/runtime.js'
 import { getTgFolderService } from './TgFolderService.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { getPersonalSyncService } from './PersonalSyncService.js'
 import { addForwardPairWithChatType, findPairByQQWithChatType } from '../../commands/utils/ForwardPairChatType.js'
 
 interface ProvisionedQQInfo {
@@ -12,10 +13,44 @@ interface ProvisionedQQInfo {
   description: string
 }
 
+interface FriendProfile {
+  displayName: string
+  nickname?: string
+  remark?: string
+}
+
+interface GroupProfile {
+  displayName: string
+  name?: string
+  memberCount?: number
+}
+
 interface ProvisionedQQTarget {
   qqRoomId: string
   qqChatType: QqChatType
   fallbackName?: string
+}
+
+/**
+ * Telegram 群简介上限 512 字符；超出会被 API 拒绝。
+ */
+const TG_DESCRIPTION_MAX_LENGTH = 512
+/**
+ * 建群后设头像的短重试节奏（毫秒）：15s / 60s / 180s。
+ * 建群瞬间的 `channels.editPhoto` 常因 `FLOOD_WAIT` 或缓存未就绪失败，
+ * 补三次就交给 `PersonalSyncService`，不再无限重试。
+ */
+const AVATAR_RETRY_DELAYS_MS = [15_000, 60_000, 180_000] as const
+const EMPTY_DESCRIPTION_FALLBACK = 'NapGram 自动创建的 QQ 转发群'
+
+/**
+ * mtcute 只接受 **number** 形态的 marked peer id（`-100…`）。
+ * 传入 bigint 会让 `parseMarkedPeerId()` 在 `ZERO_CHANNEL_ID - id` 处抛
+ * `TypeError: Invalid mix of BigInt and other type in subtraction`，
+ * 而 bigint 又是数据库层的正确类型 —— 所以调用 TG 前必须显式降级为 number。
+ */
+export function toTelegramPeerId(chatId: number | bigint): number {
+  return typeof chatId === 'bigint' ? Number(chatId) : chatId
 }
 
 export interface ProvisionRequestOptions {
@@ -56,6 +91,7 @@ const logger = getLogger('PersonalPairProvisioner')
 export class PersonalPairProvisioner {
   private readonly inFlight = new Map<string, Promise<TypedForwardPair | undefined>>()
   private readonly inviteLinks = new Map<string, string>()
+  private readonly avatarRetryTimers = new Set<ReturnType<typeof setTimeout>>()
 
   constructor(
     private readonly instance: Instance,
@@ -217,7 +253,7 @@ export class PersonalPairProvisioner {
       throw new Error('Personal pair auto provisioning did not create a forward pair')
 
     // 建群后立刻补头像 + 邀请链接（对齐 Q2TG），失败只降级，不影响已经建立的绑定。
-    await this.enrichProvisionedChat(target, tgChatId)
+    await this.enrichProvisionedChat(target, tgChatId, pair.id)
 
     logger.info({
       instanceId: this.instance.id,
@@ -234,31 +270,119 @@ export class PersonalPairProvisioner {
   /**
    * 建群后立即完善会话：设置 QQ 头像、生成邀请链接。
    * 任一步失败都只打日志，绝不让建群本身失败。
+   *
+   * `tgChatId` 来自数据库层（bigint），必须先经 `toTelegramPeerId()` 降级成
+   * number 再调 mtcute：bigint 会让 `resolvePeer()` 里的
+   * `ZERO_CHANNEL_ID - id` 抛 `TypeError: Invalid mix of BigInt and other type`。
+   * 之前建群时头像永远设不上（只剩小时任务兜底），根因就是这里。
    */
-  private async enrichProvisionedChat(target: ProvisionedQQTarget, tgChatId: number | bigint): Promise<void> {
+  private async enrichProvisionedChat(
+    target: ProvisionedQQTarget,
+    tgChatId: number | bigint,
+    pairId?: number,
+  ): Promise<void> {
+    const peerId = toTelegramPeerId(tgChatId)
+
     try {
-      await this.applyQqChatAvatar(target, tgChatId)
+      await this.applyQqChatAvatar(target, peerId)
     }
     catch (error) {
       logger.warn(
-        { error, instanceId: this.instance.id, qqRoomId: target.qqRoomId, tgChatId },
-        'Failed to set QQ avatar on provisioned chat; continuing without avatar',
+        { error, instanceId: this.instance.id, qqRoomId: target.qqRoomId, tgChatId: peerId, pairId },
+        'Failed to set QQ avatar on provisioned chat; scheduling short retries',
       )
+      this.scheduleAvatarRetries(target, peerId, pairId, error)
     }
 
     try {
-      const inviteLink = await this.resolveInviteLink(tgChatId)
+      const inviteLink = await this.resolveInviteLink(peerId)
       if (inviteLink) {
         this.rememberInviteLink(target.qqChatType, target.qqRoomId, inviteLink)
-        logger.info({ instanceId: this.instance.id, tgChatId, inviteLink }, 'Invite link ready for provisioned chat')
+        logger.info({ instanceId: this.instance.id, tgChatId: peerId, inviteLink }, 'Invite link ready for provisioned chat')
       }
     }
     catch (error) {
       logger.warn(
-        { error, instanceId: this.instance.id, qqRoomId: target.qqRoomId, tgChatId },
+        { error, instanceId: this.instance.id, qqRoomId: target.qqRoomId, tgChatId: peerId },
         'Failed to create invite link for provisioned chat; continuing without link',
       )
     }
+  }
+
+  /**
+   * 建群瞬间设头像失败后的短重试：15s / 60s / 180s，最多三次。
+   * 全部失败才交给同步任务，并留一条带 pairId / tgChatId / 最后错误的 warn。
+   */
+  private scheduleAvatarRetries(
+    target: ProvisionedQQTarget,
+    tgChatId: number,
+    pairId: number | undefined,
+    initialError: unknown,
+  ): void {
+    let lastError: unknown = initialError
+
+    const attempt = (index: number): void => {
+      if (index >= AVATAR_RETRY_DELAYS_MS.length) {
+        logger.warn(
+          {
+            error: lastError,
+            instanceId: this.instance.id,
+            pairId,
+            tgChatId,
+            qqRoomId: target.qqRoomId,
+            attempts: AVATAR_RETRY_DELAYS_MS.length + 1,
+          },
+          'Giving up on QQ avatar for provisioned chat after retries; leaving it to PersonalSyncService',
+        )
+        this.triggerPersonalSync(pairId, tgChatId)
+        return
+      }
+
+      const delayMs = AVATAR_RETRY_DELAYS_MS[index]!
+      this.deferAvatarRetry(() => {
+        void this.applyQqChatAvatar(target, tgChatId)
+          .then(() => {
+            logger.info(
+              { pairId, tgChatId, attempt: index + 1, delayMs },
+              'Applied QQ avatar to provisioned chat after retry',
+            )
+          })
+          .catch((error) => {
+            lastError = error
+            attempt(index + 1)
+          })
+      }, delayMs)
+    }
+
+    attempt(0)
+  }
+
+  private deferAvatarRetry(run: () => void, delayMs: number): void {
+    const timer = setTimeout(() => {
+      this.avatarRetryTimers.delete(timer)
+      run()
+    }, delayMs)
+    ;(timer as any)?.unref?.()
+    this.avatarRetryTimers.add(timer)
+  }
+
+  /**
+   * 重试全败时立刻让 `PersonalSyncService` 同步这一对，而不是等下一次整点。
+   * 该服务只同步标题 + 头像；描述在建群时已写好，无需重复同步。
+   */
+  private triggerPersonalSync(pairId: number | undefined, tgChatId: number): void {
+    if (pairId === undefined)
+      return
+    const syncService = getPersonalSyncService(this.instance)
+    if (!syncService) {
+      logger.debug({ instanceId: this.instance.id, pairId }, 'PersonalSyncService is not registered; hourly sync will catch up')
+      return
+    }
+
+    logger.info({ instanceId: this.instance.id, pairId, tgChatId }, 'Triggering an immediate personal sync after avatar failure')
+    void syncService.syncPairById(pairId).catch(error =>
+      logger.debug({ error, pairId }, 'Immediate personal sync after avatar failure failed'),
+    )
   }
 
   /**
@@ -272,7 +396,7 @@ export class PersonalPairProvisioner {
       : `https://p.qlogo.cn/gh/${id}/${id}/640/`
   }
 
-  private async applyQqChatAvatar(target: ProvisionedQQTarget, tgChatId: number | bigint): Promise<void> {
+  private async applyQqChatAvatar(target: ProvisionedQQTarget, tgChatId: number): Promise<void> {
     // 与 ensureBotCanSeeChat 一致：测试环境不触网，避免单测走真实网络。
     if (bunEnv.NODE_ENV === 'test')
       return
@@ -288,7 +412,7 @@ export class PersonalPairProvisioner {
     await this.setChatPhotoWithAgents(tgChatId, buffer)
   }
 
-  private async setChatPhotoWithAgents(tgChatId: number | bigint, photo: Uint8Array): Promise<void> {
+  private async setChatPhotoWithAgents(tgChatId: number, photo: Uint8Array): Promise<void> {
     let lastError: unknown
     for (const agent of [this.instance.tgUserBot, this.instance.tgBot]) {
       if (!agent || typeof agent.getChat !== 'function')
@@ -314,7 +438,7 @@ export class PersonalPairProvisioner {
    * 复用 telegram-client 既有的 `Chat#getInviteLink()`（内部即 mtcute `createInviteLink`）。
    * UserBot 是群主，优先用它；失败再退回 Bot（Bot 若已提权也可用）。
    */
-  private async resolveInviteLink(tgChatId: number | bigint): Promise<string | undefined> {
+  private async resolveInviteLink(tgChatId: number): Promise<string | undefined> {
     let lastError: unknown
     for (const agent of [this.instance.tgUserBot, this.instance.tgBot]) {
       if (!agent || typeof agent.getChat !== 'function')
@@ -396,45 +520,175 @@ export class PersonalPairProvisioner {
   }
 
   private async resolveQQInfo(target: ProvisionedQQTarget): Promise<ProvisionedQQInfo> {
-    const displayName = target.qqChatType === 'private'
-      ? await this.resolveFriendName(target.qqRoomId, target.fallbackName)
-      : await this.resolveGroupName(target.qqRoomId, target.fallbackName)
-    const label = target.qqChatType === 'private' ? 'QQ 好友' : 'QQ 群'
-    const title = this.sanitizeTitle(`${label} ${displayName}`)
+    if (target.qqChatType === 'private') {
+      const profile = await this.resolveFriendProfile(target.qqRoomId, target.fallbackName)
+      return {
+        displayName: profile.displayName,
+        title: this.sanitizeTitle(`QQ 好友 ${profile.displayName}`),
+        description: this.buildFriendDescription(target.qqRoomId, profile),
+      }
+    }
 
+    const profile = await this.resolveGroupProfile(target.qqRoomId, target.fallbackName)
     return {
-      displayName,
-      title,
-      description: `NapGram personal mode auto-created for ${label} ${target.qqRoomId}`,
+      displayName: profile.displayName,
+      title: this.sanitizeTitle(`QQ 群 ${profile.displayName}`),
+      description: this.buildGroupDescription(target.qqRoomId, profile),
     }
   }
 
-  private async resolveFriendName(userId: string, fallbackName?: string): Promise<string> {
+  /**
+   * 对齐 Q2TG `getAboutText(friend, false)`：
+   *   备注：<QQ 备注>
+   *   昵称：<QQ 昵称>
+   *   账号：<QQ 号>
+   * QQ 侧拿不到的字段整行省略，绝不写 `undefined`。
+   */
+  private buildFriendDescription(qqUserId: string, profile: FriendProfile): string {
+    const lines: string[] = []
+    if (profile.remark)
+      lines.push(`备注：${profile.remark}`)
+    if (profile.nickname)
+      lines.push(`昵称：${profile.nickname}`)
+
+    const account = this.cleanName(qqUserId)
+    if (account)
+      lines.push(`账号：${account}`)
+
+    return this.finalizeDescription(lines)
+  }
+
+  /**
+   * 群简介复用 Q2TG 的标签（群名称 / 群号 / N 名成员），成员数取不到就省略该行。
+   */
+  private buildGroupDescription(qqGroupId: string, profile: GroupProfile): string {
+    const lines: string[] = []
+    if (profile.name)
+      lines.push(`群名称：${profile.name}`)
+
+    const groupId = this.cleanName(qqGroupId)
+    if (groupId)
+      lines.push(`群号：${groupId}`)
+
+    if (typeof profile.memberCount === 'number' && profile.memberCount > 0)
+      lines.push(`${profile.memberCount} 名成员`)
+
+    return this.finalizeDescription(lines)
+  }
+
+  private finalizeDescription(lines: string[]): string {
+    const text = lines.map(line => line.trim()).filter(Boolean).join('\n').trim()
+    if (!text)
+      return EMPTY_DESCRIPTION_FALLBACK
+    return text.length > TG_DESCRIPTION_MAX_LENGTH
+      ? text.slice(0, TG_DESCRIPTION_MAX_LENGTH).trim()
+      : text
+  }
+
+  private async resolveFriendProfile(userId: string, fallbackName?: string): Promise<FriendProfile> {
+    let nickname: string | undefined
+    let remark: string | undefined
+
     try {
       const info = await this.qqClient.getFriendInfo(userId)
-      const name = this.cleanName(info?.name)
-      if (name)
-        return name
+      nickname = this.cleanName(info?.name) || undefined
+      // 有的 QQ 适配器会在 getFriendInfo 里带 remark；带了就直接用。
+      remark = this.cleanName((info as any)?.remark) || undefined
     }
     catch (error) {
       logger.debug({ error, userId }, 'Failed to resolve QQ friend name')
     }
 
-    return this.cleanName(fallbackName) || userId
+    if (!nickname)
+      nickname = this.cleanName(fallbackName) || undefined
+    if (!remark)
+      remark = await this.resolveFriendRemark(userId)
+
+    return {
+      displayName: nickname || userId,
+      nickname,
+      remark,
+    }
   }
 
-  private async resolveGroupName(groupId: string, fallbackName?: string): Promise<string> {
+  /**
+   * QQ 备注（好友列表里的 remark）是 Q2TG 简介的第一行。NapGram 的
+   * `getFriendInfo()` → `Sender { id, name }` 丢掉了 remark，所以这里回退到
+   * 好友列表原始条目（`{ user_id, nickname, remark }`）；都拿不到就返回 undefined，
+   * 由 `buildFriendDescription` 省略该行。
+   */
+  private async resolveFriendRemark(userId: string): Promise<string | undefined> {
+    try {
+      const entries = await this.getRawFriendList()
+      const target = entries.find((entry: any) => {
+        const id = entry?.user_id ?? entry?.userId ?? entry?.id
+        return id !== undefined && id !== null && String(id) === String(userId)
+      })
+      return this.cleanName(target?.remark) || undefined
+    }
+    catch (error) {
+      logger.debug({ error, userId }, 'Failed to resolve QQ friend remark')
+      return undefined
+    }
+  }
+
+  private async getRawFriendList(): Promise<any[]> {
+    const client = this.qqClient as any
+    // NapCatAdapter 里 `client` 是 NapLink 原始客户端，条目带 remark；
+    // 适配器的 getFriendList() 已经映射成 { id, name }，只作兜底。
+    if (typeof client?.client?.getFriendList === 'function') {
+      const list = await client.client.getFriendList()
+      return Array.isArray(list) ? list : []
+    }
+    if (typeof client?.getFriendList === 'function') {
+      const list = await client.getFriendList()
+      return Array.isArray(list) ? list : []
+    }
+    return []
+  }
+
+  private async resolveGroupProfile(groupId: string, fallbackName?: string): Promise<GroupProfile> {
+    let name: string | undefined
+
     try {
       const info = await this.qqClient.getGroupInfo(groupId)
-      const name = this.cleanName(info?.name)
-      if (name)
-        return name
+      name = this.cleanName(info?.name) || undefined
     }
     catch (error) {
       logger.debug({ error, groupId }, 'Failed to resolve QQ group name')
     }
 
-    return this.cleanName(fallbackName) || groupId
+    if (!name)
+      name = this.cleanName(fallbackName) || undefined
+
+    const memberCount = await this.resolveGroupMemberCount(groupId)
+
+    return {
+      displayName: name || groupId,
+      name,
+      memberCount,
+    }
+  }
+
+  /**
+   * 成员数只能从 `get_group_info_ex` 拿到（`getGroupInfo()` 只返回 id/name）。
+   * 该 API 在 `IQQClient` 上是可选的，缺失或失败时返回 undefined。
+   */
+  private async resolveGroupMemberCount(groupId: string): Promise<number | undefined> {
+    const client = this.qqClient as any
+    if (typeof client?.getGroupInfoEx !== 'function')
+      return undefined
+
+    try {
+      const info = await client.getGroupInfoEx(groupId)
+      const raw = info?.member_count ?? info?.memberCount ?? info?.data?.member_count
+      const count = Number(raw)
+      return Number.isFinite(count) && count > 0 ? Math.trunc(count) : undefined
+    }
+    catch (error) {
+      logger.debug({ error, groupId }, 'Failed to resolve QQ group member count')
+      return undefined
+    }
   }
 
   private cleanName(value: unknown): string {

@@ -6,6 +6,16 @@ import { getLogger } from '../../../capabilities/logging.js'
 
 const logger = getLogger('PersonalSyncService')
 
+/**
+ * 运行期注册表：`PersonalPairProvisioner` 建群成功后可以立刻触发这一对的同步，
+ * 不必等下一次整点。注册在构造函数里完成，转发特性无需额外接线。
+ */
+const personalSyncServices = new WeakMap<Instance, PersonalSyncService>()
+
+export function getPersonalSyncService(instance: Instance): PersonalSyncService | undefined {
+  return personalSyncServices.get(instance)
+}
+
 function buildQqGroupAvatarUrl(groupId: string, size: 40 | 100 | 140 | 640 = 640) {
   const gid = String(groupId || '').trim()
   return `https://p.qlogo.cn/gh/${gid}/${gid}/${size}/`
@@ -33,7 +43,9 @@ export class PersonalSyncService {
     private readonly instance: Instance,
     private readonly forwardMap: ForwardMap,
     private readonly qqClient: IQQClient,
-  ) {}
+  ) {
+    personalSyncServices.set(instance, this)
+  }
 
   public start(intervalMs = 60 * 60 * 1000) {
     if (this.timer || this.initialTimer)
@@ -68,8 +80,8 @@ export class PersonalSyncService {
       return
 
     logger.debug('Starting personal mode synchronization...')
-    const all = typeof (this.forwardMap as any).getAll === 'function' ? (this.forwardMap as any).getAll() : []
-    if (!Array.isArray(all))
+    const all = this.listPairs()
+    if (!all.length)
       return
 
     for (const pair of all) {
@@ -88,6 +100,32 @@ export class PersonalSyncService {
       }
     }
     logger.debug('Personal mode synchronization completed')
+  }
+
+  private listPairs(): TypedForwardPair[] {
+    const all = typeof (this.forwardMap as any).getAll === 'function' ? (this.forwardMap as any).getAll() : []
+    return Array.isArray(all) ? all as TypedForwardPair[] : []
+  }
+
+  /**
+   * 同步单个配对（标题 + 头像）。供 `PersonalPairProvisioner` 在建群后按需触发，
+   * 避免运行期新建的配对要等到下一次整点轮询。
+   * @returns 是否真的同步了这一对（找不到 / 非本实例 / 个人模式未就绪时返回 false）
+   */
+  public async syncPairById(pairId: number | bigint): Promise<boolean> {
+    if (this.instance.workMode !== 'personal')
+      return false
+
+    const userBot = this.instance.tgUserBot
+    if (!userBot || !userBot.isOnline)
+      return false
+
+    const pair = this.listPairs().find(candidate => String(candidate.id) === String(pairId))
+    if (!pair || pair.instanceId !== this.instance.id)
+      return false
+
+    await this.syncPair(pair)
+    return true
   }
 
   private async syncPair(pair: TypedForwardPair) {
