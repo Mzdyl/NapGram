@@ -216,6 +216,97 @@ describe('telegramSender', () => {
     expect(qqClient.getForwardMsg).toHaveBeenCalledTimes(1)
   })
 
+  it('attaches a real mtcute inline url button to the brief', async () => {
+    // 用户实测：只有 `[转发消息xN]`、没有按钮、没有简报。
+    // 根因是按钮写成 `{ text, url }`——mtcute 0.32 的 inline 按钮是判别联合，
+    // 缺 `type` 会落到 `_toInlineButton()` 的 default 分支直接抛，整条 sendMessage 失败。
+    const sender = new TelegramSender(mockInstance)
+    const content: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-btn',
+        messages: [
+          { sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] },
+          { sender: { id: '2', name: '李四' }, content: [{ type: 'text', data: { text: '我带相机' } }] },
+          { sender: { id: '3', name: '王五' }, content: [{ type: 'image', data: {} }] },
+        ],
+      },
+    }
+
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    const [text, params] = mockChat.sendMessage.mock.calls[0]
+    expect(text).toBe('转发的消息记录\n张三: 明天几点集合\n李四: 我带相机\n王五: [图片]\n共 3 条')
+    const button = params.replyMarkup.buttons[0][0]
+    expect(button.type).toBe('url')
+    expect(button.text).toBe('查看合并转发')
+    expect(button.url).toBe('http://napgram-dev:8080/chatRecord?tgWebAppStartParam=1&uuid=1')
+  })
+
+  it('keeps the brief when the inline button send throws', async () => {
+    const sender = new TelegramSender(mockInstance)
+    // 第一跳带 markup → 抛；第二跳去按钮 → 成功
+    mockChat.sendMessage.mockRejectedValueOnce(new Error('MT_BUTTON_INVALID'))
+
+    const content: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-retry',
+        messages: [{ sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] }],
+      },
+    }
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    // 第二次调用（无 replyMarkup）必须是简报，而不是 `[转发消息x1]`
+    const [text, params] = mockChat.sendMessage.mock.calls[1]
+    expect(text).toBe('转发的消息记录\n张三: 明天几点集合\n共 1 条')
+    expect(params.replyMarkup).toBeUndefined()
+  })
+
+  it('keeps the brief when writing the web entry row fails', async () => {
+    // 主键默认值/外键有毛病时 db.insert 会抛：正文不能跟着一起没
+    ;(db.insert as any).mockImplementationOnce(() => ({
+      values: mock(() => ({
+        returning: mock().mockRejectedValue(new Error('null value in column "id"')),
+      })),
+    }))
+
+    const sender = new TelegramSender(mockInstance)
+    const content: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-nodb',
+        messages: [{ sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] }],
+      },
+    }
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    const [text, params] = mockChat.sendMessage.mock.calls[0]
+    expect(text).toBe('转发的消息记录\n张三: 明天几点集合\n共 1 条')
+    // 没有 uuid 就没有按钮，但正文照发
+    expect(params.replyMarkup).toBeUndefined()
+  })
+
+  it('keeps the brief when insert returning() yields no row', async () => {
+    ;(db.insert as any).mockImplementationOnce(() => ({
+      values: mock(() => ({
+        returning: mock().mockResolvedValue([]),
+      })),
+    }))
+
+    const sender = new TelegramSender(mockInstance)
+    const content: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-empty-row',
+        messages: [{ sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] }],
+      },
+    }
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('转发的消息记录')
+  })
+
   it('degrades to [转发消息] when get_forward_msg rejects', async () => {
     const qqClient = { getForwardMsg: mock().mockRejectedValue(new Error('get_forward_msg failed')) }
     const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
@@ -330,7 +421,7 @@ describe('telegramSender', () => {
     }
   })
 
-  it('sendToTelegram falls back when forward create fails', async () => {
+  it('sendToTelegram keeps the brief when the web entry row cannot be created', async () => {
     const sender = new TelegramSender(mockInstance)
     ;(db.insert as any).mockReturnValue({
       values: mock(() => ({
@@ -342,7 +433,10 @@ describe('telegramSender', () => {
       content: [{ type: 'forward', data: { id: 'f1', messages: ['m1'] } }],
     }
     await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息x1]', expect.any(Object))
+    // 以前 insert 一失败就退回 `[转发消息x1]`：正文（简报）连同按钮一起没了。
+    // 现在插入只是给按钮换 uuid，失败就不带按钮，简报照发。
+    expect(String(mockChat.sendMessage.mock.calls[0][0])).toBe('转发的消息记录\n未知用户: m1\n共 1 条')
+    expect(mockChat.sendMessage.mock.calls[0][1].replyMarkup).toBeUndefined()
   })
 
   it('sendToTelegram sends rich header for audio message', async () => {

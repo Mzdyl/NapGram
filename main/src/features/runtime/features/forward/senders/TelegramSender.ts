@@ -957,7 +957,7 @@ export class TelegramSender {
 
     // 正文先定死：简报（或占位）跟 db / 按钮无关，任何一步挂了都不能把它带走。
     const forwardText = formatForwardBrief(forwardMessages) ?? FORWARD_PLACEHOLDER_TEXT
-    const messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
+    let messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
     const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
 
     // 「查看合并转发」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。
@@ -967,8 +967,10 @@ export class TelegramSender {
       ? `${baseUrl}/chatRecord?tgWebAppStartParam=${webEntryId}&uuid=${webEntryId}`
       : ''
 
-    if (!baseUrl)
+    if (!baseUrl) {
       this.logger.warn('[Forward] WEB_ENDPOINT is not set, sending the brief without the "查看合并转发" button.')
+      messageText += '\n(未配置 WEB_ENDPOINT，无法生成查看按钮)'
+    }
 
     // mtcute 0.32 的 inline 按钮是**判别联合**：必须写 `type: 'url'`。
     // 只写 `{ text, url }` 会落到 `_toInlineButton()` 的 default 分支，
