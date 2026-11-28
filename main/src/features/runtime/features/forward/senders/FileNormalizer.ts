@@ -56,9 +56,14 @@ export class FileNormalizer {
         if (!data)
           return undefined
       }
-      else if (/^https?:\/\//.test(src) && this.media) {
+      else if (/^https?:\/\//.test(src)) {
         try {
-          data = await this.media.downloadMedia(src)
+          // MediaFeature is injected as a snapshot when the forward feature is
+          // built; depending on plugin load order it can be missing, which used
+          // to make every remote image fail with "Image source not available".
+          data = this.media
+            ? await this.media.downloadMedia(src)
+            : new Uint8Array(await (await fetch(src)).arrayBuffer())
         }
         catch (err) {
           this.logger.warn(err, 'Failed to download media from url:')
