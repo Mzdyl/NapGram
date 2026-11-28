@@ -223,6 +223,7 @@ export class ForwardMediaPreparer {
       }
 
       let gifBytes: Uint8Array
+      let gifPath: string | undefined
       if (sourceMime === 'image/gif') {
         // 已经是 gif 字节，没必要再过一遍 ffmpeg
         this.logger.debug('[gif] source is already image/gif, skipping ffmpeg')
@@ -232,7 +233,7 @@ export class ForwardMediaPreparer {
         // key 用 tg 的稳定 id → 同一条动图重复转发只转码一次；
         // 拿不到就退化成一次性 key（每次重转，但结果不会错）。
         const cacheKey = `tg-gif-${raw?.fileId ?? raw?.uniqueFileId ?? raw?.file?.id ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
-        const gifPath = await convert.video2gif(
+        gifPath = await convert.video2gif(
           cacheKey,
           async () => sourceBuffer as Uint8Array,
           sourceMime === 'video/webm',
@@ -243,7 +244,12 @@ export class ForwardMediaPreparer {
         this.logger.debug(`[gif] video2gif produced ${gifBytes.length} bytes at ${gifPath}`)
       }
 
-      const gifFile = await this.ensureFilePath(gifBytes, '.gif')
+      // Prefer the file convert.video2gif already wrote into the shared NapCat
+      // temp volume: NapCat infers the picture type from the file extension, and
+      // a downloaded URL loses the ".gif" suffix, so QQ falls back to a still
+      // JPEG. Publishing a URL is only the fallback.
+      const sharedGif = typeof gifPath === 'string' && gifPath.endsWith('.gif') ? gifPath : undefined
+      const gifFile = sharedGif ?? await this.ensureFilePath(gifBytes, '.gif')
       if (!gifFile)
         throw new Error('failed to publish converted gif')
 
