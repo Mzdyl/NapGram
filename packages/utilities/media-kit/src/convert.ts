@@ -38,6 +38,10 @@ const TELEGRAM_STICKER_MAX_BYTES = 512 * 1024
 // 体积超标时逐级降质量重编码，仍超标才抛错交给调用方降级
 const TELEGRAM_STICKER_WEBP_QUALITIES = [95, 85, 75, 60, 45, 30] as const
 
+// QQ is fine with a 320px, 12 fps animation and the upload finishes in a second;
+// anything bigger is what makes a forwarded gif feel like it "arrives later".
+const GIF_MAX_FILTER = 'fps=12,scale=min(320\\,iw):-2:flags=lanczos'
+
 /**
  * 判断图片源是不是「多帧/动图」。动图不能当 TG 静态贴纸用：
  * 动画贴纸只认 TGS（gzip 的 Lottie JSON），webp 动图 / gif / webm 都塞不进去。
@@ -109,7 +113,10 @@ const convert = {
         cachedConvert(`${key}.gif`, async (convertedPath) => {
             const t = await temp.createTempFile()
             await runtimeFileIO.write(t.path, await webmData())
-            await convertWithFfmpeg(t.path, convertedPath, 'gif', webm ? 'libvpx-vp9' : undefined)
+            // Cap the resolution and frame rate before building the palette:
+            // a full-size, full-fps gif easily reaches 8 MB, and QQ then needs
+            // far longer to upload it than the conversion itself saved.
+            await convertWithFfmpeg(t.path, convertedPath, 'gif', webm ? 'libvpx-vp9' : undefined, GIF_MAX_FILTER)
             await t.cleanup()
         }),
     tgs2gif: (key: string, tgsData: () => Promise<Uint8Array | string>) =>
