@@ -75,6 +75,8 @@ mock.module('../../../../../shared/utils/index.js', () => ({
 const {
   PairLifecycleService,
   PAIR_INACTIVE_FLAG,
+  PAIR_DEGRADED_FLAG,
+  isPairDegraded,
   isPairInactive,
   isPermanentQqChatError,
   isPermanentTgChatError,
@@ -502,5 +504,75 @@ describe('isPairInactive', () => {
     expect(isPairInactive({ flags: PAIR_INACTIVE_FLAG | 3 })).toBe(true)
     expect(isPairInactive(null)).toBe(false)
     expect(isPairInactive(undefined)).toBe(false)
+  })
+})
+
+describe('PairLifecycleService — degraded pairs', () => {
+  function createService() {
+    return new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+  }
+
+  it('writes PAIR_DEGRADED_FLAG without switching forwarding off', async () => {
+    const service = createService()
+
+    const marked = await service.markPairDegraded(
+      { id: 11, flags: 0, tgChatId: BigInt(-1002002), qqRoomId: BigInt(30003) },
+      'CHANNEL_PRIVATE',
+      'CHANNEL_PRIVATE: the channel is private',
+    )
+
+    expect(marked).toBe(true)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+    const values = dbMocks.executed[0].values as number[]
+    expect(values[0] & PAIR_DEGRADED_FLAG).toBe(PAIR_DEGRADED_FLAG)
+    // degraded 只是标记：不能顺手把两个方向关掉（那是 PAIR_INACTIVE_FLAG 的职责）
+    expect(values[0] & 1).toBe(0)
+    expect(values[0] & 2).toBe(0)
+    expect(values[0] & PAIR_INACTIVE_FLAG).toBe(0)
+    // 一次事件一条告警
+    expect(loggerMocks.warn).toHaveBeenCalledTimes(1)
+    expect(String(loggerMocks.warn.mock.calls[0][1])).toContain('degraded')
+    expect(loggerMocks.warn.mock.calls[0][0]).toMatchObject({ pairId: 11, cause: 'CHANNEL_PRIVATE' })
+  })
+
+  it('stays quiet when the flag is already set (SQL guard makes the write a no-op)', async () => {
+    dbMocks.affected = 0
+    const service = createService()
+
+    const marked = await service.markPairDegraded({ id: 11, flags: PAIR_DEGRADED_FLAG }, 'USER_BANNED')
+
+    expect(marked).toBe(false)
+    expect(loggerMocks.warn).not.toHaveBeenCalled()
+  })
+
+  it('keeps the reason on the in-memory pair record', async () => {
+    const service = createService()
+    const pair: any = { id: 11, flags: 0, qqRoomId: BigInt(30003) }
+
+    await service.markPairDegraded(pair, 'USER_BANNED', 'USER_BANNED_IN_CHANNEL: banned')
+    pair.flags = PAIR_DEGRADED_FLAG // 模拟库里那次 UPDATE 落盘
+
+    expect(pair.degradedCause).toBe('USER_BANNED')
+    expect(pair.degradedDetail).toContain('USER_BANNED_IN_CHANNEL')
+    expect(typeof pair.degradedAt).toBe('number')
+    expect(isPairDegraded(pair)).toBe(true)
+  })
+
+  it('ignores an unusable pair id instead of touching the database', async () => {
+    const service = createService()
+
+    expect(await service.markPairDegraded({ id: 0 }, 'PEER_ID_INVALID')).toBe(false)
+    expect(await service.markPairDegraded({}, 'CHAT_WRITE_FORBIDDEN')).toBe(false)
+    expect(dbMocks.executed).toHaveLength(0)
+  })
+})
+
+describe('isPairDegraded', () => {
+  it('reads the degraded bit', () => {
+    expect(isPairDegraded({ flags: 0 })).toBe(false)
+    expect(isPairDegraded({ flags: PAIR_INACTIVE_FLAG })).toBe(false)
+    expect(isPairDegraded({ flags: PAIR_DEGRADED_FLAG })).toBe(true)
+    expect(isPairDegraded({ flags: PAIR_DEGRADED_FLAG | PAIR_INACTIVE_FLAG })).toBe(true)
+    expect(isPairDegraded(null)).toBe(false)
   })
 })

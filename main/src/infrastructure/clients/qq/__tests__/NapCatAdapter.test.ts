@@ -482,10 +482,22 @@ describe('napCatAdapter', () => {
       adapter.on('group.decrease', onGroupDecrease)
 
       triggerClientEvent('notice.group_increase', { group_id: 10, user_id: 11 })
+      // 没有 sub_type/operator_id 时不追加第三参数，调用形状与旧版一致
       expect(onGroupIncrease).toHaveBeenCalledWith('10', { id: '11', name: '' })
 
       triggerClientEvent('notice.group_decrease', { group_id: 10, user_id: 12 })
       expect(onGroupDecrease).toHaveBeenCalledWith('10', '12')
+
+      // NapCat 正常上报时带 sub_type/operator_id：退群/被踢、主动/被邀请由第三参数区分
+      triggerClientEvent('notice.group_increase', { group_id: 10, user_id: 13, sub_type: 'invite', operator_id: 99 })
+      expect(onGroupIncrease).toHaveBeenLastCalledWith(
+        '10',
+        { id: '13', name: '' },
+        { subType: 'invite', operatorId: '99' },
+      )
+
+      triggerClientEvent('notice.group_decrease', { group_id: 10, user_id: 14, sub_type: 'kick', operator_id: 99 })
+      expect(onGroupDecrease).toHaveBeenLastCalledWith('10', '14', { subType: 'kick', operatorId: '99' })
     })
 
     it('should handle friend add', () => {

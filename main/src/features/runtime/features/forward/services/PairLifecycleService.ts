@@ -18,6 +18,33 @@ const logger = getLogger('PairLifecycle')
  */
 export const PAIR_INACTIVE_FLAG = 1 << 21
 
+/**
+ * Bit stored in `ForwardPair.flags` that marks a pair whose **sends** keep failing
+ * with a non-retryable error (`CHANNEL_PRIVATE`, `CHAT_WRITE_FORBIDDEN`,
+ * `USER_BANNED`, `PEER_ID_INVALID`).
+ *
+ * Unlike {@link PAIR_INACTIVE_FLAG} it does **not** switch forwarding off: the pair
+ * starts working again the moment the rights come back. The bit is a durable
+ * "this binding is broken, someone has to look at it" marker; the concrete reason
+ * lives on the in-memory pair record (`degradedCause` / `degradedDetail`) and in
+ * the one-time warn log, because the table has no text column for it.
+ *
+ * Bit choice: `flags.ts` ends at `DISABLE_ERROR_NOTIFY` (1 << 20) and
+ * `PAIR_INACTIVE_FLAG` already took 1 << 21, so 1 << 22 is the next free one.
+ */
+export const PAIR_DEGRADED_FLAG = 1 << 22
+
+/**
+ * Errors that mean "sending to this pair will never succeed by retrying".
+ * Kept as a literal union so the TG->QQ handler can type its own list against it
+ * with `import type` (no runtime dependency on this service from the handler).
+ */
+export type PairDegradedCause
+  = | 'CHANNEL_PRIVATE'
+    | 'CHAT_WRITE_FORBIDDEN'
+    | 'USER_BANNED'
+    | 'PEER_ID_INVALID'
+
 /** Default extra bits written together with the inactive marker. */
 const DEFAULT_MARK_FLAGS = flags.DISABLE_FORWARD | flags.DISABLE_TG2Q
 
@@ -33,6 +60,14 @@ export type PairUnavailableCause =
   | 'qq-send-failed'
 
 export type PairCleanupSide = 'tg' | 'qq'
+
+/** Minimal pair shape {@link PairLifecycleService.markPairDegraded} needs. */
+export interface PairDegradedTarget {
+  id?: number
+  flags?: number | null
+  tgChatId?: bigint | number | string
+  qqRoomId?: bigint | number | string
+}
 
 export interface PairCleanupResult {
   pairId: number
@@ -140,6 +175,17 @@ export function isPairInactive(pair: { flags?: number | null } | null | undefine
   if (!pair)
     return false
   return (Number(pair.flags ?? 0) & PAIR_INACTIVE_FLAG) !== 0
+}
+
+/**
+ * True when the pair already carries the degraded marker.
+ * In-memory records written by {@link PairLifecycleService.markPairDegraded} also
+ * expose the reason (`degradedCause`), so callers can show it without a DB read.
+ */
+export function isPairDegraded(pair: { flags?: number | null } | null | undefined): boolean {
+  if (!pair)
+    return false
+  return (Number(pair.flags ?? 0) & PAIR_DEGRADED_FLAG) !== 0
 }
 
 /** True when the error means the target chat is permanently gone. */
@@ -284,6 +330,70 @@ export class PairLifecycleService {
       return
     void this.handleQqChatUnavailable(id, this.instance.id, 'qq-send-failed')
       .catch(err => logger.warn({ err, qqRoomId: id.toString() }, '[PairLifecycle] QQ error-driven cleanup failed'))
+  }
+
+  // ------------------------------------------------------- degraded pairs
+
+  /**
+   * 发送侧「重试也不会好」的失败（`CHANNEL_PRIVATE` 那类）：`flags |= PAIR_DEGRADED_FLAG`，
+   * 但**不**关闭转发 —— 权限恢复后立刻又能发，和 `handleTgChatUnavailable` 的停用不是一回事。
+   *
+   * 返回值只在第一次（库里该位还是 0）为 true：调用方拿它决定要不要喊人，50 条
+   * `CHANNEL_PRIVATE` 因此只会产出一条告警 + 一条用户可见提示。
+   * 失败原因写进内存里的配对记录（`degradedCause` / `degradedDetail` / `degradedAt`）——
+   * `ForwardPair` 表没有存原因的文字列，flags 才是持久化的那一份。
+   */
+  async markPairDegraded(
+    pair: PairDegradedTarget | number,
+    cause: PairDegradedCause | string,
+    detail?: string,
+  ): Promise<boolean> {
+    const pairId = Number(typeof pair === 'number' ? pair : pair?.id)
+    if (!Number.isFinite(pairId) || pairId <= 0) {
+      logger.debug({ cause }, '[PairLifecycle] skip degraded mark: unusable pair id')
+      return false
+    }
+
+    if (pair && typeof pair === 'object') {
+      const target = pair as Record<string, unknown>
+      target.degradedCause = cause
+      target.degradedAt = Date.now()
+      if (detail)
+        target.degradedDetail = detail
+    }
+
+    let marked = false
+    try {
+      // `flags & PAIR_DEGRADED_FLAG = 0` 让写入本身成为幂等闸门：重复事件更新 0 行。
+      const result = await db.execute(sql`
+        UPDATE "ForwardPair"
+        SET "flags" = ("flags" | ${PAIR_DEGRADED_FLAG}::int)
+        WHERE "id" = ${pairId}
+          AND (COALESCE("flags", 0) & ${PAIR_DEGRADED_FLAG}::int) = 0
+        RETURNING "id"
+      `)
+      marked = affectedRows(result).length > 0
+    }
+    catch (error) {
+      logger.warn({ error, pairId, cause }, '[PairLifecycle] failed to mark pair degraded')
+      return false
+    }
+
+    if (marked) {
+      logger.warn(
+        {
+          pairId,
+          cause,
+          detail,
+          tgChatId: (pair as PairDegradedTarget)?.tgChatId?.toString?.(),
+          qqRoomId: (pair as PairDegradedTarget)?.qqRoomId?.toString?.(),
+          flag: PAIR_DEGRADED_FLAG,
+        },
+        `[PairLifecycle] pair ${pairId} marked degraded (${cause}); retrying will not help, rebind or restore permissions`,
+      )
+    }
+
+    return marked
   }
 
   // ------------------------------------------------------------- subscription

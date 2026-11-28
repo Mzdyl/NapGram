@@ -16,7 +16,7 @@ import { hasConfiguredWorkMode } from '../../work-mode-gate.js'
 import { ThreadIdExtractor } from '../commands/services/ThreadIdExtractor.js'
 import { findPairByQQWithChatType, findPairByTGWithChatType } from '../commands/utils/ForwardPairChatType.js'
 import { MediaGroupHandler } from './handlers/MediaGroupHandler.js'
-import { TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
+import { classifySendFailure, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
 import { ForwardMediaPreparer } from './senders/MediaPreparer.js'
 import { TelegramSender } from './senders/TelegramSender.js'
 import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
@@ -42,6 +42,8 @@ const NO_PAIR_HINT_WINDOW_MS = 5 * 60 * 1000
 const NO_PAIR_HINT_MAX_ENTRIES = 200
 /** 回执发不出去时退化成 reaction，图省事也不吵人。 */
 const NO_PAIR_REACTION_EMOJI = '❌'
+/** QQ→TG 发送失败的 QQ 侧回执窗口：TG 侧整段不可用时，5 分钟只提示一次。 */
+const TG_SEND_FAIL_HINT_WINDOW_MS = 5 * 60 * 1000
 
 interface TelegramSendQueueState {
   chain: Promise<void>
@@ -69,6 +71,10 @@ export class ForwardFeature {
   private tgNoPairDrops = 0
   /** chatId → 上次提示时间（5 分钟窗口）。 */
   private readonly noPairHintedAt = new Map<string, number>()
+  /** QQ→TG 发送失败时已经提示过的 pair（避免 TG 侧挂掉时被整段消息刷屏）。 */
+  private readonly tgSendFailureHintedAt = new Map<string, number>()
+  /** QQ→TG 已经 warn 过的「pair + 错误码」组合。 */
+  private readonly warnedTgSendFailures = new Set<string>()
   private telegramSendQueue: TelegramSendQueueState = {
     chain: Promise.resolve(),
     nextAvailableAt: 0,
@@ -267,6 +273,76 @@ export class ForwardFeature {
     }
 
     logger.warn({ chatId: chatKey, msgId: String(tgMsg.id) }, '[Forward][TG->QQ] could not tell the sender that no QQ pair exists')
+  }
+
+  /**
+   * QQ→TG 方向「消息没发出去」的出口。
+   *
+   * `TelegramSender` 只负责媒体降级（自己的 `logger.warn`），配对本身和 QQ 侧用户
+   * 都不知道发生了什么：CHANNEL_PRIVATE 之类的错误码一到，配对就一直往死目标发。
+   * 这里补上另一半：不可重试码 → `markPairDegraded` 落 flags（每 pair 只落一次、
+   * 由 DB 条件保证），并回一条 QQ 文本；同一 pair 5 分钟内只回执一次。
+   */
+  private async notifyTgSendFailure(pair: ForwardPairRecord, error: unknown): Promise<void> {
+    const cause = classifySendFailure(error)
+    const errorText = typeof error === 'string'
+      ? error
+      : String((error as any)?.message ?? (error as any)?.error ?? error ?? '')
+    const pairKey = String(pair?.id ?? pair?.qqRoomId ?? 'unknown')
+
+    let degraded = false
+    if (cause && this.pairLifecycle) {
+      try {
+        degraded = await this.pairLifecycle.markPairDegraded(pair, cause, errorText || undefined)
+      }
+      catch (e) {
+        logger.warn({ pairId: pair?.id, cause, error: e }, '[Forward][QQ->TG] markPairDegraded failed (ignored)')
+      }
+    }
+
+    // 同一个 pair + 同一个不可重试码只喊一次：50 条 CHANNEL_PRIVATE 不该变 50 条日志。
+    const warnKey = `${pairKey}:${cause ?? 'transient'}`
+    const firstWarn = !this.warnedTgSendFailures.has(warnKey)
+    if (firstWarn) {
+      this.warnedTgSendFailures.add(warnKey)
+      logger.warn(
+        {
+          pairId: pair?.id,
+          qqRoomId: pair?.qqRoomId?.toString?.() ?? pair?.qqRoomId,
+          tgChatId: pair?.tgChatId?.toString?.() ?? pair?.tgChatId,
+          cause: cause ?? undefined,
+          retryable: !cause,
+          degraded,
+          error: errorText || undefined,
+        },
+        `[Forward][QQ->TG] 发送到 Telegram 失败${cause ? `（${cause}，重发不会成功）` : '，将按可重试处理'}`,
+      )
+    }
+
+    const now = Date.now()
+    const last = this.tgSendFailureHintedAt.get(pairKey)
+    if (last !== undefined && now - last < TG_SEND_FAIL_HINT_WINDOW_MS)
+      return
+
+    const text = `❌ 消息发送到 Telegram 失败${cause ? `（${cause}）` : ''}`
+      + `${degraded ? '，配对已标记降级' : ''}，请检查 TG 侧权限或重新绑定`
+    try {
+      await this.qqClient.sendMessage(String(pair.qqRoomId), {
+        id: `tg-send-failure-${now}`,
+        platform: 'qq',
+        sender: { id: String(this.qqClient.uin), name: this.qqClient.nickname, isBot: true },
+        chat: {
+          id: String(pair.qqRoomId),
+          type: pair.qqChatType === 'private' ? 'private' : pair.qqChatType === 'channel' ? 'channel' : 'group',
+        },
+        content: [{ type: 'text', data: { text } }],
+        timestamp: now,
+      } as any)
+      this.tgSendFailureHintedAt.set(pairKey, now)
+    }
+    catch (e) {
+      logger.warn({ error: e, pairId: pair?.id }, '[Forward][QQ->TG] failed to send the QQ-side failure receipt')
+    }
   }
 
   constructor(

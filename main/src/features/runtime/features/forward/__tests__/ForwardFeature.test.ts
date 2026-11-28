@@ -137,6 +137,14 @@ mock.module('../handlers/TelegramMessageHandler.js', () => ({
       telegramMessageHandlerMocks.instances.push(this)
     }
   },
+  // ForwardFeature 用同一个分类器处理 QQ→TG 的发送失败；mock 必须镜像真实导出，
+  // 否则模块链接阶段就会报 "Export named 'classifySendFailure' not found"。
+  NON_RETRYABLE_SEND_ERRORS: ['CHANNEL_PRIVATE', 'CHAT_WRITE_FORBIDDEN', 'USER_BANNED', 'PEER_ID_INVALID'],
+  classifySendFailure: (error: any) => {
+    const text = String(error?.message ?? error ?? '').toUpperCase()
+    return ['CHANNEL_PRIVATE', 'CHAT_WRITE_FORBIDDEN', 'USER_BANNED', 'PEER_ID_INVALID']
+      .find(code => text.includes(code)) ?? null
+  },
 }))
 
 mock.module('../senders/MediaPreparer.js', () => ({
@@ -649,6 +657,39 @@ describe('forwardFeature', () => {
         expect(call.platform).toBe('qq')
         expect(call.eventId).toBe('qq:plugin-1')
       })
+    })
+
+    /* ---- QQ→TG 发送失败（CHANNEL_PRIVATE 就是从这条路径冒出来的）---- */
+
+    it('marks the pair degraded and receipts the QQ side once for CHANNEL_PRIVATE', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient } = buildFeature()
+      ;(feature as any).telegramSender.sendToTelegram.mockRejectedValue(
+        new Error('CHANNEL_PRIVATE: the channel is private'),
+      )
+
+      qqClient.emit('message', createQqMessage({ id: 'tg-dead-1' }))
+      await waitFor(() => {
+        expect(performanceMonitorMocks.recordError).toHaveBeenCalled()
+      })
+      qqClient.emit('message', createQqMessage({ id: 'tg-dead-2' }))
+      await new Promise(resolve => setTimeout(resolve, 10))
+
+      // 1) 配对落了 flags 位（不可重试才落）
+      const statements = db.execute.mock.calls.map((call: any[]) => String(call[0]?.strings?.join('?') ?? ''))
+      expect(statements.some((sql: string) => sql.includes('UPDATE "ForwardPair"') && sql.includes('"flags"'))).toBe(true)
+      // 2) QQ 侧只收到一条回执（50 条 CHANNEL_PRIVATE 不该刷 50 条）
+      const receipts = qqClient.sendMessage.mock.calls
+        .map((call: any[]) => call[1]?.content?.[0]?.data?.text)
+        .filter((text: any) => typeof text === 'string' && text.includes('Telegram 失败'))
+      expect(receipts).toHaveLength(1)
+      expect(receipts[0]).toContain('CHANNEL_PRIVATE')
+      // 3) 告警带上了错误码与「不可重试」
+      expect(loggerMocks.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ cause: 'CHANNEL_PRIVATE', retryable: false }),
+        expect.stringContaining('CHANNEL_PRIVATE'),
+      )
     })
   })
 
