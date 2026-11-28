@@ -631,7 +631,7 @@ describe('telegramSender', () => {
     expect(result).toBeNull()
   })
 
-  it('collects text after media as the batch caption', async () => {
+  it('flushes the album and sends following text as its own message (no caption under media)', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
@@ -646,9 +646,10 @@ describe('telegramSender', () => {
       return Promise.resolve({ id: 7 }) as any
     })
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+    // 文本不再进 album caption（caption 天生在媒体下方），而是单发一条
     expect(calls).toHaveLength(1)
     expect(calls[0][1]).toEqual([msg.content[0]])
-    expect(calls[0][2]).toBe('caption text')
+    expect(calls[0][2]).toBe('')
     expect(calls[0][3]).toBe(undefined)
     expect(calls[0][4]).toEqual({})
     expect(calls[0][5]).toBe('')
@@ -656,6 +657,7 @@ describe('telegramSender', () => {
     expect(calls[0][7]).toBe(undefined)
     expect(calls[0][8]).toBe(msg.id)
     expect(typeof calls[0][9]).toBe('function')
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('caption text', expect.any(Object))
   })
 
   it('flushes pending text before audio, location and dice content', async () => {
@@ -725,6 +727,221 @@ describe('telegramSender', () => {
 
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
     expect(mockChat.client.sendMedia).toHaveBeenCalledWith(100, expect.objectContaining({ type: 'video' }), expect.any(Object))
+  })
+
+  describe('native stickers + header placement', () => {
+    const pngBytes = Uint8Array.from(atob(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    ), char => char.charCodeAt(0))
+    const gifBytes = new Uint8Array([
+      ...'GIF89a'.split('').map(c => c.charCodeAt(0)),
+      0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+      0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    ])
+
+    const ascii = (buf: Uint8Array, start: number, end: number) => new TextDecoder().decode(buf.subarray(start, end))
+
+    it('sends a QQ sticker as a native TG sticker with the nickname above it', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const order: string[] = []
+      mockChat.sendMessage.mockImplementation(async () => {
+        order.push('text')
+        return { id: 11 }
+      })
+      mockChat.client.sendMedia.mockImplementation(async () => {
+        order.push('media')
+        return { id: 12 }
+      })
+
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'sticker', data: { file: pngBytes, emoji: '😊' } }],
+      }
+
+      // flags=1 关掉富头，昵称以纯文本形式出现
+      await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
+
+      // 昵称在上、贴纸在下
+      expect(order).toEqual(['text', 'media'])
+      expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
+      expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('QQUser (q1)')
+
+      const [chatId, mediaInput, params] = mockChat.client.sendMedia.mock.calls[0]
+      expect(chatId).toBe(100)
+      expect(mediaInput.type).toBe('sticker')
+      expect(mediaInput.alt).toBe('😊')
+      expect(mediaInput.fileName).toMatch(/\.webp$/)
+      expect(mediaInput.file).toBeInstanceOf(Uint8Array)
+      expect(ascii(mediaInput.file, 0, 4)).toBe('RIFF')
+      expect(ascii(mediaInput.file, 8, 12)).toBe('WEBP')
+      // 昵称已单独发过，媒体不再挂 caption
+      expect(params.caption).toBeUndefined()
+    })
+
+    it('treats image sub_type stickers as native stickers too', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'image', data: { file: pngBytes, isSticker: true } }],
+      }
+
+      await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+      expect(mockChat.client.sendMedia).toHaveBeenCalledWith(100, expect.objectContaining({ type: 'sticker' }), expect.any(Object))
+    })
+
+    it('degrades to a photo and warns when sticker conversion fails', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const warnSpy = spyOn((sender as any).logger, 'warn')
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'sticker', data: { file: bytesFromUtf8('definitely not an image') } }],
+      }
+
+      await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+      expect(mockChat.client.sendMedia).toHaveBeenCalledTimes(1)
+      expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'photo' }))
+      expect(warnSpy).toHaveBeenCalled()
+    })
+
+    it('keeps animated stickers as animation instead of forcing a webp sticker', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'sticker', data: { file: gifBytes } }],
+      }
+
+      await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+      expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'animation' }))
+    })
+
+    it('retries as a photo when Telegram rejects the sticker', async () => {
+      const sender = new TelegramSender(mockInstance)
+      mockChat.client.sendMedia
+        .mockRejectedValueOnce(new Error('STICKER_INVALID'))
+        .mockResolvedValueOnce({ id: 77 })
+      const warnSpy = spyOn((sender as any).logger, 'warn')
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'sticker', data: { file: pngBytes } }],
+      }
+
+      await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+      expect(mockChat.client.sendMedia).toHaveBeenCalledTimes(2)
+      expect(mockChat.client.sendMedia.mock.calls[0][1].type).toBe('sticker')
+      expect(mockChat.client.sendMedia.mock.calls[1][1].type).toBe('photo')
+      expect(warnSpy).toHaveBeenCalled()
+    })
+
+    it('adds no nickname header at all in TG private chats', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const privateChat: any = {
+        id: 500,
+        type: 'user',
+        sendMessage: mock().mockResolvedValue({ id: 1 }),
+        client: { sendMedia: mock().mockResolvedValue({ id: 2 }) },
+      }
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: 'hi' } },
+          { type: 'image', data: { file: pngBytes } },
+        ],
+      }
+
+      await sender.sendToTelegram(privateChat, msg, {}, undefined, '10')
+
+      // 私聊：文本不带昵称头，媒体不带 caption
+      expect(privateChat.sendMessage).toHaveBeenCalledTimes(1)
+      expect(String(privateChat.sendMessage.mock.calls[0][0])).toBe('hi')
+      expect(privateChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
+    })
+
+    it('keeps header message and media in the same forum topic', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'image', data: { file: pngBytes } }],
+      }
+      const pair: any = { tgThreadId: '42' }
+
+      await sender.sendToTelegram(mockChat, msg, pair, undefined, '10')
+
+      expect(mockChat.sendMessage.mock.calls[0][1].replyTo).toBe(42)
+      expect(mockChat.client.sendMedia.mock.calls[0][2].replyTo).toBe(42)
+    })
+
+    it('sends a rich header card before the media (card never rides on media)', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const order: string[] = []
+      mockChat.sendMessage.mockImplementation(async () => {
+        order.push('text')
+        return { id: 21 }
+      })
+      mockChat.client.sendMedia.mockImplementation(async () => {
+        order.push('media')
+        return { id: 22 }
+      })
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'sticker', data: { file: pngBytes } }],
+      }
+      const pair: any = { apiKey: 'k', flags: 0 }
+
+      await sender.sendToTelegram(mockChat, msg, pair, undefined, '10')
+
+      expect(order).toEqual(['text', 'media'])
+      const [text, textParams] = mockChat.sendMessage.mock.calls[0]
+      expect(String(text)).toBe('发来一个表情')
+      expect(textParams.media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+      // 媒体本身不挂卡片也不挂 caption
+      expect(mockChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
+      expect(mockChat.client.sendMedia.mock.calls[0][2].media).toBeUndefined()
+    })
+
+    it('sends the album nickname once and keeps the album caption empty', async () => {
+      const sender = new TelegramSender(mockInstance)
+      const groupSpy = spyOn((sender as any).mediaSender, 'sendMediaGroup').mockResolvedValue({ id: 9 })
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'image', data: { file: pngBytes } },
+          { type: 'image', data: { file: pngBytes } },
+        ],
+      }
+
+      await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
+
+      expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
+      expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('QQUser (q1)')
+      // sendMediaGroup(chat, items, caption, ...) → 昵称不再走 caption，header 也传空
+      expect(groupSpy.mock.calls[0][2]).toBe('')
+      expect(groupSpy.mock.calls[0][5]).toBe('')
+    })
+
+    it('merges nickname and text into one message above the media', async () => {
+      const sender = new TelegramSender(mockInstance)
+      spyOn((sender as any).mediaSender, 'sendMediaGroup').mockResolvedValue({ id: 9 })
+      const msg: any = {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: 'hello there' } },
+          { type: 'image', data: { file: pngBytes } },
+        ],
+      }
+
+      await sender.sendToTelegram(mockChat, msg, { flags: 1 }, undefined, '10')
+
+      expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
+      const text = String(mockChat.sendMessage.mock.calls[0][0])
+      expect(text).toContain('QQUser (q1)')
+      expect(text).toContain('hello there')
+    })
   })
 
   it('sends video content through the media path', async () => {

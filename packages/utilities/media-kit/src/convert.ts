@@ -1,4 +1,4 @@
-import { Transformer, ResizeFit } from '@napi-rs/image'
+import { ResizeFilterType, ResizeFit, Transformer } from '@napi-rs/image'
 import { fileTypeFromBuffer } from 'file-type'
 import { runtimeFileIO } from './bun-file-io.js'
 import convertWithFfmpeg from './encoding/convertWithFfmpeg.js'
@@ -24,6 +24,71 @@ async function cachedConvert(key: string, convert: (outputPath: string) => Promi
         await convert(convertedPath)
     }
     return convertedPath
+}
+
+// ── Telegram 原生贴纸（static sticker）──────────────────────────────────────
+// TG 静态贴纸的硬约束（服务端校验，客户端不补）：
+//   1) 一边必须正好 512px，另一边 ≤512px；
+//   2) 体积 ≤512KB；
+//   3) mime / 扩展名必须是 image/webp。
+// mtcute 0.32.7 的 { type: 'sticker' } 会把 mime 覆写成 image/webp（isAnimated=true 时是
+// application/x-tgsticker），所以这里只需要产出「合规的 webp 字节」。
+const TELEGRAM_STICKER_SIDE = 512
+const TELEGRAM_STICKER_MAX_BYTES = 512 * 1024
+// 体积超标时逐级降质量重编码，仍超标才抛错交给调用方降级
+const TELEGRAM_STICKER_WEBP_QUALITIES = [95, 85, 75, 60, 45, 30] as const
+
+/**
+ * 判断图片源是不是「多帧/动图」。动图不能当 TG 静态贴纸用：
+ * 动画贴纸只认 TGS（gzip 的 Lottie JSON），webp 动图 / gif / webm 都塞不进去。
+ */
+export async function isAnimatedStickerSource(data: Uint8Array): Promise<boolean> {
+    let mime: string | undefined
+    try {
+        mime = (await fileTypeFromBuffer(data))?.mime
+    }
+    catch {
+        return false
+    }
+    if (!mime)
+        return false
+    if (mime === 'image/gif' || mime === 'image/apng')
+        return true
+    if (mime === 'image/webp') {
+        // RIFF(4) + size(4) + WEBP(4) = 12，VP8X chunk 紧接着出现；flags 字节在 offset 20，
+        // bit1(0x02) = 有动画帧。
+        return data.length >= 21 && ((data[20] ?? 0) & 0x02) === 0x02
+    }
+    return false
+}
+
+/** 把任意静态图（jpg/png/webp…）编码成 Telegram 静态贴纸规格的 webp */
+export async function toTelegramStickerWebp(source: Uint8Array | string): Promise<Uint8Array> {
+    const buffer = typeof source === 'string'
+        ? new Uint8Array(await runtimeFileIO.readBytes(source))
+        : new Uint8Array(source)
+    if (buffer.length === 0)
+        throw new Error('sticker: empty image source')
+
+    const image = new Transformer(buffer)
+    const meta = image.metadataSync()
+    if (!meta?.width || !meta?.height)
+        throw new Error('sticker: cannot read image dimensions')
+
+    // 长边拉到 512（TG 只要求「一边 512」，不要求方形），短边按比例且至少 1px
+    const longest = Math.max(meta.width, meta.height)
+    const scale = TELEGRAM_STICKER_SIDE / longest
+    const width = Math.max(1, Math.min(TELEGRAM_STICKER_SIDE, Math.round(meta.width * scale)))
+    const height = Math.max(1, Math.min(TELEGRAM_STICKER_SIDE, Math.round(meta.height * scale)))
+    image.resize(width, height, ResizeFilterType.Lanczos3, ResizeFit.Fill)
+
+    let webp: Uint8Array = new Uint8Array(0)
+    for (const quality of TELEGRAM_STICKER_WEBP_QUALITIES) {
+        webp = new Uint8Array(await image.webp(quality))
+        if (webp.length > 0 && webp.length <= TELEGRAM_STICKER_MAX_BYTES)
+            return webp
+    }
+    throw new Error(`sticker: webp is ${webp.length}B, exceeds Telegram limit of ${TELEGRAM_STICKER_MAX_BYTES}B`)
 }
 
 const convert = {

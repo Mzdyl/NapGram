@@ -85,6 +85,7 @@ mock.module('file-type', () => ({
 mock.module('@napi-rs/image', () => ({
   Transformer: TransformerMock,
   ResizeFit: { Fill: 1 },
+  ResizeFilterType: { Nearest: 0, Triangle: 1, CatmullRom: 2, Gaussian: 3, Lanczos3: 4 },
 }))
 
 mock.module('../shared-runtime.js', () => ({
