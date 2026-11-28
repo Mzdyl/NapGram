@@ -78,10 +78,13 @@ const {
   PairLifecycleService,
   PAIR_INACTIVE_FLAG,
   PAIR_DEGRADED_FLAG,
+  clearPairInactive,
+  describePermanentTgChatError,
   isPairDegraded,
   isPairInactive,
   isPermanentQqChatError,
   isPermanentTgChatError,
+  markPairInactive,
 } = await import('../PairLifecycleService.js')
 
 /* ---------- fixtures ---------- */
@@ -509,6 +512,17 @@ describe('PairLifecycleService — passive wiring', () => {
 })
 
 describe('PairLifecycleService — error classification', () => {
+  it('treats every "chat is gone / no rights" code as permanent', () => {
+    for (const code of ['CHANNEL_PRIVATE', 'CHAT_WRITE_FORBIDDEN', 'USER_BANNED_IN_CHANNEL', 'CHANNEL_INVALID', 'PEER_ID_INVALID'])
+      expect(isPermanentTgChatError(new Error(`Telegram API error 400: ${code}`))).toBe(true)
+  })
+
+  it('names the permanent code used in logs', () => {
+    expect(describePermanentTgChatError(new Error('Telegram API error 400: CHANNEL_PRIVATE'))).toBe('CHANNEL_PRIVATE')
+    expect(describePermanentTgChatError(new Error('USER_BANNED_IN_CHANNEL'))).toBe('USER_BANNED_IN_CHANNEL')
+    expect(describePermanentTgChatError(new Error('429: FLOOD_WAIT_30'))).toBeNull()
+  })
+
   it('recognises permanent TG failures', () => {
     expect(isPermanentTgChatError(new Error('CHAT_WRITE_FORBIDDEN'))).toBe(true)
     expect(isPermanentTgChatError({ description: 'CHANNEL_INVALID' })).toBe(true)
@@ -550,6 +564,60 @@ describe('isPairInactive', () => {
     expect(isPairInactive({ flags: PAIR_INACTIVE_FLAG | 3 })).toBe(true)
     expect(isPairInactive(null)).toBe(false)
     expect(isPairInactive(undefined)).toBe(false)
+  })
+})
+
+describe('markPairInactive / clearPairInactive', () => {
+  it('marks PAIR_INACTIVE only, mutates the live record, and is idempotent', async () => {
+    const pair = {
+      id: 173,
+      instanceId: 7,
+      flags: 0,
+      qqRoomId: BigInt(300173),
+      qqChatType: 'group',
+      tgChatId: BigInt(-1002000173),
+    }
+
+    expect(await markPairInactive(pair, 'CHANNEL_PRIVATE')).toBe(true)
+    expect(isPairInactive(pair)).toBe(true)
+    // 只置失效位：同步侧不该顺手关掉两个方向
+    expect(pair.flags & (1 | 2)).toBe(0)
+    expect(sqlStatements()).toHaveLength(1)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+    expect(sqlStatements().some(statement => statement.includes('DELETE'))).toBe(false)
+    expect(loggerMocks.warn.mock.calls[0][0]).toMatchObject({ pairId: 173, cause: 'CHANNEL_PRIVATE' })
+
+    // 库里该位已经是 1（UPDATE 0 行）：不再重复处理
+    dbMocks.affected = 0
+    expect(await markPairInactive(pair, 'CHANNEL_PRIVATE')).toBe(false)
+  })
+
+  it('still marks in memory when the DB write fails', async () => {
+    dbMocks.execute = mock(async (query: any) => {
+      dbMocks.executed.push(query)
+      throw new Error('db down')
+    })
+    const pair = { id: 174, flags: 0 }
+
+    expect(await markPairInactive(pair, 'CHANNEL_PRIVATE')).toBe(true)
+    expect(isPairInactive(pair)).toBe(true)
+  })
+
+  it('clears the marker when the pair is reachable again', async () => {
+    const pair = { id: 173, flags: PAIR_INACTIVE_FLAG }
+
+    expect(await clearPairInactive(pair)).toBe(true)
+    expect(isPairInactive(pair)).toBe(false)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+    expect(sqlStatements()[0]).toContain('&')
+  })
+
+  it('keeps pairs that were hard-stopped by a real cleanup inactive', async () => {
+    const pair = { id: 175, flags: PAIR_INACTIVE_FLAG | 1 | 2 }
+
+    expect(await clearPairInactive(pair)).toBe(false)
+    expect(isPairInactive(pair)).toBe(true)
+    expect(sqlStatements()).toHaveLength(0)
   })
 })
 

@@ -1,4 +1,5 @@
 import type { ForwardMap, Instance, IQQClient, Telegram } from '../../../runtime-types.js'
+import { toBigInt } from '../../../../../shared/utils/bigintIds.js'
 import flags from '../../../../../domain/constants/flags.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { and, db, eq, or, schema, sql } from '../../../capabilities/db.js'
@@ -71,6 +72,15 @@ export interface PairDegradedTarget {
   qqChatType?: string | null
 }
 
+/**
+ * Minimal pair shape {@link markPairInactive} / {@link clearPairInactive} need.
+ * In-memory `ForwardMap` records satisfy it (they are the live objects served by
+ * `getAll()`), so the sync loop sees the marker without a `reload()`.
+ */
+export interface PairInactiveTarget extends PairDegradedTarget {
+  instanceId?: number
+}
+
 export interface PairCleanupResult {
   pairId: number
   side: PairCleanupSide
@@ -118,18 +128,32 @@ const PAIR_COLUMNS = {
 }
 
 /**
+ * 不可恢复的 TG 会话错误的机器码 —— 「目标会话不存在或没权限」。
+ *
+ * 这份清单同时喂两个地方，不许各写一份：
+ *  1. {@link isPermanentTgChatError} 的判定（分类）
+ *  2. {@link describePermanentTgChatError} 返回的 reason 文案（日志里那句 `CHANNEL_PRIVATE`）
+ *
+ * `USER_BANNED_IN_CHANNEL` 必须排在 `USER_BANNED` 前面：短的会被长的命中，反过来不会。
+ */
+const TG_PERMANENT_CHAT_CODES = [
+  'CHANNEL_PRIVATE',
+  'CHANNEL_INVALID',
+  'CHAT_WRITE_FORBIDDEN',
+  'CHAT_ADMIN_REQUIRED',
+  'CHAT_ID_INVALID',
+  'CHAT_NOT_FOUND',
+  'PEER_ID_INVALID',
+  'USER_BANNED_IN_CHANNEL',
+  'USER_BANNED',
+]
+
+/**
  * Errors that mean "this chat will not come back by retrying".
  * Anything else (FLOOD_WAIT, network, 5xx) is transient and ignored here.
  */
 const TG_PERMANENT_ERRORS = [
-  /CHAT_WRITE_FORBIDDEN/i,
-  /CHAT_ADMIN_REQUIRED/i,
-  /CHAT_ID_INVALID/i,
-  /CHANNEL_INVALID/i,
-  /CHANNEL_PRIVATE/i,
-  /PEER_ID_INVALID/i,
-  /USER_BANNED_IN_CHANNEL/i,
-  /CHAT_NOT_FOUND/i,
+  ...TG_PERMANENT_CHAT_CODES.map(code => new RegExp(code, 'i')),
   /chat not found/i,
   /bot (?:was|is) (?:kicked|banned)/i,
   /(?:kicked|banned) from (?:the )?(?:group|channel|chat)/i,
@@ -144,17 +168,6 @@ const QQ_PERMANENT_ERRORS = [
   /不在(?:该|这个)?群/,
   /(?:kicked|removed) from group/i,
 ]
-
-function toBigIntId(value: string | number | bigint | null | undefined): bigint | undefined {
-  if (value === null || value === undefined || value === '')
-    return undefined
-  try {
-    return BigInt(typeof value === 'string' ? value.trim() : value)
-  }
-  catch {
-    return undefined
-  }
-}
 
 function affectedRows(result: unknown): unknown[] {
   if (Array.isArray(result))
@@ -194,6 +207,136 @@ export function isPairDegraded(pair: { flags?: number | null } | null | undefine
 export function isPermanentTgChatError(error: unknown): boolean {
   const text = errorText(error)
   return Boolean(text) && TG_PERMANENT_ERRORS.some(pattern => pattern.test(text))
+}
+
+/**
+ * 命中的不可恢复码（`CHANNEL_PRIVATE` 这种），给日志和用户提示当 reason 用。
+ * 可重试错误（FLOOD_WAIT / 网络 / 5xx）返回 null。
+ */
+export function describePermanentTgChatError(error: unknown): string | null {
+  const text = errorText(error).toUpperCase()
+  if (!text)
+    return null
+  return TG_PERMANENT_CHAT_CODES.find(code => text.includes(code)) ?? null
+}
+
+/**
+ * 标记「TG 会话不可访问」导致的配对失效 —— 给同步侧（`PersonalSyncService` 的
+ * 标题/头像轮询）用。和 {@link PairLifecycleService.handleTgChatUnavailable} 的差别：
+ *
+ *  - 只置 `PAIR_INACTIVE_FLAG`，**不**顺手写 `DISABLE_FORWARD` / `DISABLE_TG2Q`：
+ *    读不到会话是同步侧的事实，转发开关另有发送失败那套（`PAIR_DEGRADED_FLAG`），
+ *    轮询不越权改全局开关。
+ *  - **不删配对、不动 `Message`**（用户删群只标记，数据保守）。
+ *  - 内存里的配对记录先改：DB 写失败时下一轮也不会再去撞同一个死目标 ——
+ *    这正是「6 个解散的群每半小时刷 20 条 CHANNEL_PRIVATE」的来源。
+ *
+ * @returns 这一次是否「首次」标上（库里该位还是 0，或内存里原本没置位）
+ */
+export async function markPairInactive(
+  pair: PairInactiveTarget | number,
+  cause: string = 'tg-chat-unavailable',
+): Promise<boolean> {
+  const pairId = Number(typeof pair === 'number' ? pair : pair?.id)
+  if (!Number.isFinite(pairId) || pairId <= 0) {
+    logger.debug({ cause }, '[PairLifecycle] skip inactive mark: unusable pair id')
+    return false
+  }
+
+  const target = (typeof pair === 'object' && pair ? pair : undefined) as
+    | (PairInactiveTarget & Record<string, unknown>)
+    | undefined
+  const before = Number(target?.flags ?? 0)
+  const firstTimeInMemory = (before & PAIR_INACTIVE_FLAG) === 0
+  if (target)
+    target.flags = before | PAIR_INACTIVE_FLAG
+
+  let marked = firstTimeInMemory
+  try {
+    // `flags & PAIR_INACTIVE_FLAG = 0` 让写入本身成为幂等闸门：重复事件更新 0 行。
+    const result = await db.execute(sql`
+      UPDATE "ForwardPair"
+      SET "flags" = (COALESCE("flags", 0) | ${PAIR_INACTIVE_FLAG}::int)
+      WHERE "id" = ${pairId}
+        AND (COALESCE("flags", 0) & ${PAIR_INACTIVE_FLAG}::int) = 0
+      RETURNING "id"
+    `)
+    marked = affectedRows(result).length > 0
+  }
+  catch (error) {
+    logger.warn({ error, pairId, cause }, '[PairLifecycle] failed to persist inactive marker')
+  }
+
+  if (marked) {
+    // 反查缓存里那份记录还是「失效前」的模样，不清掉的话内存快路径会继续用它。
+    if (target?.instanceId !== undefined)
+      invalidateForwardPairByQQCache(target.instanceId, target.qqRoomId, target.qqChatType)
+    logger.warn(
+      {
+        pairId,
+        cause,
+        tgChatId: target?.tgChatId?.toString?.(),
+        qqRoomId: target?.qqRoomId?.toString?.(),
+        flag: PAIR_INACTIVE_FLAG,
+      },
+      `[PairLifecycle] pair ${pairId} marked inactive (${cause}); TG chat inaccessible, rebind or delete`,
+    )
+  }
+
+  return marked
+}
+
+/**
+ * 反向操作：配对重新同步成功（用户重建群 / 把 bot 重新拉回来 / 重新绑定）时清掉
+ * `PAIR_INACTIVE_FLAG`，让下一轮轮询重新接手。
+ *
+ * 只清**同步路径**写的那一份：`DISABLE_FORWARD` / `DISABLE_TG2Q` 同时置位的失效来自
+ * `handleTgChatUnavailable` 这类硬收尾（QQ 群解散、bot 被踢），不能因为「TG 读得到」
+ * 就复活 —— 那条路径的停用有它自己的恢复方式（重新绑定，会走新的 flags 写入）。
+ *
+ * @returns 这一次是否真的清掉了（DB 写失败但内存已清也算 true，理由同 mark）
+ */
+export async function clearPairInactive(pair: PairInactiveTarget | number): Promise<boolean> {
+  const pairId = Number(typeof pair === 'number' ? pair : pair?.id)
+  if (!Number.isFinite(pairId) || pairId <= 0)
+    return false
+
+  const target = (typeof pair === 'object' && pair ? pair : undefined) as
+    | (PairInactiveTarget & Record<string, unknown>)
+    | undefined
+  const before = Number(target?.flags ?? 0)
+  if ((before & PAIR_INACTIVE_FLAG) === 0)
+    return false
+
+  const hardStopMask = flags.DISABLE_FORWARD | flags.DISABLE_TG2Q
+  if ((before & hardStopMask) !== 0) {
+    logger.debug({ pairId, flags: before }, '[PairLifecycle] keep inactive marker: pair was hard-stopped')
+    return false
+  }
+
+  if (target)
+    target.flags = before & ~PAIR_INACTIVE_FLAG
+
+  try {
+    const result = await db.execute(sql`
+      UPDATE "ForwardPair"
+      SET "flags" = (COALESCE("flags", 0) & ${~PAIR_INACTIVE_FLAG}::int)
+      WHERE "id" = ${pairId}
+        AND (COALESCE("flags", 0) & ${PAIR_INACTIVE_FLAG}::int) <> 0
+        AND (COALESCE("flags", 0) & ${hardStopMask}::int) = 0
+      RETURNING "id"
+    `)
+    if (affectedRows(result).length > 0) {
+      logger.info({ pairId }, '[PairLifecycle] pair synced again: inactive marker cleared')
+      return true
+    }
+    return false
+  }
+  catch (error) {
+    logger.warn({ error, pairId }, '[PairLifecycle] failed to clear inactive marker')
+    // 内存已经清了，这一轮起同步循环会继续处理它，DB 下次再补。
+    return true
+  }
 }
 
 /** True when the error means the QQ group/friend is permanently gone. */
@@ -260,7 +403,7 @@ export class PairLifecycleService {
     tgChatId: string | number | bigint,
     cause: PairUnavailableCause = 'tg-chat-unavailable',
   ): Promise<PairCleanupResult[]> {
-    const id = toBigIntId(tgChatId)
+    const id = toBigInt(tgChatId)
     if (id === undefined) {
       logger.debug({ tgChatId }, '[PairLifecycle] ignore TG chat unavailable: unusable id')
       return []
@@ -293,7 +436,7 @@ export class PairLifecycleService {
       return []
     }
 
-    const raw = toBigIntId(qqRoomId)
+    const raw = toBigInt(qqRoomId)
     if (raw === undefined) {
       logger.debug({ qqRoomId }, '[PairLifecycle] ignore QQ chat unavailable: unusable id')
       return []
@@ -316,7 +459,7 @@ export class PairLifecycleService {
   noteTgChatError(tgChatId: string | number | bigint, error: unknown): void {
     if (!isPermanentTgChatError(error))
       return
-    const id = toBigIntId(tgChatId)
+    const id = toBigInt(tgChatId)
     if (id === undefined || this.throttled(`tg:${id}`))
       return
     void this.handleTgChatUnavailable(id, 'tg-send-failed')
@@ -327,7 +470,7 @@ export class PairLifecycleService {
   noteQqChatError(qqRoomId: string | number | bigint, error: unknown): void {
     if (!isPermanentQqChatError(error))
       return
-    const id = toBigIntId(qqRoomId)
+    const id = toBigInt(qqRoomId)
     if (id === undefined || this.throttled(`qq:${id}`))
       return
     void this.handleQqChatUnavailable(id, this.instance.id, 'qq-send-failed')

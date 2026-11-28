@@ -24,6 +24,8 @@ mock.module('../../../../capabilities/logging.js', () => ({
 mock.module('../../../commands/utils/ForwardPairChatType.js', () => ({
   findPairByQQWithChatType: pairHelperMocks.findPairByQQWithChatType,
   addForwardPairWithChatType: pairHelperMocks.addForwardPairWithChatType,
+  // PairLifecycleService（经 PersonalSyncService 引入）会用它清反查缓存
+  invalidateForwardPairByQQCache: () => {},
 }))
 
 const { addForwardPairWithChatType, findPairByQQWithChatType } = await import('../../../commands/utils/ForwardPairChatType.js')

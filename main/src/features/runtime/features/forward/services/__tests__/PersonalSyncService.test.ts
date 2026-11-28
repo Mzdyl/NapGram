@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, jest, mock } from 'bun:test'
-import { PersonalSyncService } from '../PersonalSyncService.js'
+import { Transformer } from '@napi-rs/image'
 
 const loggerMocks = (() => ({
   debug: mock(),
@@ -11,6 +11,59 @@ const loggerMocks = (() => ({
 mock.module('@napgram/logger-kit', async () => ({
   getLogger: mock(() => loggerMocks),
 }))
+
+/**
+ * 失效标记的落库入口。整包 mock：同步侧标失效会真的 UPDATE "ForwardPair"，
+ * 单测绝不能碰真库（本机若跑着 postgres 就会被写）。
+ */
+const dbMocks = (() => ({
+  executed: [] as any[],
+  execute: mock(),
+}))()
+
+mock.module('@napgram/db-kit', () => ({
+  db: {
+    execute: (...args: any[]) => dbMocks.execute(...args),
+    select: () => ({ from: () => ({ where: () => Promise.resolve([]) }) }),
+  },
+  // capabilities/db.ts 把整个 surface 再导出一遍，缺名字会在链接阶段炸
+  count: () => ({}),
+  desc: (value: any) => value,
+  gt: (a: any, b: any) => ({ op: 'gt', a, b }),
+  gte: (a: any, b: any) => ({ op: 'gte', a, b }),
+  inArray: (a: any, b: any) => ({ op: 'inArray', a, b }),
+  isNotNull: (value: any) => ({ op: 'isNotNull', value }),
+  isNull: (value: any) => ({ op: 'isNull', value }),
+  like: (a: any, b: any) => ({ op: 'like', a, b }),
+  lt: (a: any, b: any) => ({ op: 'lt', a, b }),
+  lte: (a: any, b: any) => ({ op: 'lte', a, b }),
+  ForwardMap: class ForwardMapMock {},
+  sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({ __sql: [...strings].join('?'), values }),
+  eq: (a: any, b: any) => ({ op: 'eq', a, b }),
+  and: (...conditions: any[]) => ({ op: 'and', conditions }),
+  or: (...conditions: any[]) => ({ op: 'or', conditions }),
+  schema: {
+    forwardPair: {
+      id: 'ForwardPair.id',
+      instanceId: 'ForwardPair.instanceId',
+      tgChatId: 'ForwardPair.tgChatId',
+      tgThreadId: 'ForwardPair.tgThreadId',
+      qqRoomId: 'ForwardPair.qqRoomId',
+      qqChatType: 'ForwardPair.qqChatType',
+      flags: 'ForwardPair.flags',
+      qqDisplayName: 'ForwardPair.qqDisplayName',
+    },
+  },
+}))
+
+mock.module('@napgram/plugin-kit', () => ({
+  getEventPublisher: () => ({ publishNotice: mock().mockResolvedValue(undefined) }),
+}))
+
+// 动态 import：mock.module 必须先生效（PersonalSyncService 现在会经
+// PairLifecycleService 直接落 flags）
+const { PersonalSyncService } = await import('../PersonalSyncService.js')
+const { PAIR_INACTIVE_FLAG, isPairInactive } = await import('../PairLifecycleService.js')
 
 const fetchMock = mock().mockImplementation(() => {
   return Promise.resolve({
@@ -24,6 +77,11 @@ describe('personalSyncService', () => {
   beforeEach(() => {
     mock.clearAllMocks()
     fetchMock.mockClear()
+    dbMocks.executed = []
+    dbMocks.execute = mock(async (query: any) => {
+      dbMocks.executed.push(query)
+      return [{ id: 1 }]
+    })
   })
 
   it('skips sync if workMode is not personal', async () => {
@@ -454,5 +512,212 @@ describe('personalSyncService', () => {
       const service = new PersonalSyncService(instance, forwardMap, {} as any)
       await expect(service.syncAll()).resolves.toBeUndefined()
     })
+  })
+
+  /**
+   * `400 PHOTO_CROP_SIZE_SMALL`：QQ 头像 `s=640` 可能给小图，上传前必须补齐到 ≥512。
+   */
+  describe('avatar size repair', () => {
+    function makePng(width: number, height: number): Promise<Uint8Array> {
+      const pixels = new Uint8Array(width * height * 4)
+      for (let i = 0; i < pixels.length; i += 4) {
+        pixels[i] = 120
+        pixels[i + 1] = 180
+        pixels[i + 2] = 240
+        pixels[i + 3] = 255
+      }
+      return Transformer.fromRgbaPixels(pixels, width, height).png().then(png => new Uint8Array(png))
+    }
+
+    function respondWith(bytes: Uint8Array) {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        arrayBuffer: () => Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+      })
+    }
+
+    function buildService(setProfilePhoto: any, pairId = 201) {
+      const tgChat = { chat: { title: 'QQ 好友 Name' }, editTitle: mock(), setProfilePhoto }
+      const tgBot = { getChat: mock().mockResolvedValue(tgChat) }
+      const instance = { id: 7, workMode: 'personal', tgUserBot: { isOnline: true }, tgBot } as any
+      const forwardMap = {
+        getAll: mock().mockReturnValue([
+          { id: pairId, instanceId: 7, qqChatType: 'private', qqRoomId: BigInt(444), tgChatId: BigInt(555), qqDisplayName: 'Name', autoCreated: true },
+        ]),
+      } as any
+      const qqClient = { getFriendInfo: mock().mockResolvedValue({ name: 'Name' }) } as any
+      return { service: new PersonalSyncService(instance, forwardMap, qqClient), tgChat }
+    }
+
+    it('upscales an undersized avatar to at least 512 before calling setProfilePhoto', async () => {
+      const source = await makePng(64, 48)
+      respondWith(source)
+      const setProfilePhoto = mock().mockResolvedValue(undefined)
+      const { service } = buildService(setProfilePhoto, 201)
+
+      await service.syncAll()
+
+      expect(setProfilePhoto).toHaveBeenCalledTimes(1)
+      const uploaded = setProfilePhoto.mock.calls[0][0] as Uint8Array
+      expect(uploaded.length).toBeGreaterThan(0)
+      // 不是原图：小图必然被重编码过
+      expect(Buffer.from(uploaded).equals(Buffer.from(source))).toBe(false)
+      const meta = await new Transformer(uploaded).metadata()
+      expect(meta.width).toBeGreaterThanOrEqual(512)
+      expect(meta.height).toBeGreaterThanOrEqual(512)
+    })
+
+    it('passes an already large avatar through untouched (no resize)', async () => {
+      const source = await makePng(600, 600)
+      respondWith(source)
+      const setProfilePhoto = mock().mockResolvedValue(undefined)
+      const { service } = buildService(setProfilePhoto, 202)
+
+      await service.syncAll()
+
+      expect(setProfilePhoto).toHaveBeenCalledTimes(1)
+      const uploaded = setProfilePhoto.mock.calls[0][0] as Uint8Array
+      expect(Buffer.from(uploaded).equals(Buffer.from(source))).toBe(true)
+    })
+
+    it('does not throw and does not retry within the cooldown when the upload still fails', async () => {
+      const source = await makePng(64, 64)
+      respondWith(source)
+      const setProfilePhoto = mock().mockRejectedValue(new Error('400 PHOTO_CROP_SIZE_SMALL'))
+      const { service } = buildService(setProfilePhoto, 203)
+
+      // 放大后依然失败 → 非致命：syncAll 正常返回，异常不外泄
+      await expect(service.syncAll()).resolves.toBeUndefined()
+      expect(setProfilePhoto).toHaveBeenCalledTimes(1)
+
+      const cooldown = (service as any).avatarRetryAfter.get('203') as number
+      expect(cooldown).toBeGreaterThan(Date.now())
+
+      // 下一轮：清掉内存里的 hash 缓存（模拟重启后 DB 里也没有记录），
+      // 冷却窗口内不应该再上传一次
+      ;(service as any).avatarHashCache.clear()
+      respondWith(source)
+      setProfilePhoto.mockClear()
+      await expect(service.syncAll()).resolves.toBeUndefined()
+      expect(setProfilePhoto).not.toHaveBeenCalled()
+    })
+  })
+})
+
+/* ---------- TG 群被解散：永久失效 → 跳过 → 恢复 ---------- */
+
+const markStatements = () =>
+  dbMocks.executed.filter((query: any) => {
+    const text = String(query?.__sql ?? '')
+    return text.includes('UPDATE "ForwardPair"') && text.includes('|')
+  })
+
+const clearStatements = () =>
+  dbMocks.executed.filter((query: any) => {
+    const text = String(query?.__sql ?? '')
+    return text.includes('UPDATE "ForwardPair"') && text.includes('& ?')
+  })
+
+function dissolvedPair(overrides: Record<string, any> = {}) {
+  return {
+    id: 173,
+    instanceId: 7,
+    qqChatType: 'group',
+    autoCreated: true,
+    qqRoomId: BigInt(300173),
+    tgChatId: BigInt(-1002000173),
+    qqDisplayName: '被解散的群',
+    flags: 0,
+    ...overrides,
+  } as any
+}
+
+function personalInstance(tgBot: any) {
+  return {
+    id: 7,
+    workMode: 'personal',
+    tgUserBot: { isOnline: true },
+    tgBot,
+  } as any
+}
+
+function warnTexts() {
+  return loggerMocks.warn.mock.calls.map((call: any[]) => String(call[1] ?? ''))
+}
+
+beforeEach(() => {
+  mock.clearAllMocks()
+  dbMocks.executed = []
+  dbMocks.execute = mock(async (query: any) => {
+    dbMocks.executed.push(query)
+    return [{ id: 1 }]
+  })
+})
+
+describe('personalSyncService — TG 会话不可访问', () => {
+  it('marks the pair inactive on CHANNEL_PRIVATE and never retries it', async () => {
+    const getChat = mock().mockRejectedValue(new Error('Telegram API error 400: CHANNEL_PRIVATE'))
+    const pair = dissolvedPair()
+    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const service = new PersonalSyncService(personalInstance({ getChat }), forwardMap, {} as any)
+
+    await service.syncAll()
+
+    // 标记：内存里的配对记录 + 库里那一笔
+    expect(isPairInactive(pair)).toBe(true)
+    expect(pair.flags & PAIR_INACTIVE_FLAG).toBe(PAIR_INACTIVE_FLAG)
+    expect(markStatements()).toHaveLength(1)
+    expect(markStatements()[0].values).toContain(PAIR_INACTIVE_FLAG)
+    // 有一条说清楚「为什么、去哪修」的 warn
+    expect(warnTexts().some(text => text.includes('配对被标记失效') && text.includes('CHANNEL_PRIVATE'))).toBe(true)
+
+    // 下一轮：直接跳过，不再对同一个死目标发 RPC
+    getChat.mockClear()
+    await service.syncAll()
+    expect(getChat).not.toHaveBeenCalled()
+    expect(markStatements()).toHaveLength(1)
+  })
+
+  it('keeps retrying transient errors and leaves the flags alone', async () => {
+    const getChat = mock().mockRejectedValue(new Error('Telegram API error 429: FLOOD_WAIT_30'))
+    const pair = dissolvedPair()
+    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const service = new PersonalSyncService(personalInstance({ getChat }), forwardMap, {} as any)
+
+    await service.syncAll()
+    expect(isPairInactive(pair)).toBe(false)
+    expect(markStatements()).toHaveLength(0)
+
+    // 瞬时错误照旧每轮重试（原行为不变）
+    await service.syncAll()
+    expect(getChat).toHaveBeenCalledTimes(2)
+    expect(warnTexts()).toContain('Failed to sync pair')
+  })
+
+  it('clears the marker once the pair syncs successfully again', async () => {
+    const tgChat = {
+      chat: { title: 'QQ 群 被解散的群' },
+      editTitle: mock().mockResolvedValue(undefined),
+      setProfilePhoto: mock().mockResolvedValue(undefined),
+    }
+    const getChat = mock().mockResolvedValue(tgChat)
+    const pair = dissolvedPair({ flags: PAIR_INACTIVE_FLAG })
+    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const qqClient = { getGroupInfo: mock().mockResolvedValue({ name: '被解散的群' }) } as any
+    const service = new PersonalSyncService(personalInstance({ getChat }), forwardMap, qqClient)
+
+    // 失效配对在整点轮询里被跳过
+    await service.syncAll()
+    expect(getChat).not.toHaveBeenCalled()
+
+    // 用户重建群并重新绑定 → provisioner 走 syncPairById
+    expect(await service.syncPairById(173)).toBe(true)
+    expect(isPairInactive(pair)).toBe(false)
+    expect(pair.flags & PAIR_INACTIVE_FLAG).toBe(0)
+    expect(clearStatements()).toHaveLength(1)
+
+    // 标记清掉之后，整点轮询重新接手这一对
+    await service.syncAll()
+    expect(getChat).toHaveBeenCalledTimes(2)
   })
 })

@@ -4,9 +4,24 @@ import { db, sql } from '@napgram/db-kit'
 import { hashWithRuntime } from '@napgram/runtime-kit'
 import flags from '../../../../../domain/constants/flags.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import {
+  clearPairInactive,
+  describePermanentTgChatError,
+  isPairInactive,
+  isPermanentTgChatError,
+  markPairInactive,
+} from './PairLifecycleService.js'
+import { normalizeAvatar } from '../utils/avatarImage.js'
 import { buildQqFriendTitle, buildQqGroupTitle, normalizeDisplayName } from './TgTitle.js'
 
 const logger = getLogger('PersonalSyncService')
+
+/**
+ * 头像同步失败后的冷却窗口：同一 pair 在窗口内不再试。
+ * 轮询本身是每小时一轮，没有这个窗口时「源图永远不合格」的配对会每轮都撞一次
+ * `400 PHOTO_CROP_SIZE_SMALL`，日志和 TG 侧配额都被白刷。
+ */
+const AVATAR_FAILURE_COOLDOWN_MS = 60 * 60 * 1000
 
 /**
  * 运行期注册表：`PersonalPairProvisioner` 建群成功后可以立刻触发这一对的同步，
@@ -49,6 +64,8 @@ export class PersonalSyncService {
   private timer?: ReturnType<typeof setInterval>
   private initialTimer?: ReturnType<typeof setInterval>
   private readonly avatarHashCache = new Map<string, string>()
+  /** pairId → 冷却截止时间戳（ms）；未命中表示可以尝试。 */
+  private readonly avatarRetryAfter = new Map<string, number>()
 
   constructor(
     private readonly instance: Instance,
@@ -95,6 +112,7 @@ export class PersonalSyncService {
     if (!all.length)
       return
 
+    let skippedInactive = 0
     for (const pair of all) {
       const typedPair = pair as TypedForwardPair
       if (typedPair.instanceId !== this.instance.id)
@@ -103,6 +121,14 @@ export class PersonalSyncService {
       if (typedPair.qqChatType !== 'private' && !typedPair.autoCreated)
         continue
 
+      // 已经标记失效的配对（TG 群被解散 / bot 被踢 / 没权限）：跳过，别每轮再撞同一个死目标。
+      // 用户删群后这里以前会永远重试：30 分钟 20 条 `CHANNEL_PRIVATE`，日志全是噪声。
+      // 恢复走 syncPairById（重新绑定/重建群后由 provisioner 触发）——成功即清标记。
+      if (isPairInactive(typedPair)) {
+        skippedInactive += 1
+        continue
+      }
+
       try {
         await this.syncPair(typedPair)
       }
@@ -110,6 +136,8 @@ export class PersonalSyncService {
         logger.warn({ error, pairId: pair.id }, 'Failed to sync pair')
       }
     }
+    if (skippedInactive)
+      logger.debug({ skipped: skippedInactive }, 'Skipped pairs marked inactive during personal sync')
     logger.debug('Personal mode synchronization completed')
   }
 
@@ -145,9 +173,26 @@ export class PersonalSyncService {
       return
 
     const tgChatId = Number(pair.tgChatId)
-    const tgChat = await tgBot.getChat(tgChatId)
+    let tgChat
+    try {
+      tgChat = await tgBot.getChat(tgChatId)
+    }
+    catch (error) {
+      // 会话被解散 / bot 被踢 / 没权限：重试一万次也还是 CHANNEL_PRIVATE。
+      // 标记过期配对后直接结束本轮；瞬时错误（FLOOD_WAIT / 网络 / 5xx）照旧抛出，下一轮再来。
+      if (await this.markChatUnreachable(pair, error))
+        return
+      throw error
+    }
     if (!tgChat)
       return
+
+    // 会话读得到 = 之前的「不可访问」已经过期（用户重建了群 / 重新绑定了 bot）：清掉失效标记。
+    if (isPairInactive(pair)) {
+      const cleared = await clearPairInactive(pair)
+      if (cleared)
+        logger.info({ pairId: pair.id, tgChatId }, 'TG chat is reachable again, inactive marker cleared')
+    }
 
     const qqRoomId = pair.qqRoomId.toString()
     let expectedTitle = ''
@@ -212,15 +257,82 @@ export class PersonalSyncService {
         // hourly round falls back to a database read for every pair.
         this.avatarHashCache.set(cacheKey, hash)
         if (prevHash !== hash) {
-          await tgChat.setProfilePhoto(avatarBuffer)
-          await this.writeAvatarHash(pair.id, hash)
-          logger.info(`Updated TG photo from QQ avatar for pair ${pair.id}`)
+          const retryAfter = this.avatarRetryAfter.get(cacheKey) ?? 0
+          if (retryAfter > Date.now()) {
+            logger.debug(
+              { pairId: pair.id, retryInMs: retryAfter - Date.now() },
+              'Avatar sync in cooldown after a previous failure, skipping',
+            )
+          }
+          else {
+            // QQ 的 `s=640` 不保证真给大图：小图直接上传会被 TG 判
+            // `400 PHOTO_CROP_SIZE_SMALL`，所以先量尺寸、必要时放大再传。
+            // 量不出来（损坏图）就按原样尝试，退化成本次修复前的行为。
+            const upload = await this.prepareAvatarPayload(pair.id, avatarBuffer)
+            await tgChat.setProfilePhoto(upload)
+            await this.writeAvatarHash(pair.id, hash)
+            this.avatarRetryAfter.delete(cacheKey)
+            logger.info(`Updated TG photo from QQ avatar for pair ${pair.id}`)
+          }
         }
       }
     }
     catch (err) {
+      // 非致命：头像只是「面子」，标题 / 消息同步照常继续，也不能把异常抛给 syncAll。
+      this.avatarRetryAfter.set(String(pair.id), Date.now() + AVATAR_FAILURE_COOLDOWN_MS)
       logger.debug({ err, pairId: pair.id }, 'Failed to sync avatar photo')
     }
+  }
+
+  /**
+   * 上传前的源图修补：小于 512 的边放大到 512 以上。
+   * 尺寸读不出来（源图损坏 / 拿到的是 HTML 错误页）时原样返回，让 TG 侧报错
+   * 走上面那条非致命降级路径——这里绝不能再抛一层。
+   */
+  private async prepareAvatarPayload(pairId: number, avatarBuffer: Uint8Array): Promise<Uint8Array> {
+    try {
+      const normalized = await normalizeAvatar(avatarBuffer)
+      if (normalized.resized) {
+        logger.debug(
+          { pairId, width: normalized.width, height: normalized.height },
+          'Upscaled undersized QQ avatar before upload',
+        )
+      }
+      return normalized.bytes
+    }
+    catch (err) {
+      logger.debug({ err, pairId }, 'Avatar source could not be measured, uploading as-is')
+      return avatarBuffer
+    }
+  }
+
+  /**
+   * 同步侧的不可恢复错误（`CHANNEL_PRIVATE` 那类）：把配对标记失效 + 一条 warn。
+   *
+   * 只标记、不删配对：用户删群是正常操作，`Message` 历史必须留着；
+   * 之后想恢复，重新绑定或重建群再走一次同步即可（见 {@link syncPairById}）。
+   *
+   * @returns true = 已按永久失效处理（调用方不要再往上报）
+   */
+  private async markChatUnreachable(pair: TypedForwardPair, error: unknown): Promise<boolean> {
+    if (!isPermanentTgChatError(error))
+      return false
+
+    const reason = describePermanentTgChatError(error) ?? 'TG_CHAT_UNAVAILABLE'
+    const alreadyInactive = isPairInactive(pair)
+    const marked = await markPairInactive(pair, reason)
+    if (!alreadyInactive || marked) {
+      logger.warn(
+        {
+          pairId: pair.id,
+          tgChatId: String(pair.tgChatId),
+          reason,
+          error: (error as any)?.message ?? error,
+        },
+        `配对被标记失效：TG 会话不可访问（${reason}），请重新绑定或删除`,
+      )
+    }
+    return true
   }
 
   private async readAvatarHash(pairId: number): Promise<string | null> {
