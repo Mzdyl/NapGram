@@ -292,6 +292,9 @@ describe('main startup flow', () => {
 
     expect(bunEnv.ADMIN_TOKEN).toBe('generated-admin-token')
     expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('ADMIN_TOKEN auto-generated for this session'))
+    // 默认只打印前 8 位 + 长度，完整 token 不得进入日志
+    expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('generate… (length=21)'))
+    expect(loggerMocks.info).not.toHaveBeenCalledWith(expect.stringContaining('generated-admin-token'))
   })
 
   it('handles error objects with string message', async () => {
@@ -492,8 +495,8 @@ describe('bootstrap remaining paths', () => {
       await expect(runMain()).rejects.toThrow('exit code 1')
       expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('PROXY: '))
       const tokenLine = loggerMocks.info.mock.calls.map((c: any[]) => String(c[0])).find(t => t.startsWith('ADMIN_TOKEN:'))
-      expect(tokenLine).toContain('*'.repeat(32))
-      expect(tokenLine?.endsWith('aaaaaaaa (use this to login to /login)')).toBe(true)
+      expect(tokenLine).toBe('ADMIN_TOKEN: aaaaaaaa… (length=40)')
+      expect(tokenLine).not.toContain('a'.repeat(9))
     }
     finally {
       delete bunEnv.PROXY_URL

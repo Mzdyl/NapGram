@@ -195,11 +195,31 @@ export function rotateIfNeeded() {
   }
 }
 
+const REDACTED = '[REDACTED]'
+
+/**
+ * 敏感键名：允许任意复合前缀（`PLUGIN_ADMIN_TOKEN` / `TG_BOT_TOKEN` / `officialAppSecret`）。
+ *
+ * 这里不能用 `\b` 做边界：下划线属于 `\w`，`PLUGIN_ADMIN_TOKEN` 中 `ADMIN` 前面不存在词边界，
+ * 旧实现的 `\b(?:...|admin_token|...)\b` 因此整体匹配失败，导致旁路 token 明文落日志。
+ */
+const SENSITIVE_KEY = '[A-Za-z0-9_.-]*(?:token|secret|password|passwd|credential|credentials|(?:api|app|access|private|secret|sign)[_-]?key)'
+
+/** `Authorization: Bearer xxx` */
+const BEARER_RE = /(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi
+/** 查询串/片段：`?access_token=xxx&...` */
+const QUERY_RE = new RegExp(`([?&]${SENSITIVE_KEY}=)[^&#\\s]+`, 'gi')
+/** 键值对：`KEY: value`、`KEY=value`、`{ key: "value" }` */
+const ASSIGNMENT_RE = new RegExp(`((?<![A-Za-z0-9])${SENSITIVE_KEY}(?:\\s*\\([^)]*\\))?\\s*[:=]\\s*['"]?)[^'"\\s,;&}]+`, 'gi')
+/** URL 内嵌凭据：`postgres://user:password@host`、`redis://:password@host` */
+const URL_USERINFO_RE = /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s:/@]*:)([^\s/@]+)@/g
+
 export function redactSensitiveLogText(value: string): string {
   return value
-    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
-    .replace(/([?&](?:access_token|auth_token|api_token|admin_token|token|password|secret)=)[^&#\s]+/gi, '$1[REDACTED]')
-    .replace(/(\b(?:access_token|auth_token|api_token|admin_token|token|password|secret)\b(?:\s*\([^)]*\))?\s*[:=]\s*['"]?)[^'"\s,;&}]+/gi, '$1[REDACTED]')
+    .replace(BEARER_RE, `$1${REDACTED}`)
+    .replace(QUERY_RE, `$1${REDACTED}`)
+    .replace(ASSIGNMENT_RE, `$1${REDACTED}`)
+    .replace(URL_USERINFO_RE, `$1${REDACTED}@`)
 }
 
 function formatArgs(args: unknown[]) {

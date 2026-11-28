@@ -138,6 +138,14 @@ docker pull registry.gitlab.com/magisk3171/napgram:v0.1.5
    docker-compose up -d
    ```
 
+### 安全：管理 Token 与 RBAC 旁路
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `ADMIN_TOKEN` | 自动生成 | 管理后台登录 Token。启动日志默认只打印**前 8 位 + 长度**。 |
+| `SHOW_FULL_TOKEN` | `false` | 设为 `true` 时启动日志打印完整 `ADMIN_TOKEN`。仅建议本机调试时开启：终端缓冲、`docker logs`、日志采集和崩溃报告都可能留存完整值。未显式设置 `ADMIN_TOKEN` 时，自动生成的 Token 默认不完整打印，需开启该变量才能取到。 |
+| `PLUGIN_ADMIN_TOKEN` | 未设置（关闭） | ⚠️ **RBAC 旁路**：请求头 `Authorization: Bearer <值>` 或 Cookie `admin_token=<值>` 与之相等时，`/api/admin/plugins/*`、`/api/admin/marketplaces/*`、`/api/admin/permissions/*` 直接视为 `super_admin`。该 Token 不经过 TokenManager，**无过期、无吊销、无审计**，且可写入任意权限行（含 `permissionLevel: 0`）。仅在确实需要外部工具免登录调用这些接口时显式设置；一旦设置，启动日志会输出 `PLUGIN_ADMIN_TOKEN in use: bypasses RBAC` 告警。日常运维请改用 `/api/auth/login` 签发的会话 Token（可过期、可吊销、有审计）。 |
+
 ## 📚 文档
 
 - 📖 **项目文档(Wiki)**:https://github.com/NapGram/NapGram/wiki

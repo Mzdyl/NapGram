@@ -27,6 +27,20 @@ export function maskProxyUrl(rawUrl: string) {
   }
 }
 
+/**
+ * 启动日志里的 token 脱敏：默认只暴露前 8 位 + 长度。
+ *
+ * ADMIN_TOKEN 会进入终端缓冲区、`docker logs`、日志采集和崩溃报告，
+ * 因此只有在显式设置 `SHOW_FULL_TOKEN=true` 时才打印完整值。
+ */
+export function maskTokenValue(token: string) {
+  if (!token)
+    return '(empty)'
+  if (token.length <= 8)
+    return `${token.slice(0, 2)}… (length=${token.length})`
+  return `${token.slice(0, 8)}… (length=${token.length})`
+}
+
 export function startWindowedPerformanceLog(log: ReturnType<typeof getLogger>) {
   let lastSampleAt = Date.now()
   let lastTotalMessages = 0
@@ -258,18 +272,16 @@ export async function bootstrap(options: BootstrapOptions = {}) {
     log.info(`PROXY: ${proxyType}://${env.PROXY_IP}:${env.PROXY_PORT}`)
   }
 
+  const showFullToken = bunEnv.SHOW_FULL_TOKEN === 'true'
+
   if (bunEnv.ADMIN_TOKEN) {
-    if (bunEnv.SHOW_FULL_TOKEN === 'true' || bunEnv.NODE_ENV === 'development') {
+    if (showFullToken) {
       log.info(`ADMIN_TOKEN (FULL): ${env.ADMIN_TOKEN}`)
-      log.info(`Login URL: ${env.WEB_ENDPOINT || 'http://localhost:8080'}/login`)
     }
     else {
-      const tokenValue = env.ADMIN_TOKEN ?? ''
-      const maskedToken = tokenValue.length > 12
-        ? `${'*'.repeat(tokenValue.length - 8)}${tokenValue.slice(-8)}`
-        : tokenValue
-      log.info(`ADMIN_TOKEN: ${maskedToken} (use this to login to /login)`)
+      log.info(`ADMIN_TOKEN: ${maskTokenValue(String(env.ADMIN_TOKEN ?? ''))}`)
     }
+    log.info(`Login URL: ${env.WEB_ENDPOINT || 'http://localhost:8080'}/login`)
   }
   else {
     const randomToken = random.hex(32)
@@ -279,11 +291,16 @@ export async function bootstrap(options: BootstrapOptions = {}) {
     log.info('━'.repeat(80))
     log.info('⚠️  ADMIN_TOKEN auto-generated for this session:')
     log.info('')
-    log.info(`    ${randomToken}`)
+    log.info(`    ${showFullToken ? randomToken : maskTokenValue(randomToken)}`)
     log.info('')
-    log.info('    Copy this token to access the admin panel at /login')
+    if (showFullToken) {
+      log.info('    Copy this token to access the admin panel at /login')
+    }
+    else {
+      log.info('    Full token is hidden by default; set SHOW_FULL_TOKEN=true to print it.')
+      log.info('    Or set ADMIN_TOKEN in your .env file to use a permanent token.')
+    }
     log.info('    This token is temporary and will change on restart.')
-    log.info('    To use a permanent token, set ADMIN_TOKEN in your .env file.')
     log.info('━'.repeat(80))
   }
   log.info('=================================')

@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 const bunEnv = (globalThis as typeof globalThis & { Bun: { env: Record<string, string | undefined> } }).Bun.env
 import { hasAdminPermission } from '@napgram/auth-kit'
 import { z } from 'zod'
-import { ApiResponse } from './web-deps.js'
+import { ApiResponse, getLogger } from './web-deps.js'
 
 import {
   readMarketplaceCache,
@@ -13,6 +13,32 @@ import {
   writeMarketplaces,
   type MarketplaceIndexSpec,
 } from '@napgram/marketplace-kit'
+
+const logger = getLogger('MarketplaceAdmin')
+
+/**
+ * 解析 `PLUGIN_ADMIN_TOKEN` 旁路 token。
+ *
+ * 该 env 是历史遗留能力：请求 token 与它相等即视为 super_admin，不经过 TokenManager
+ * （无过期 / 无吊销 / 无审计），因此必须满足两点：
+ *   1. 只在 env 显式设置且非空时生效 —— 启动时一次性求值并缓存，不在每次请求里重新读取，
+ *      避免运行期通过修改 env 静默开启旁路；
+ *   2. 一旦生效就在启动日志里留痕，让运维能发现「有人在绕过 RBAC」。
+ */
+function resolvePluginAdminBypassToken(): string {
+  const configured = String(bunEnv.PLUGIN_ADMIN_TOKEN || '').trim()
+  if (!configured)
+    return ''
+  // 三个旁路模块各自解析，用全局标记保证整个进程只告警一次
+  const scope = globalThis as Record<string, any>
+  if (!scope.__napgramPluginAdminBypassWarned) {
+    scope.__napgramPluginAdminBypassWarned = true
+    logger.warn('PLUGIN_ADMIN_TOKEN in use: bypasses RBAC')
+  }
+  return configured
+}
+
+const pluginAdminBypassToken = resolvePluginAdminBypassToken()
 
 /**
  * Marketplace (index) Admin API
@@ -26,8 +52,7 @@ export default async function (fastify: FastifyInstance) {
     const cookieToken = request.cookies?.admin_token ? String(request.cookies.admin_token) : ''
     const token = bearer || cookieToken
 
-    const direct = String(bunEnv.PLUGIN_ADMIN_TOKEN || '').trim()
-    if (direct && token && token === direct) {
+    if (pluginAdminBypassToken && token && token === pluginAdminBypassToken) {
       request.auth = { type: 'env', role: 'super_admin', token }
       return
     }

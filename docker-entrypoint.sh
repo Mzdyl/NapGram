@@ -7,7 +7,13 @@ mkdir -p /app/.config/QQ /app/data /app/data/logs
 # 如果未提供 ADMIN_TOKEN，自动生成一个随机 Token 并打印（使用内置 crypto 保证可用）
 if [ -z "${ADMIN_TOKEN:-}" ]; then
   export ADMIN_TOKEN="$(bun -e 'const bytes = crypto.getRandomValues(new Uint8Array(32)); console.log([...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join(""))')"
-  echo "已生成随机 ADMIN_TOKEN（请妥善保存）：${ADMIN_TOKEN}"
+  if [ "${SHOW_FULL_TOKEN:-}" = "true" ]; then
+    echo "已生成随机 ADMIN_TOKEN（请妥善保存）：${ADMIN_TOKEN}"
+  else
+    # Same masking rule as bootstrap.ts: never print the whole secret by default.
+    echo "已生成随机 ADMIN_TOKEN：${ADMIN_TOKEN:0:8}…(length=${#ADMIN_TOKEN})"
+    echo "需查看完整值请设置 SHOW_FULL_TOKEN=true，或自行指定 ADMIN_TOKEN。"
+  fi
 fi
 
 # 尝试运行数据库迁移

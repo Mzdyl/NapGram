@@ -35,6 +35,16 @@ services:
       RICH_HEADER_VERSION: "2"
       # 管理后台访问 Token（请设置为强随机字符串）
       ADMIN_TOKEN: "replace_me"
+      # 启动日志是否打印完整 ADMIN_TOKEN。默认 false（只打印前 8 位 + 长度）：
+      # 终端缓冲、docker logs、日志采集都可能留存完整值。
+      # 未设置 ADMIN_TOKEN 时自动生成的 Token 也受此开关控制，未开启则不会完整打印。
+      # SHOW_FULL_TOKEN: "false"
+      # ⚠️ RBAC 旁路（默认关闭，非必需请勿设置）：
+      # 请求头 Authorization: Bearer <值> 或 Cookie admin_token=<值> 与之相等时，
+      # /api/admin/plugins/*、/api/admin/marketplaces/*、/api/admin/permissions/* 直接按 super_admin 放行。
+      # 该 Token 不经过 TokenManager，无过期、无吊销、无审计，且可写入任意权限行（含 permissionLevel: 0）。
+      # 一旦显式设置，启动日志会输出 "PLUGIN_ADMIN_TOKEN in use: bypasses RBAC" 告警。
+      # PLUGIN_ADMIN_TOKEN: ""
 
       # -----------------------------------------------------------------------------
       # 存储路径（可选；不改则用默认值）

@@ -19,14 +19,35 @@ export default async function (fastify: FastifyInstance) {
     return owner.toString()
   }
 
+  /**
+   * QQ Bot 凭据字段：默认一律不出站。
+   *
+   * `instances:read` 只要求 permission level 3（viewer 即可），此前这些明文凭据
+   * 会随实例详情一起返回给任何只读账号。现改为只回显 `hasPassword` 这类布尔标记，
+   * 前端据此显示「已配置」状态；写入接口（POST / PATCH）保持不变。
+   */
+  const QQ_BOT_SECRET_FIELDS = ['password', 'wsToken', 'officialAppSecret'] as const
+
+  const hasSecret = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0
+
+  const maskQqBotSecrets = <T extends Record<string, any>>(qqBot: T): T & Record<string, boolean | null> => {
+    const masked: Record<string, any> = { ...qqBot }
+    for (const field of QQ_BOT_SECRET_FIELDS) {
+      const flag = `has${field.charAt(0).toUpperCase()}${field.slice(1)}`
+      masked[flag] = hasSecret(masked[field])
+      masked[field] = null
+    }
+    return masked as T & Record<string, boolean | null>
+  }
+
   const serializeQqBot = (qqBot: any) => {
     if (!qqBot) {
       return null
     }
-    return {
+    return maskQqBotSecrets({
       ...qqBot,
       uin: qqBot.uin?.toString() ?? null,
-    }
+    })
   }
 
   const createBootstrapQqBot = () => {
@@ -175,7 +196,7 @@ export default async function (fastify: FastifyInstance) {
       items.map((item: any) => {
         const isDefaultInstance = item.id === 0
         const owner = resolveDefaultOwner(item.owner, isDefaultInstance)
-        const qqBot = serializeQqBot(item.qqBot) ?? createBootstrapQqBot()
+        const qqBot = serializeQqBot(item.qqBot ?? createBootstrapQqBot())
 
         return runtimeContext.describeInstance(item, {
           owner,
@@ -222,7 +243,7 @@ export default async function (fastify: FastifyInstance) {
 
     const isDefaultInstance = instance.id === 0
     const owner = resolveDefaultOwner(instance.owner, isDefaultInstance)
-    const qqBot = serializeQqBot(instance.qqBot) ?? createBootstrapQqBot()
+    const qqBot = serializeQqBot(instance.qqBot ?? createBootstrapQqBot())
 
     return {
       success: true,
@@ -463,11 +484,7 @@ export default async function (fastify: FastifyInstance) {
 
     return {
       success: true,
-      data: bots.map((bot: any) => ({
-        ...bot,
-        uin: bot.uin?.toString() || null,
-        password: bot.password ? '******' : null, // 隐藏密码
-      })),
+      data: bots.map((bot: any) => serializeQqBot(bot)),
     }
   })
 

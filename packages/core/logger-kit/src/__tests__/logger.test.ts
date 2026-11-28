@@ -49,6 +49,42 @@ describe('logger', () => {
         .toBe('Authorization: Bearer [REDACTED]')
     })
 
+    it('redacts composite underscore env keys (ADMIN_TOKEN / PLUGIN_ADMIN_TOKEN / TG_BOT_TOKEN)', async () => {
+      const { redactSensitiveLogText } = await import('../logger.js')
+
+      expect(redactSensitiveLogText('ADMIN_TOKEN: abcdef1234567890'))
+        .toBe('ADMIN_TOKEN: [REDACTED]')
+      expect(redactSensitiveLogText('PLUGIN_ADMIN_TOKEN: abcdef1234567890'))
+        .toBe('PLUGIN_ADMIN_TOKEN: [REDACTED]')
+      expect(redactSensitiveLogText('TG_BOT_TOKEN: 12345:AAH-some-bot-token'))
+        .toBe('TG_BOT_TOKEN: [REDACTED]')
+      expect(redactSensitiveLogText('{ PLUGIN_ADMIN_TOKEN: "abcdef123456", status: "ready" }'))
+        .toBe('{ PLUGIN_ADMIN_TOKEN: "[REDACTED]", status: "ready" }')
+      expect(redactSensitiveLogText('officialAppSecret=abcdef123456'))
+        .toBe('officialAppSecret=[REDACTED]')
+    })
+
+    it('redacts only the password segment of DATABASE_URL', async () => {
+      const { redactSensitiveLogText } = await import('../logger.js')
+
+      expect(redactSensitiveLogText('DATABASE_URL: postgres://napgram:s3cr3t-pw@db:5432/napgram'))
+        .toBe('DATABASE_URL: postgres://napgram:[REDACTED]@db:5432/napgram')
+      expect(redactSensitiveLogText('{ DATABASE_URL: "redis://:only-password@cache:6379" }'))
+        .toBe('{ DATABASE_URL: "redis://:[REDACTED]@cache:6379" }')
+      // 不含凭据的 URL 不应被改写
+      expect(redactSensitiveLogText('WEB_ENDPOINT: http://localhost:8080/login'))
+        .toBe('WEB_ENDPOINT: http://localhost:8080/login')
+    })
+
+    it('leaves non-secret keys untouched', async () => {
+      const { redactSensitiveLogText } = await import('../logger.js')
+
+      expect(redactSensitiveLogText('{ tokenCount: 5, status: "ready" }'))
+        .toBe('{ tokenCount: 5, status: "ready" }')
+      expect(redactSensitiveLogText('userSessionId: 42'))
+        .toBe('userSessionId: 42')
+    })
+
     it('redacts credentials inside structured console arguments', async () => {
       const stdout = spyOn(Bun.stdout, 'write').mockImplementation(async () => 0)
       const { default: getLogger, setConsoleLogLevel } = await import('../logger.js')

@@ -1,6 +1,6 @@
 import { performanceMonitor } from '@napgram/infra-kit'
 import { describe, expect, it, jest, mock } from 'bun:test'
-import { getTelemetryErrorMessage, isTransientConnectionError, maskProxyUrl, startWindowedPerformanceLog } from '../bootstrap.js'
+import { getTelemetryErrorMessage, isTransientConnectionError, maskProxyUrl, maskTokenValue, startWindowedPerformanceLog } from '../bootstrap.js'
 
 mock.module('@napgram/infra-kit', async () => {
   return {
@@ -15,6 +15,14 @@ describe('bootstrap utils', () => {
     expect(maskProxyUrl('http://user:pass@host.com/')).toBe('http://user:***@host.com/')
     expect(maskProxyUrl('http://host.com/')).toBe('http://host.com/')
     expect(maskProxyUrl('//invalid-url-user:pass@host.com/')).toBe('//invalid-url-user:***@host.com/')
+  })
+
+  it('maskTokenValue keeps only a prefix plus the length', () => {
+    const token = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+    expect(maskTokenValue(token)).toBe('01234567… (length=64)')
+    expect(maskTokenValue(token)).not.toContain(token)
+    expect(maskTokenValue('short')).toBe('sh… (length=5)')
+    expect(maskTokenValue('')).toBe('(empty)')
   })
 
   it('getTelemetryErrorMessage normalizes errors and message-like values', () => {
