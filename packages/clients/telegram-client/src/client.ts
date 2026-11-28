@@ -172,7 +172,10 @@ export default class Telegram {
     }
     bunRuntime.spawnSync(['rm', '-f', testFile])
 
-    const defaultStorage = joinPath(dataDir, 'session.db')
+    // Each instance must have its own mtcute storage: mtcute persists auth keys
+    // inside this database, so a shared file makes every instance collapse onto
+    // the same account (last writer wins).
+    const defaultStorage = joinPath(dataDir, `session-${this.session.dbId ?? 'new'}.db`)
     const finalStorage = storage || defaultStorage
     const proxyTransport = this.createProxyTransport()
 
