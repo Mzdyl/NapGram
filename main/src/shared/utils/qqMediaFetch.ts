@@ -15,7 +15,9 @@
  *   3. 放弃 → 发可见占位文本 + `logger.warn`（绝不静默）
  */
 
+import { errorMessage } from './errors.js'
 import { withTimeout as withBudget } from './promise.js'
+import { truncateCodeUnits } from './text.js'
 
 /** 直连下载预算：8s（超过就当失败，回退 NapCat）。 */
 export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 8_000
@@ -120,15 +122,9 @@ export function describeMediaSource(data: Record<string, any> | undefined, limit
   for (const key of ['url', 'file', 'file_id', 'path'] as const) {
     const value = data[key]
     if (typeof value === 'string' && value)
-      parts.push(`${key}=${truncate(value, limit)}`)
+      parts.push(`${key}=${truncateCodeUnits(value, limit)}`)
   }
   return parts.length > 0 ? parts.join(' ') : 'none'
-}
-
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error)
-    return error.message
-  return String(error)
 }
 
 /**
@@ -160,7 +156,7 @@ export interface FetchQqMediaOptions {
 export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions = {}): Promise<Uint8Array> {
   const url = normalizeMediaUrl(rawUrl)
   if (!url)
-    throw new MediaFetchError(`unsupported media url: ${truncate(String(rawUrl), 120)}`, { url: String(rawUrl) })
+    throw new MediaFetchError(`unsupported media url: ${truncateCodeUnits(String(rawUrl), 120)}`, { url: String(rawUrl) })
 
   const timeoutMs = options.timeoutMs ?? QQ_MEDIA_DIRECT_TIMEOUT_MS
   const fetchImpl = options.fetchImpl ?? fetch
@@ -182,7 +178,7 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
           ...(headers ? { headers } : {}),
         })),
         timeoutMs,
-        `fetch(${truncate(url, 80)})`,
+        `fetch(${truncateCodeUnits(url, 80)})`,
       )
     }
     catch (error) {
@@ -201,10 +197,10 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
   const elapsedMs = Date.now() - startedAt
   if (!response || !response.ok) {
     options.logger?.warn?.(
-      `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)): ${truncate(url, 160)} — ${errorMessage(lastError)}`,
+      `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)): ${truncateCodeUnits(url, 160)} — ${errorMessage(lastError)}`,
     )
     throw new MediaFetchError(
-      `direct download failed after ${elapsedMs}ms: ${truncate(url, 160)} (${errorMessage(lastError)})`,
+      `direct download failed after ${elapsedMs}ms: ${truncateCodeUnits(url, 160)} (${errorMessage(lastError)})`,
       { url, elapsedMs, cause: lastError },
     )
   }
@@ -214,7 +210,7 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
     buffer = new Uint8Array(await response.arrayBuffer())
   }
   catch (error) {
-    throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncate(url, 160)}`, {
+    throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(url, 160)}`, {
       url,
       elapsedMs: Date.now() - startedAt,
       cause: error,
@@ -222,7 +218,7 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
   }
 
   if (buffer.length === 0) {
-    throw new MediaFetchError(`direct download returned empty body: ${truncate(url, 160)}`, {
+    throw new MediaFetchError(`direct download returned empty body: ${truncateCodeUnits(url, 160)}`, {
       url,
       elapsedMs: Date.now() - startedAt,
     })
@@ -239,8 +235,4 @@ function hostOf(url: string): string | undefined {
   catch {
     return undefined
   }
-}
-
-function truncate(value: string, limit: number): string {
-  return value.length <= limit ? value : `${value.slice(0, limit)}…`
 }

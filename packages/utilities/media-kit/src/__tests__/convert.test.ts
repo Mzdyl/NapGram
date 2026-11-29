@@ -1,3 +1,4 @@
+import { outputWriteFlight } from '@napgram/runtime-kit'
 import { beforeAll, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 
 // 与 src/convert.ts 的 GIF_MAX_FILTER 保持一致（ffmpeg filter 里的逗号需要转义）
@@ -413,5 +414,99 @@ describe('convert', () => {
     await convert.tgs2gif('cleanup_fail', async () => bytes('tgs'))
 
     expect(loggerMocks.warn).toHaveBeenCalledWith(expect.any(Error), '[tgs2gif] Failed to cleanup temp TGS file')
+  })
+})
+
+/**
+ * in-flight 只有一张表：`@napgram/runtime-kit` 的 `outputWriteFlight`（键 = 最终落盘路径）。
+ *
+ * 这里以前有私有的 `inFlightConversions`，main 的 `shared/media/cache.ts` 另有 `inFlightWrites`；
+ * 两者互不相识，但 `CACHE_DIR/tg-gif-<fileId>.gif` 是**两边都能算出来的同一个文件**
+ * （`MediaCache.pathFor('tg-gif-<id>', '.gif')` 与 `video2gif('tg-gif-<id>')`）。
+ * 这几个用例把「登记进共享表」「失败释放」「不串键」钉在这里。
+ */
+describe('cachedConvert 与 main 的 MediaCache 共用一张 in-flight 表', () => {
+  beforeEach(() => {
+    // 这一组不在外层 `describe('convert')` 里，桩要自己重新装一遍（mock 是文件级共享状态）
+    mock.clearAllMocks()
+    fileIOMocks.exists.mockReturnValue(false)
+    fileIOMocks.mkdir.mockResolvedValue(undefined)
+    fileIOMocks.write.mockResolvedValue(0)
+    fileIOMocks.stat.mockResolvedValue({ size: 10 })
+    fileIOMocks.unlink.mockResolvedValue(undefined)
+    fileIOMocks.remove.mockResolvedValue(undefined)
+    fileIOMocks.readBytes.mockResolvedValue(bytes('cached'))
+    ffmpegMocks.convertWithFfmpeg.mockResolvedValue(undefined)
+    tempMocks.file.mockResolvedValue({ path: '/tmp/convert-flight', cleanup: mock().mockResolvedValue(undefined) })
+    outputWriteFlight.clear()
+  })
+
+  it('转换登记在共享表里，键是最终落盘路径（main 那边查的是同一张表）', async () => {
+    let release!: () => void
+    const pending = convert.video2gif(
+      'tg-gif-shared',
+      () => new Promise<Uint8Array>((resolve) => {
+        release = () => resolve(bytes('webm'))
+      }),
+      false,
+    )
+
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(outputWriteFlight.isRunning('/cache/tg-gif-shared.gif')).toBe(true)
+
+    release()
+    expect(await pending).toBe('/cache/tg-gif-shared.gif')
+    expect(outputWriteFlight.isRunning('/cache/tg-gif-shared.gif')).toBe(false)
+  })
+
+  it('转换失败后锁被释放：同一个键第二次能真正重试', async () => {
+    let attempts = 0
+    ffmpegMocks.convertWithFfmpeg.mockImplementation(async () => {
+      attempts++
+      if (attempts === 1)
+        throw new Error('ffmpeg boom')
+    })
+
+    await expect(convert.video2gif('video-retry', async () => bytes('webm'), false)).rejects.toThrow('ffmpeg boom')
+    expect(outputWriteFlight.isRunning('/cache/video-retry.gif')).toBe(false)
+
+    expect(await convert.video2gif('video-retry', async () => bytes('webm'), false)).toBe('/cache/video-retry.gif')
+    expect(attempts).toBe(2)
+  })
+
+  it('不同键互不阻塞：一个键转换挂着，另一个键照常跑完', async () => {
+    let release!: () => void
+    const slow = convert.cached('slow-key', () => new Promise<void>((resolve) => {
+      release = resolve
+    }))
+
+    expect(await convert.cached('fast-key', async () => {})).toBe('/cache/fast-key')
+    expect(outputWriteFlight.isRunning('/cache/slow-key')).toBe(true)
+
+    release()
+    expect(await slow).toBe('/cache/slow-key')
+    expect(outputWriteFlight.isRunning('/cache/slow-key')).toBe(false)
+  })
+
+  it('同一路径已被 main 的落盘先拿到执行权时，转换复用它的结果（不自己再转一遍）', async () => {
+    // 模拟 main 的 MediaCache.store 正握着 '/cache/joined-key'
+    let release!: (value: string | undefined) => void
+    const holder = outputWriteFlight.run<string | undefined>(
+      '/cache/joined-key',
+      () => new Promise(resolve => {
+        release = resolve
+      }),
+    )
+
+    let converted = false
+    const joined = convert.cached('joined-key', async () => {
+      converted = true
+    })
+
+    // main 那条路径写失败时返回的是 undefined；转换侧不能把它当路径用
+    release(undefined)
+    await expect(joined).rejects.toThrow('convert: no output produced for /cache/joined-key')
+    expect(converted).toBe(false)
+    expect(await holder).toBeUndefined()
   })
 })

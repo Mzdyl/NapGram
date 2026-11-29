@@ -49,6 +49,15 @@ export {
 } from './cache.js'
 export type { MediaBytesCache, MediaCache, MediaCacheOptions } from './cache.js'
 /**
+ * **进程内唯一**的产物写入表（`@napgram/runtime-kit` 的 `outputWriteFlight`）。
+ *
+ * 从底包转出，是为了让「只有一张表」这件事可见：`MediaCache.store`（落盘）与
+ * `@napgram/media-kit` 的 `convert.cachedConvert`（转码）登记的都是**同一个 Map**，
+ * 键是最终落盘路径。新增任何「会写同一个产物」的流程都该走它，而不是自己再开一张表。
+ */
+export { outputWriteFlight } from '@napgram/runtime-kit'
+export type { SingleFlight, SingleFlightRunOptions } from '@napgram/runtime-kit'
+/**
  * 语音（silk / ogg）**故意不从 barrel 转出**：`./audio.ts` 依赖 `@napgram/media-kit`
  * （ffmpeg / silk-wasm），而 barrel 的其它使用者 —— 例如只做取字节的 `MediaFeature` ——
  * 不该因为 import 了底包就把整个转码栈拉进模块图（测试里也会连带破掉它们对

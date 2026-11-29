@@ -1,20 +1,25 @@
 /**
  * 带预算的等待 —— `withTimeout` 的唯一实现。
  *
- * 收口前有 4 份各写一遍的实现，**超时语义并不一致**，这里全部保留，
- * 靠参数区分（强行统一会改掉回执文案 / 错误类型）：
+ * 收口前有 6 份各写一遍的实现，**超时语义并不一致**，同名同签名会骗人，所以按下面这张表处理：
  *
- *   | 调用点 | 错误类型 | 超时文案 |
- *   | --- | --- | --- |
- *   | `forward/utils/flashPlaceholder.ts` | `Error` | `` `${label} timed out after ${ms}ms` `` |
- *   | `shared/utils/qqMediaFetch.ts` | `MediaFetchError` | 同上（类型不同：调用方据此发可见占位） |
- *   | `domain/services/QQAccountHealthMonitor.ts` | `Error` | `` `QQ 账号探测超过 ${ms}ms 未返回` ``（无 label） |
- *   | `@napgram/qq-client` 的 `mediaHydration.ts` | `Error` | 同 flashPlaceholder（跨包，见下） |
+ *   | 调用点 | 处理 | 错误类型 | 超时文案 |
+ *   | --- | --- | --- | --- |
+ *   | `forward/utils/flashPlaceholder.ts` | 引用本文件 | `Error` | `` `${label} timed out after ${ms}ms` `` |
+ *   | `shared/utils/qqMediaFetch.ts` | 薄封装（传 `makeError`） | `MediaFetchError` | 同上（类型不同：调用方据此发可见占位） |
+ *   | `domain/services/QQAccountHealthMonitor.ts` | 引用本文件（传 `timeoutMessage`） | `Error` | `` `QQ 账号探测超过 ${ms}ms 未返回` ``（无 label） |
+ *   | `forward/handlers/senderHeader.ts` | 引用本文件（传 `timeoutMessage`） | `Error` | `` `timeout after ${ms}ms` ``（原文案，非默认文案） |
+ *   | `forward/services/MessageMapper.ts` | **改名** `withNullOnTimeout` | 不抛错，超时 resolve `null` | — |
+ *   | `@napgram/qq-client` 的 `mediaHydration.ts` | 跨包，未改（见下） | `Error` | 同 flashPlaceholder |
  *
  * 为什么 `@napgram/qq-client` 那份没有改成引用：那个包是零 workspace 依赖的叶子包
  * （`packages/clients/qq-client/package.json` 里只有 `@naplink/naplink`），
  * 它既 import 不到本文件，也 import 不到 `@napgram/infra-kit`；跨包引用要新增依赖边
  * 并重装依赖，超出「收敛重复实现」的范围。
+ *
+ * 同理没收 `@napgram/logger-kit/telemetry.ts` 的 `withTimeout`：它的契约是
+ * 「超时 resolve `false`」（`Promise<T | false>`，flush/shutdown 用），连抛错都没有，
+ * 与本文件的 reject 语义相反；且 logger-kit 也是本文件的**上游**包，不能反向依赖。
  *
  * 三条不变量（与收口前的每一份都一致，别在这里改）：
  *   1. `timeoutMs` 非有限值或 ≤ 0 时**原样返回入参**（同一个 Promise 对象，不包一层）。

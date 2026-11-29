@@ -153,6 +153,7 @@ export function createGracefulShutdown(options: GracefulShutdownOptions): Gracef
       try {
         exit(0)
       }
+      // 已经在强制退出路径上：exit 抛错也没有下一步可做，吞掉即可
       catch {}
     }, forceExitTimeoutMs)
     unrefTimer(watchdog)

@@ -4,7 +4,6 @@ import type { NapCatMediaClient } from './types.js'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import {
   describeMediaSource,
-  errorMessage,
   fetchQqMedia,
   MediaFetchError,
   normalizeMediaUrl,
@@ -12,6 +11,7 @@ import {
   QQ_MEDIA_VIDEO_TIMEOUT_MS,
   resolveNapCatFileId,
 } from '../utils/qqMediaFetch.js'
+import { errorMessage } from '../utils/errors.js'
 import { mediaFileCodeCandidates } from '../utils/napcatMedia.js'
 import { downloadMediaDirect } from './download.js'
 import { fetchMediaByCode, fetchNapCatFileById, findReadableNapCatPath } from './napcat.js'

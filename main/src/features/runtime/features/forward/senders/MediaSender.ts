@@ -3,11 +3,11 @@ import type { FileNormalizer } from './FileNormalizer.js'
 import type { RichHeaderBuilder } from './RichHeaderBuilder.js'
 import { toTelegramAnimationMp4 } from '@napgram/media-kit'
 import { telegramSend } from '../../../../../shared/utils/index.js'
+import { errorMessage } from '../../../../../shared/utils/errors.js'
 import {
   AUDIO_FETCH_FAILED_TEXT,
   describeMediaSource,
   IMAGE_FETCH_FAILED_TEXT,
-  errorMessage,
   VIDEO_FETCH_FAILED_TEXT,
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { env } from '../../../capabilities/env.js'

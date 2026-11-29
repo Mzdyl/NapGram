@@ -61,14 +61,4 @@ export class AuthManager {
       }
     }
   }
-
-  /**
-   * Phase 2: 支持数据库 Access Token
-   */
-  // async authenticateWithAccessToken(token: string): Promise<AuthResult> {
-  //     const accessToken = await db.accessToken.findFirst({
-  //         where: { token, isActive: true }
-  //     });
-  //     ...
-  // }
 }

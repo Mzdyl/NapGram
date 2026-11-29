@@ -33,6 +33,7 @@ export async function createTempFile(options?: { postfix?: string, prefix?: stri
       try {
         await runtimeFileIO.remove(filePath, { force: true })
       }
+      // 清理是尽力而为：临时文件已不存在 / 无权删除，都不能让调用方跟着失败
       catch {}
     },
   }

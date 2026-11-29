@@ -1,6 +1,6 @@
-import type { BunFileIO } from '@napgram/runtime-kit'
+import type { BunFileIO, SingleFlight } from '@napgram/runtime-kit'
 import type { MediaLogger } from './types.js'
-import { runtimeFileIO } from '@napgram/runtime-kit'
+import * as runtimeKit from '@napgram/runtime-kit'
 import { basename, joinPath } from '../utils/path.js'
 
 /**
@@ -16,9 +16,30 @@ import { basename, joinPath } from '../utils/path.js'
  *   - gif 产物落在 `CACHE_DIR`：`convert.video2gif` 就是往那儿写的，NapCat 侧按路径读；
  *   - 发布产物落在 `DATA_DIR/temp`：要被 Web 静态目录以 `/temp/<文件名>` 提供。
  *
- * in-flight 与 `cachedConvert` 的**不冲突**：那边按「转换目标路径」合并 ffmpeg，
- * 这边按「落盘目标路径」合并写入，两者路径不同，谁也不占谁的键。转换仍然只由
- *       `convert.video2gif` 执行（它自己的去重照旧生效），这里只负责「查缓存 / 落盘」。
+ * ## in-flight 只有一张表（这次合并的重点）
+ *
+ * 表在 `@napgram/runtime-kit` 的 `outputWriteFlight`，键是**最终落盘路径**。这里登记
+ * 写入产物，`@napgram/media-kit` 的 `convert.cachedConvert` 登记转码产物 —— 两边是同一个
+ * Map 实例。以前各有一张表（这边的 `inFlightWrites`、那边的 `inFlightConversions`），
+ * 而**两者的键空间是同一个文件路径空间**，最典型的就是 `CACHE_DIR/tg-gif-<fileId>.gif`：
+ * `MediaCache.pathFor('tg-gif-<fileId>', '.gif')` 与 `convert.video2gif('tg-gif-<fileId>')`
+ * 算出来的是同一个文件。两张互不相识的表意味着两路可以同时对同一个文件跑生产
+ * （ffmpeg 直写目标文件 → 互相截断，拿到半个 gif），或者一边已经写好、另一边还在转。
+ *
+ * ## CACHE_DIR 上的键空间（谁写哪个前缀，一目了然）
+ *
+ *   tg-gif-<fileId>.gif          `MediaPreparer.gifCache`（本文件）**与** `convert.video2gif`
+ *                                （`mediaPrepare/animation.ts`）—— 同一路径，共用一张表
+ *   qq-sticker-<id>.webp         `TelegramSender.stickerCache`（`createMediaBytesCache`）
+ *   qq-gif-<id>.mp4              `@napgram/media-kit` 的 `encoding/animation.ts`（自己查自己写）
+ *   tg-sticker-<fileId>.{gif,png}
+ *   tgs-sticker-<ts>.gif          `@napgram/media-kit` 的 `convert.*`（键由 message-kit /
+ *   video-sticker-<ts>.gif        web-interfaces 给，同一套 `<key><ext>` 落盘规则）
+ *   avatar_<userId>.jpg
+ *   tg-image-/tg-video-/…        `publishMediaBytes`，落在 `DATA_DIR/temp`（不同目录，不撞）
+ *
+ * 新增键一律带类别前缀；跨目录/跨前缀不需要合并，**跨前缀也不要指望「不会撞」** ——
+ * 撞不撞由最终路径决定，不由前缀决定。
  */
 
 /** 键里的 id 长度上限：文件名上限 255，留出 kind 前缀与扩展名的余量。 */
@@ -33,17 +54,28 @@ const UNSAFE_ID_CHARS = /[\\/?#%\s]/g
 /**
  * `produce()` 的默认超时：60 秒。
  *
- * `store` 用一个模块级 in-flight 表按目标路径合并并发写入，但那张表只在 job **落地**
- * 时才清 —— `produce` 永不 resolve 时 job 永不落地，这个键就被永久锁死（后续同键请求
- * 全部挂在同一个卡死的 Promise 上，连带占住内存）。所以必须给 produce 一道超时护栏。
+ * 共享表只在生产**落地**时才清表项 —— `produce` 永不 resolve 时这一路永不落地，键就被
+ * 锁死（后续同键请求全部挂在同一个卡死的 Promise 上，连带占住内存）。所以落盘这一侧
+ * 必须给生产一道超时护栏（表本身不设上限：转码跑几分钟是正常耗时，见 `outputWriteFlight`）。
  */
 const DEFAULT_PRODUCE_TIMEOUT_MS = 60_000
 
-/** `produce()` 超时的哨兵：与「合法返回 undefined」区分开（返回 undefined 是正常语义）。 */
-const PRODUCE_TIMED_OUT = Symbol('media-cache:produce-timeout')
+/**
+ * 取进程内唯一那张表。
+ *
+ * 用名字空间读而不是解构导入：单测里 `mock.module('@napgram/runtime-kit', …)` 常常只给
+ * `runtimeFileIO`（`MediaFeature` / senders 那一批窄 mock），解构导入会在 import 期就拿到
+ * undefined。取不到表时**退化为「不合并」**——宁可少合并，也不在这里悄悄长回第二张私有表。
+ */
+function outputFlight(): SingleFlight | undefined {
+  const candidate = (runtimeKit as { outputWriteFlight?: SingleFlight }).outputWriteFlight
+  return typeof candidate?.run === 'function' ? candidate : undefined
+}
 
-/** 同一路径上正在进行的写入/发布：并发到达的第二个调用直接复用第一路的 Promise。 */
-const inFlightWrites = new Map<string, Promise<string | undefined>>()
+/** 超时按名字判断：mock 换掉模块时 `instanceof` 会拿到 undefined。 */
+function isProduceTimeout(err: unknown): boolean {
+  return (err as { name?: string } | undefined)?.name === 'SingleFlightTimeoutError'
+}
 
 /**
  * 统一键规则：`<kind>-<id>`。
@@ -170,7 +202,7 @@ export interface MediaCacheOptions {
 }
 
 export function createMediaCache(options: MediaCacheOptions): MediaCache {
-  const fileIO: BunFileIO = options.fileIO ?? runtimeFileIO
+  const fileIO: BunFileIO = options.fileIO ?? runtimeKit.runtimeFileIO
   const { dir, logger } = options
   const produceTimeoutMs = options.produceTimeoutMs ?? DEFAULT_PRODUCE_TIMEOUT_MS
 
@@ -200,25 +232,6 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
     }
   }
 
-  /** `produce()` + 超时护栏。超时返回哨兵（不抛错：缓存永远不是失败点）。 */
-  const produceWithTimeout = async (
-    produce: () => Promise<Uint8Array | string | undefined>,
-  ): Promise<Uint8Array | string | undefined | typeof PRODUCE_TIMED_OUT> => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      return await Promise.race([
-        produce(),
-        new Promise<typeof PRODUCE_TIMED_OUT>((resolve) => {
-          timer = setTimeout(() => resolve(PRODUCE_TIMED_OUT), produceTimeoutMs)
-        }),
-      ])
-    }
-    finally {
-      if (timer !== undefined)
-        clearTimeout(timer)
-    }
-  }
-
   return {
     dir,
     pathFor,
@@ -230,25 +243,20 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
 
     async store(key, ext, produce) {
       const target = pathFor(key, ext)
-      const running = inFlightWrites.get(target)
-      if (running)
-        return await running
 
-      const job = (async () => {
+      /**
+       * 这一路的完整工作：查命中 → 生产 → staging + rename。
+       *
+       * 命中/超时/写失败都按「没有可落盘的东西」返回 undefined（缓存永远不是失败点）。
+       * 超时现在是共享表的责任（`timeoutMs`），它盖住整个 job：local 写盘也一并算在里面，
+       * 但 60s 对一次本地 write+rename 是天文数字 —— 真正会挂住的只有 `produce`。
+       */
+      const job = async (): Promise<string | undefined> => {
         // 先看命中：命中就不该再产生任何副作用（不下载、不转码、不读源）
         if (await has(target))
           return target
 
-        const produced = await produceWithTimeout(produce)
-        if (produced === PRODUCE_TIMED_OUT) {
-          // `${target}.part-*` 是本次唯一可能留下的痕迹，但这里还没开始写，不需要清理。
-          // 关键是别返回 staging / 别占住键：job 落地后 finally 会把 in-flight 记录删掉。
-          logger?.warn?.(
-            `[media-cache] produce() timed out after ${produceTimeoutMs}ms for ${target}, releasing the key`,
-          )
-          return undefined
-        }
-        const input = produced
+        const input = await produce()
         if (!input)
           return undefined
         // 已经是本进程可读路径 / 可访问 URL：不复制、不落盘（与 publishMediaBytes 的旧语义一致）
@@ -285,15 +293,24 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
           return undefined
         }
         return target
-      })()
-
-      inFlightWrites.set(target, job)
-      try {
-        return await job
       }
-      finally {
-        // 无论成功、失败还是超时：这个键必须能被后续请求重新拿到（超时也不锁键）。
-        inFlightWrites.delete(target)
+
+      const flight = outputFlight()
+      // 只有「整个 runtime-kit 被测试 mock 掉」时才会没有表：退化为不合并，功能照旧
+      if (!flight)
+        return await job()
+
+      try {
+        return await flight.run(target, job, { timeoutMs: produceTimeoutMs })
+      }
+      catch (err) {
+        // 超时只是这一路的终点：表项已由共享表删掉，键不锁死，后续同键请求能重新跑。
+        if (!isProduceTimeout(err))
+          throw err
+        logger?.warn?.(
+          `[media-cache] produce() timed out after ${produceTimeoutMs}ms for ${target}, releasing the key`,
+        )
+        return undefined
       }
     },
   }
@@ -318,7 +335,7 @@ export interface MediaBytesCache {
 
 export function createMediaBytesCache(options: MediaCacheOptions): MediaBytesCache {
   const cache = createMediaCache(options)
-  const fileIO: BunFileIO = options.fileIO ?? runtimeFileIO
+  const fileIO: BunFileIO = options.fileIO ?? runtimeKit.runtimeFileIO
   const { logger } = options
 
   /** 路径 → 字节。空文件当作未命中：那是一个写了一半的痕迹，不是可用的缓存。 */

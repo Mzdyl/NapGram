@@ -1,4 +1,5 @@
 import { ResizeFilterType, ResizeFit, Transformer } from '@napi-rs/image'
+import { outputWriteFlight } from '@napgram/runtime-kit'
 import { fileTypeFromBuffer } from 'file-type'
 import { runtimeFileIO } from './bun-file-io.js'
 import convertWithFfmpeg from './encoding/convertWithFfmpeg.js'
@@ -16,12 +17,35 @@ async function ensureCacheDir() {
     }
 }
 
-// 同一个 key 正在转换时复用同一个 Promise：两条消息在转换完成前并发到达（同一条动图被连发两次、
-// 或 TG 侧同一 fileId 重投递）时，原来的实现会让两路 ffmpeg 同时跑、同时写同一个输出文件。
-// ffmpeg 直写目标文件，并发写会互相截断，最后拿到的是半个 gif。
-const inFlightConversions = new Map<string, Promise<string>>()
-
-// 首先查找缓存，要是缓存中没有的话执行第二个参数的方法转换到缓存的文件
+/**
+ * in-flight 合并用的是**进程内唯一那张表**：`@napgram/runtime-kit` 的 `outputWriteFlight`。
+ *
+ * 以前这里有一张私有的 `inFlightConversions`，main 那边（`shared/media/cache.ts`）另有一张
+ * `inFlightWrites` —— 两张表互不相识，而它们的键空间**是同一个文件路径空间**：
+ *
+ *   CACHE_DIR/<key>            谁写的（键由调用方给，扩展名由下面各自的 convert.* 拼）
+ *   ─────────────────────────  ────────────────────────────────────────────────────────
+ *   tg-gif-<fileId>.gif        main `mediaPrepare/animation.ts`（TG 动图 → QQ）
+ *   tg-sticker-<fileId>.gif    message-kit `converter.ts`（TG 视频贴纸 / TGS → QQ）
+ *   tg-sticker-<fileId>.png    message-kit `converter.ts`（TG 静态贴纸 → QQ，`cachedBuffer`）
+ *   tgs-sticker-<ts>.gif       message-kit 拿不到稳定 id 时的一次性键
+ *   video-sticker-<ts>.gif     同上
+ *   avatar_<userId>.jpg        web-interfaces `telegramAvatar.ts`（`cachedBuffer`）
+ *   <key>@50.png / @50.gif     `convert.customEmoji` 的小尺寸变体
+ *
+ * 另一套（现在是同一张表）在 main：`shared/media/cache.ts` 的 `MediaCache.store`，键是
+ * **落盘路径**，在 CACHE_DIR 上是 `tg-gif-<fileId>.gif`（`MediaPreparer.gifCache`）与
+ * `qq-sticker-<id>.webp`（`TelegramSender.stickerCache`），另有 `DATA_DIR/temp/<key><ext>`
+ * （`publishMediaBytes`，不同目录不会撞）。`qq-gif-<id>.mp4` 由 `encoding/animation.ts` 自己
+ * 写自己查，不走这张表。
+ *
+ * 重叠面就是 `tg-gif-<fileId>.gif`：main 与这里都能算出这个路径。谁先拿到执行权谁生产，
+ * 另一路直接复用结果（返回的可能是 undefined —— 那是 main 那条「写不进去就当没有」的语义）。
+ *
+ * 注意：表**不带超时**。ffmpeg / tgs2gif / sharp 跑几分钟是正常耗时，裁掉等于丢产物；
+ * 需要上限的是 main 的 `MediaCache.store`（它在 `run()` 上传 `timeoutMs`）。
+ * `convert` 内部不要再对同一个键调 `run()`（自己等自己）。
+ */
 async function cachedConvert(key: string, convert: (outputPath: string) => Promise<any>) {
     await ensureCacheDir()
     const convertedPath = joinPath(CACHE_PATH, key)
@@ -29,25 +53,19 @@ async function cachedConvert(key: string, convert: (outputPath: string) => Promi
         return convertedPath
     }
 
-    const running = inFlightConversions.get(convertedPath)
-    if (running)
-        return running
-
-    const job = (async () => {
-        try {
-            // 拿到「执行权」后再确认一次：上一路可能刚好在这一刻写完
-            if (!await runtimeFileIO.exists(convertedPath)) {
-                await convert(convertedPath)
-            }
-            return convertedPath
+    const produced = await outputWriteFlight.run<string | undefined>(convertedPath, async () => {
+        // 拿到「执行权」后再确认一次：上一路可能刚好在这一刻写完
+        if (!await runtimeFileIO.exists(convertedPath)) {
+            await convert(convertedPath)
         }
-        finally {
-            inFlightConversions.delete(convertedPath)
-        }
-    })()
+        return convertedPath
+    })
 
-    inFlightConversions.set(convertedPath, job)
-    return job
+    // 共享表里的结果可能是 main 那一侧给的 undefined（它写失败就按「没有产物」返回）。
+    // 绝不能把 undefined 当路径往上交：调用方会拿它去 readBytes。
+    if (typeof produced !== 'string' || produced.length === 0)
+        throw new Error(`convert: no output produced for ${convertedPath}`)
+    return produced
 }
 
 // ── Telegram 原生贴纸（static sticker）──────────────────────────────────────

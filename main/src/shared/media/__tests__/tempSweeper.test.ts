@@ -5,7 +5,11 @@ import {
   isTempSweeperRunning,
   startTempSweeper,
   sweepTempDirs,
+  TEMP_SWEEP_BATCH_DELAY_MS,
+  TEMP_SWEEP_BATCH_SIZE,
+  TEMP_SWEEP_INITIAL_DELAY_MS,
   TEMP_SWEEP_INTERVAL_MS,
+  TEMP_SWEEP_MAX_DELETED_PER_RUN,
   TEMP_SWEEP_TTL_MS,
 } from '../tempSweeper.js'
 
@@ -14,7 +18,9 @@ import {
  *   - 按 mtime 判龄，超过 TTL 的**普通文件**删除；
  *   - 新文件（以及 `.part-*` staging）一律保留；
  *   - 目录、读不到 mtime 的东西都不动；
- *   - 启动时先跑一次，之后按 interval 跑，`stop()` 之后不再跑。
+ *   - 首跑**延后**（`initialDelayMs`，启动路径给 10s），之后按 interval 跑，`stop()` 之后不再跑；
+ *   - 删除分批（`batchSize` / `batchDelayMs`）且有单次上限（`maxDeletedPerRun`）：绝不为了
+ *     一次清干净把磁盘 IO 占满（线上实证：首次全量清理把 NapCat 就绪从 +3.4s 拖到 +16s）。
  */
 
 const HOUR = 60 * 60 * 1000
@@ -184,7 +190,114 @@ describe('sweepTempDirs（按 mtime 的 TTL 清理）', () => {
   })
 })
 
-describe('startTempSweeper（启动跑一次 + 定时跑）', () => {
+/** n 个早就过期的普通文件（默认名 `f0.bin`…）。 */
+function staleFiles(count: number, now: number, size = 10): Record<string, FakeEntry> {
+  const out: Record<string, FakeEntry> = {}
+  for (let i = 0; i < count; i++)
+    out[`/cache/f${i}.bin`] = { size, mtimeMs: now - 7 * HOUR }
+  return out
+}
+
+describe('分批删除 + 单次上限（别一次占满磁盘 IO）', () => {
+  it('默认参数：每批 200 个 / 之间 50ms / 单次最多 5000 个', () => {
+    expect(TEMP_SWEEP_BATCH_SIZE).toBe(200)
+    expect(TEMP_SWEEP_BATCH_DELAY_MS).toBe(50)
+    expect(TEMP_SWEEP_MAX_DELETED_PER_RUN).toBe(5000)
+    expect(TEMP_SWEEP_INITIAL_DELAY_MS).toBe(10 * 1000)
+  })
+
+  it('③ 每删满 batchSize 个就让出 batchDelayMs（最后一批不白等）', async () => {
+    const now = Date.now()
+    const io = fakeFileIO(staleFiles(5, now))
+    const sleeps: number[] = []
+    const deletedWhenSleeping: number[] = []
+
+    const result = await sweepTempDirs({
+      dirs: ['/cache'],
+      fileIO: io,
+      now: () => now,
+      batchSize: 2,
+      batchDelayMs: 50,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        deletedWhenSleeping.push(io.unlinked.length)
+      },
+    })
+
+    expect(result.deleted).toBe(5)
+    // 5 个 / 每批 2 个 → 让出 2 次（删第 3 个、第 5 个之前），删完不收尾再等一次
+    expect(sleeps).toEqual([50, 50])
+    // 让出的时机：每次都已经正好删掉一批
+    expect(deletedWhenSleeping).toEqual([2, 4])
+    expect(io.entries.size).toBe(0)
+  })
+
+  it('batchSize / batchDelayMs / maxDeletedPerRun 非法时走默认值（不炸）', async () => {
+    const now = Date.now()
+    const io = fakeFileIO(staleFiles(3, now))
+    const sleeps: number[] = []
+
+    const result = await sweepTempDirs({
+      dirs: ['/cache'],
+      fileIO: io,
+      now: () => now,
+      batchSize: 0,
+      batchDelayMs: -1,
+      maxDeletedPerRun: Number.NaN,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+      },
+    })
+
+    // 3 个文件撞不到默认的 200 / 5000，也就没有让出，但全部删掉
+    expect(result.deleted).toBe(3)
+    expect(result.truncated).toBe(false)
+    expect(sleeps).toEqual([])
+  })
+
+  it('④ 单次最多删 maxDeletedPerRun 个：撞上限返回 truncated，剩下的留给下一轮', async () => {
+    const now = Date.now()
+    const io = fakeFileIO(staleFiles(10, now))
+    const options = {
+      dirs: ['/cache'],
+      fileIO: io,
+      now: () => now,
+      maxDeletedPerRun: 4,
+      sleep: async () => {},
+    }
+
+    const first = await sweepTempDirs(options)
+    expect(first.deleted).toBe(4)
+    expect(first.truncated).toBe(true)
+    expect(first.scanned).toBe(4)
+    expect(io.entries.size).toBe(6)
+
+    const second = await sweepTempDirs(options)
+    expect(second.deleted).toBe(4)
+    expect(second.truncated).toBe(true)
+
+    const third = await sweepTempDirs(options)
+    expect(third.deleted).toBe(2)
+    // 正好清完（没撞上限）就不算 truncated
+    expect(third.truncated).toBe(false)
+    expect(io.entries.size).toBe(0)
+  })
+
+  it('耗时进结果（日志那条 in Yms 的取值来源）', async () => {
+    const base = Date.now()
+    let calls = 0
+    // 第 1 次调用取「现在」判龄，第 2 次调用取结束时的时间
+    const clock = () => base + (calls++ === 0 ? 0 : 123)
+    const io = fakeFileIO({ '/cache/old.gif': { size: 2048, mtimeMs: base - 7 * HOUR } })
+
+    const result = await sweepTempDirs({ dirs: ['/cache'], fileIO: io, now: clock })
+
+    expect(result.deleted).toBe(1)
+    expect(result.elapsedMs).toBe(123)
+  })
+})
+
+describe('startTempSweeper（首跑延后 + 定时跑）', () => {
   let handle: ReturnType<typeof startTempSweeper> | undefined
 
   afterEach(() => {
@@ -192,7 +305,7 @@ describe('startTempSweeper（启动跑一次 + 定时跑）', () => {
     handle = undefined
   })
 
-  it('启动时立刻跑一次，然后按 interval 继续跑；stop() 之后停下', async () => {
+  it('默认（initialDelayMs=0）立刻跑一次，然后按 interval 继续跑；stop() 之后停下', async () => {
     const now = Date.now()
     const io = fakeFileIO({
       '/cache/old.gif': { size: 1, mtimeMs: now - 7 * HOUR },
@@ -208,7 +321,7 @@ describe('startTempSweeper（启动跑一次 + 定时跑）', () => {
     })
 
     expect(isTempSweeperRunning()).toBe(true)
-    // 启动那次是异步的：等它落地
+    // 首跑是异步的：等它落地
     await new Promise(resolve => setTimeout(resolve, 5))
     expect(io.entries.has('/cache/old.gif')).toBe(false)
     expect((logger.info as any).mock.calls.length).toBeGreaterThanOrEqual(1)
@@ -221,6 +334,92 @@ describe('startTempSweeper（启动跑一次 + 定时跑）', () => {
     handle.stop()
     handle = undefined
     expect(isTempSweeperRunning()).toBe(false)
+  })
+
+  it('① 启动路径（initialDelayMs>0）不在启动窗口里动手：延迟内一个文件都没碰', async () => {
+    const now = Date.now()
+    const io = fakeFileIO({
+      '/cache/old.gif': { size: 1, mtimeMs: now - 7 * HOUR },
+    })
+    const logger = quietLogger()
+
+    handle = startTempSweeper({
+      dirs: ['/cache'],
+      fileIO: io,
+      logger,
+      intervalMs: HOUR,
+      initialDelayMs: 40,
+      now: () => now,
+      force: true,
+    })
+
+    expect(isTempSweeperRunning()).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    // 启动窗口里：文件还在、没有任何清理日志
+    expect(io.entries.has('/cache/old.gif')).toBe(true)
+    expect((logger.info as any).mock.calls.length).toBe(0)
+    expect(io.unlinked).toEqual([])
+    // 但首跑已经排上了（留在 debug 里，排查时能看见）
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('deferred'))
+  })
+
+  it('② 实例就绪、延迟到点后才跑，日志带耗时；stop() 之后不再跑', async () => {
+    const now = Date.now()
+    const io = fakeFileIO({
+      '/cache/old.gif': { size: 1, mtimeMs: now - 7 * HOUR },
+    })
+    const logger = quietLogger()
+
+    handle = startTempSweeper({
+      dirs: ['/cache'],
+      fileIO: io,
+      logger,
+      intervalMs: 10,
+      initialDelayMs: 20,
+      now: () => now,
+      force: true,
+    })
+
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(io.entries.has('/cache/old.gif')).toBe(false)
+    const messages = (logger.info as any).mock.calls.map((call: any[]) => String(call[0]))
+    expect(messages.length).toBeGreaterThanOrEqual(1)
+    // `[temp-sweeper] deleted N file(s) / X MB in Yms`
+    expect(messages[0]).toMatch(/^\[temp-sweeper] deleted 1 file\(s\) \/ 1B in \d+ms \(/)
+
+    handle.stop()
+    handle = undefined
+    expect(isTempSweeperRunning()).toBe(false)
+
+    const callsAfterStop = (logger.info as any).mock.calls.length
+    io.entries.set('/cache/old2.gif', { size: 2, mtimeMs: now - 8 * HOUR })
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(io.entries.has('/cache/old2.gif')).toBe(true)
+    expect((logger.info as any).mock.calls.length).toBe(callsAfterStop)
+  })
+
+  it('stop() 能取消还没到点的首跑（退出路径不留 sweep）', async () => {
+    const now = Date.now()
+    const io = fakeFileIO({
+      '/cache/old.gif': { size: 1, mtimeMs: now - 7 * HOUR },
+    })
+    const logger = quietLogger()
+
+    handle = startTempSweeper({
+      dirs: ['/cache'],
+      fileIO: io,
+      logger,
+      intervalMs: HOUR,
+      initialDelayMs: 20,
+      now: () => now,
+      force: true,
+    })
+    handle.stop()
+    handle = undefined
+
+    await new Promise(resolve => setTimeout(resolve, 45))
+    expect(io.entries.has('/cache/old.gif')).toBe(true)
+    expect((logger.info as any).mock.calls.length).toBe(0)
   })
 
   it('重复 start 返回同一个 handle（一个进程只需要一个 sweeper）', () => {

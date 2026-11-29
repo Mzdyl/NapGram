@@ -73,16 +73,10 @@ export interface AddTargetPickerButton {
   data: string
 }
 
-/** 旧名字：按钮结构不区分群/好友 */
-export type AddGroupPickerButton = AddTargetPickerButton
-
 export interface AddTargetOption {
   id: string
   name?: string
 }
-
-/** 旧名字：群列表选项 */
-export type AddGroupOption = AddTargetOption
 
 export interface AddTargetPickerSession {
   nonce: string
@@ -91,9 +85,6 @@ export interface AddTargetPickerSession {
   createdAt: number
   expiresAt: number
 }
-
-/** 旧名字：会话结构不区分群/好友 */
-export type AddGroupPickerSession = AddTargetPickerSession
 
 export interface AddTargetPickerPage {
   text: string
@@ -106,9 +97,6 @@ export interface AddTargetPickerPage {
   page: number
   totalPages: number
 }
-
-/** 旧名字 */
-export type AddGroupPickerPage = AddTargetPickerPage
 
 export function callbackPrefixFor(chatType: AddTargetChatType): string {
   return CALLBACK_PREFIX_BY_CHAT_TYPE[chatType]

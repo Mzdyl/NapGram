@@ -1,4 +1,4 @@
-import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
+import type { MessageContent } from '@napgram/message-kit'
 
 /**
  * 「整条消息一个可发送的段都没有」时的兜底文案。

@@ -38,6 +38,7 @@ export class InFlightTracker {
         try {
           waiter()
         }
+        // 单个 waiter 抛错不能连累后面的等待者：逐个调用、逐个吞掉
         catch {}
       }
     }

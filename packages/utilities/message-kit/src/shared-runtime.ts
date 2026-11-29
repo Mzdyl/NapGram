@@ -6,6 +6,3 @@ import type { IInstance as Instance } from '@napgram/runtime-kit'
 
 export type { Instance }
 export { db, schema, eq, env, getLogger, convert }
-
-// QQ face emoji map — loaded from infra-kit's qface data if available at runtime
-export const qface: Record<number, string> = {}

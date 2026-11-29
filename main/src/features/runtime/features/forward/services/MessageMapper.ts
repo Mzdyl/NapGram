@@ -310,7 +310,7 @@ export class ForwardMapper {
     }
 
     try {
-      const referenced = await this.withTimeout(client.getMessage(messageId), REPLY_PREVIEW_TIMEOUT_MS)
+      const referenced = await this.withNullOnTimeout(client.getMessage(messageId), REPLY_PREVIEW_TIMEOUT_MS)
       rememberReplyPreview(messageId, buildReplyPreviewFromMessage(referenced))
       this.logger.debug(`Reply preview resolved from get_msg: ${messageId}`)
     }
@@ -340,8 +340,14 @@ export class ForwardMapper {
     }
   }
 
-  /** 取引用是**锦上添花**：超时就当取不到，绝不拖住这条消息的转发 */
-  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  /**
+   * 取引用是**锦上添花**：超时就当取不到，绝不拖住这条消息的转发。
+   *
+   * 与 `shared/utils/promise.ts` 的 `withTimeout` **语义不同**（那个超时是 reject）：
+   * 这里把超时折成 `null`，调用方据此走「引用预览为空」的既有分支。名字里带
+   * `Null` 就是为了别让人误以为它能直接换掉共享实现。
+   */
+  private async withNullOnTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       return await Promise.race([

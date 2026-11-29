@@ -1595,15 +1595,37 @@ describe('forwardFeature', () => {
       expect(render({ type: 'file', data: {} })).toBe('[文件:文件]')
       expect(render({ type: 'at', data: { userName: 'Alice' } })).toBe('@Alice')
       expect(render({ type: 'at', data: { userId: '123' } })).toBe('@123')
-      expect(render({ type: 'face', data: { text: '😊' } })).toBe('😊')
+      // 与 QQ→TG 同一套判定：@全体成员 不是真实 UIN，别把 `all`/`-1` 当地址发出去
+      expect(render({ type: 'at', data: { userId: 'all', userName: '全体成员', isAll: true } })).toBe('@全体成员')
+      expect(render({ type: 'at', data: { userId: '-1' } })).toBe('@全体成员')
+      // 表情名走共享名字表（旧私有副本只认 data.text），TG→QQ 一侧不挂 t.me 链接
+      expect(render({ type: 'face', data: { text: '😊' } })).toBe('[😊]')
+      expect(render({ type: 'face', data: { id: 349 } })).toBe('[/坚强]')
       expect(render({ type: 'face', data: {} })).toBe('[表情]')
-      expect(render({ type: 'reply', data: { messageId: '42', text: 'ref' } })).toBe('(回复 42:ref)')
-      expect(render({ type: 'reply', data: { messageId: '42' } })).toBe('(回复 42)')
+      // 引用只出「昵称 + 摘要」，**绝不印数字 id**：旧私有副本这里是 `(回复 42:ref)` / `(回复 42)`
+      expect(render({ type: 'reply', data: { messageId: '42', text: 'ref' } })).toBe('(回复：ref…)')
+      expect(render({ type: 'reply', data: { messageId: '42' } })).toBe('(回复了一条消息)')
+      expect(render({ type: 'reply', data: { messageId: '42', senderName: '张三', text: 'ref' } })).toBe('(回复 张三：ref…)')
       expect(render({ type: 'forward', data: { messages: [1, 2, 3] } })).toBe('[转发消息x3]')
       expect(render({ type: 'forward', data: { id: 'resid', messages: [] } })).toBe('[转发消息]')
       expect(render({ type: 'forward', data: {} })).toBe('[转发消息]')
       expect(render({ type: 'location', data: { title: 'Home', latitude: 30.5, longitude: 120.1 } })).toBe('[位置:Home 30.5,120.1]')
       expect(render({ type: 'unknown', data: {} })).toBe('[unknown]')
+    })
+
+    it('输出里不出现任何消息数字 id（引用/未知段全覆盖）', () => {
+      const { feature } = buildFeature()
+      const render = (feature as any).renderContent.bind(feature)
+      const OUT = [
+        render({ type: 'reply', data: { messageId: '728491635', senderName: '张三', text: '你好' } }),
+        render({ type: 'reply', data: { messageId: '728491635' } }),
+        render({ type: 'text', data: { text: '' } }),
+        render({ type: 'face', data: {} }),
+      ]
+      for (const out of OUT) {
+        expect(out).not.toContain('728491635')
+        expect(out).not.toMatch(/回复\s*\d/)
+      }
     })
   })
 

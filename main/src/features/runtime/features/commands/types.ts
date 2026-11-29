@@ -32,11 +32,3 @@ export interface Command {
   // 向后兼容：adminOnly 自动映射为 level: 1 (ADMIN)
   adminOnly?: boolean
 }
-
-/**
- * 待处理的交互式命令
- */
-export interface PendingAction {
-  action: 'bind' | 'unbind'
-  threadId?: number
-}

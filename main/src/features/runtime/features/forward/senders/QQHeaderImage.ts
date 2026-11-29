@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { describeError } from '../../../../../shared/utils/errors.js'
 import { md5Hex } from '../../../capabilities/hashing.js'
 import { getLogger } from '../../../capabilities/logging.js'
 
@@ -21,17 +22,6 @@ const logger = getLogger('ForwardFeature')
  * `await import(CANVAS_MODULE)`），装不上/加载失败就降级成文本头。
  */
 const CANVAS_MODULE = '@napi-rs/' + 'canvas'
-
-/**
- * 失败原因摘要：日志里要能一眼分出「包没进镜像」（ERR_MODULE_NOT_FOUND）
- * 和「包在、原生二进制不对」（Cannot find module ... skia.*.node / invalid ELF）。
- */
-function describeError(e: unknown): string {
-  if (!e || typeof e !== 'object')
-    return String(e)
-  const err = e as { code?: string, message?: string }
-  return `${err.code ? `${err.code}: ` : ''}${err.message ?? String(e)}`
-}
 
 /** 默认加载器：模块名是运行时拼的（见文件头），这里只是 try/catch 的收口。 */
 async function defaultCanvasLoader(): Promise<any | undefined> {

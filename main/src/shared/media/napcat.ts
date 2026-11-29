@@ -10,12 +10,12 @@ import {
   pickBase64FromResponse,
 } from '../utils/napcatMedia.js'
 import {
-  errorMessage,
   normalizeMediaUrl,
   QQ_MEDIA_NAPCAT_TIMEOUT_MS,
   resolveNapCatFileId,
   withTimeout,
 } from '../utils/qqMediaFetch.js'
+import { errorMessage } from '../utils/errors.js'
 import { downloadMediaDirect } from './download.js'
 
 /**

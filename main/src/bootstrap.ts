@@ -15,7 +15,7 @@ import type { ShutdownStep } from './shutdown'
 import { inFlightTracker } from './shared/utils/inFlight'
 import random from './shared/utils/random'
 import { joinPath } from './shared/utils/path.js'
-import { startTempSweeper } from './shared/media/tempSweeper.js'
+import { startTempSweeper, TEMP_SWEEP_INITIAL_DELAY_MS } from './shared/media/tempSweeper.js'
 
 export function maskProxyUrl(rawUrl: string) {
   try {
@@ -134,11 +134,18 @@ export function mediaTempSweepDirs(): string[] {
 }
 
 /**
- * 起一个按 mtime 的媒体临时文件清理器：**启动时先跑一次**，之后每小时一次
+ * 起一个按 mtime 的媒体临时文件清理器：首跑**延后** `TEMP_SWEEP_INITIAL_DELAY_MS`，之后每小时一次
  * （timer 已 `unref()`，不阻碍退出）。幂等：重复调用返回同一个 handle。
+ *
+ * **只能在「启动完成」之后调用**（`bootstrap()` 尾部）。线上实证：首次全量清理 5.9GB / 13067 文件
+ * 与实例启动并行，NapCat 就绪从 +3.4s 变成 +16s —— 所以这里不再挂在 `initInfra` 上。
  */
 export function startMediaTempSweeper(log: ReturnType<typeof getLogger>) {
-  return startTempSweeper({ dirs: mediaTempSweepDirs(), logger: log })
+  return startTempSweeper({
+    dirs: mediaTempSweepDirs(),
+    logger: log,
+    initialDelayMs: TEMP_SWEEP_INITIAL_DELAY_MS,
+  })
 }
 
 export async function initInfra(log: ReturnType<typeof getLogger>) {
@@ -146,8 +153,8 @@ export async function initInfra(log: ReturnType<typeof getLogger>) {
   telemetry.setExceptionFilter(error => !isTransientConnectionError(getTelemetryErrorMessage(error)))
   telemetry.event('app.boot', { stage: 'infrastructure' })
   startWindowedPerformanceLog(log)
-  // 临时文件只增不删会一直吃磁盘到容器写满：启动时收一次，之后每小时收一次
-  startMediaTempSweeper(log)
+  // 媒体临时文件的 TTL 清理**不在这里起**：它要和实例启动抢磁盘 IO（见 startMediaTempSweeper），
+  // 悬挂点挪到 bootstrap() 的「启动完成」之后。
 
   globalThis.addEventListener('unhandledrejection', (event) => {
     const reason = (event as Event & { reason?: unknown }).reason
@@ -405,6 +412,7 @@ export async function bootstrap(options: BootstrapOptions = {}) {
     try {
       process.exit(0)
     }
+    // 退出路径上 exit 抛错（测试里被替换成 throw）不该再冒泡出去
     catch {}
   }
 
@@ -479,6 +487,10 @@ export async function bootstrap(options: BootstrapOptions = {}) {
   }
 
   log.info(`启动完成 (instances=${targetCount}, succeeded=${succeeded.length}, failed=${failed.length})`)
+
+  // 实例都就绪了才开始清临时文件（延后 + 分批 + 单次上限，全部在 tempSweeper 内部）。
+  // 放在这里而不是 `initInfra`：和 NapCat 的连接热路径并行会把就绪从 +3.4s 拖到 +16s。
+  startMediaTempSweeper(log)
 }
 
 export async function handleFatalStartupError(error: unknown) {

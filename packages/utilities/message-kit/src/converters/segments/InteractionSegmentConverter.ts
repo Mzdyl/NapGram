@@ -1,5 +1,4 @@
 import type { MessageContent } from '../../types.js'
-import { qface } from '../../shared-runtime.js'
 
 /**
  * 「@全体成员」在 NapCat 的 at 段里不是真实 UIN：`qq` 是字符串 `all`
@@ -76,7 +75,7 @@ export class InteractionSegmentConverter {
     const faceId = Number(data.id)
     const faceText = typeof data.raw?.faceText === 'string'
       ? data.raw.faceText
-      : (qface as Record<number, string>)[faceId]
+      : undefined
     return {
       type: 'face',
       data: {

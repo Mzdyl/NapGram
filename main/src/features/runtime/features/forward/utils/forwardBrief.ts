@@ -20,6 +20,8 @@
  * 兜底再认 `raw_message` / `text` / `message` 之类的纯文本字段。
  */
 
+import { truncateCodePoints } from '../../../../../shared/utils/text.js'
+
 /** 简报首行。与 Q2TG 文案一致，方便老用户对照 */
 export const FORWARD_BRIEF_TITLE = '转发的消息记录'
 /** 最多列几条（Q2TG 取前 4 条） */
@@ -422,18 +424,6 @@ function collapse(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
-/**
- * 按「字」截断（不是 UTF-16 码元）：`Array.from` 走码点，
- * 避免把 emoji 从代理对中间劈开，截出来半个乱码。
- */
-function truncate(text: string, max: number): string {
-  const chars = Array.from(text)
-  if (chars.length <= max) {
-    return text
-  }
-  return chars.slice(0, max).join('') + FORWARD_BRIEF_ELLIPSIS
-}
-
 /** 把 `content.data.messages` 归一成「名字 + 预览」列表（与是否展示无关，便于单测） */
 export function normalizeForwardMessages(
   messages: unknown,
@@ -447,7 +437,8 @@ export function normalizeForwardMessages(
     const body = collapse(messageText(entry))
     return {
       name: senderName(entry),
-      preview: body ? truncate(body, max) : FORWARD_BRIEF_EMPTY_PREVIEW,
+      // 码点截断：emoji 是代理对，按码元切会切出半个字符（`shared/utils/text.ts`）。
+      preview: body ? truncateCodePoints(body, max, FORWARD_BRIEF_ELLIPSIS) : FORWARD_BRIEF_EMPTY_PREVIEW,
     }
   })
 }

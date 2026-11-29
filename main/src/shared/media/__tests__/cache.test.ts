@@ -25,7 +25,13 @@ const fileIOMocks = {
   mkdtemp: mock(),
 }
 
-mock.module('@napgram/runtime-kit', () => ({ runtimeFileIO: fileIOMocks }))
+/**
+ * 只换掉 fileIO，**保留真实的 runtime-kit 导出**：in-flight 表现在是
+ * `@napgram/runtime-kit` 的 `outputWriteFlight`，把它一起 mock 掉就测不到
+ * 「与 media-kit 共用同一张表」这件事了。
+ */
+const realRuntimeKit = await import('@napgram/runtime-kit')
+mock.module('@napgram/runtime-kit', () => ({ ...realRuntimeKit, runtimeFileIO: fileIOMocks }))
 
 const {
   createMediaCache,
@@ -36,6 +42,7 @@ const {
   tgMediaCacheKey,
   tgMediaStableId,
 } = await import('../index.js')
+const { outputWriteFlight } = await import('@napgram/runtime-kit')
 const logger = { debug: mock(), info: mock(), warn: mock(), error: mock() }
 
 /** 内存文件系统：in-flight / 命中 / rename 的语义都按真实 fs 走。 */
@@ -404,5 +411,95 @@ describe('createMediaBytesCache（字节级：命中即不再编码）', () => {
     })
 
     expect(await cache.get('qq-sticker-x', '.webp')).toBeUndefined()
+  })
+})
+
+/**
+ * 一张表：`MediaCache.store` 与 `@napgram/media-kit` 的 `convert.cachedConvert` 登记的是
+ * **同一个** `outputWriteFlight`，键是最终落盘路径。
+ *
+ * 以前的 `inFlightWrites`（本文件）与 `inFlightConversions`（media-kit）互不相识，而
+ * `CACHE_DIR/tg-gif-<fileId>.gif` 这一族键是两边都能算出来的**同一个文件**：
+ * `MediaCache.pathFor('tg-gif-<id>', '.gif')` 与 `convert.video2gif('tg-gif-<id>')`。
+ * 下面把「同一张表」「失败/超时释放」「不同键不互阻」「跨流程复用结果」钉住。
+ */
+describe('createMediaCache（与 media-kit 共用一张 in-flight 表）', () => {
+  const PATH_A = '/cache/tg-gif-901.gif'
+
+  beforeEach(() => {
+    mock.clearAllMocks()
+    outputWriteFlight.clear()
+  })
+
+  it('store 把自己的生产登记进共享表，键 = 最终落盘路径', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO })
+
+    let release!: (bytes: Uint8Array) => void
+    const pending = cache.store('tg-gif-901', '.gif', () => new Promise<Uint8Array>((resolve) => {
+      release = resolve
+    }))
+
+    // 生产还没落地：表里能看到这个路径（media-kit 那边查的也是这张表）
+    expect(outputWriteFlight.isRunning(PATH_A)).toBe(true)
+    // 让 job 走到 produce（前面还有一次 exists 命中判断）
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    release(new Uint8Array([1]))
+    expect(await pending).toBe(PATH_A)
+    expect(outputWriteFlight.isRunning(PATH_A)).toBe(false)
+  })
+
+  it('同一路径已被另一路（media-kit 的 convert）占着执行权时，store 复用它的结果、不重复生产', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+
+    // 模拟 convert.video2gif('tg-gif-901') 正在转这个文件
+    let release!: (path: string) => void
+    const foreign = outputWriteFlight.run(PATH_A, () => new Promise<string>((resolve) => {
+      release = resolve
+    }))
+
+    const produce = mock(async () => new Uint8Array([9]))
+    const stored = cache.store('tg-gif-901', '.gif', produce)
+
+    expect(produce).not.toHaveBeenCalled()
+
+    release(PATH_A)
+    expect(await stored).toBe(PATH_A)
+    expect(await foreign).toBe(PATH_A)
+    // 复用的是别人的产物：这里一次盘都没写
+    expect(fileIO.writes).toEqual([])
+    expect(outputWriteFlight.isRunning(PATH_A)).toBe(false)
+  })
+
+  it('produce 抛错后键释放，第二次能重试', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+
+    await expect(cache.store('tg-gif-902', '.gif', async () => {
+      throw new Error('download failed')
+    })).rejects.toThrow('download failed')
+    expect(outputWriteFlight.isRunning('/cache/tg-gif-902.gif')).toBe(false)
+
+    expect(await cache.store('tg-gif-902', '.gif', async () => new Uint8Array([4]))).toBe('/cache/tg-gif-902.gif')
+    expect(fileIO.files.has('/cache/tg-gif-902.gif')).toBe(true)
+  })
+
+  it('不同键互不阻塞：一个键的生产挂着，另一个键照常落盘', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO })
+
+    let release!: (bytes: Uint8Array) => void
+    const slow = cache.store('tg-gif-903', '.gif', () => new Promise<Uint8Array>((resolve) => {
+      release = resolve
+    }))
+
+    expect(await cache.store('tg-gif-904', '.gif', async () => new Uint8Array([5]))).toBe('/cache/tg-gif-904.gif')
+    expect(outputWriteFlight.isRunning('/cache/tg-gif-903.gif')).toBe(true)
+
+    release(new Uint8Array([6]))
+    expect(await slow).toBe('/cache/tg-gif-903.gif')
+    expect(outputWriteFlight.keys().filter(key => key.startsWith('/cache/tg-gif-90'))).toEqual([])
   })
 })

@@ -3,6 +3,8 @@ import type { Instance } from '../../../runtime-types.js'
 import type { QQHeaderImage } from '../senders/QQHeaderImage.js'
 import { messageConverter } from '@napgram/message-kit'
 import flags from '../../../../../domain/constants/flags.js'
+import { describeError } from '../../../../../shared/utils/errors.js'
+import { withTimeout } from '../../../../../shared/utils/promise.js'
 import { getLogger } from '../../../capabilities/logging.js'
 
 const logger = getLogger('ForwardFeature')
@@ -100,14 +102,6 @@ interface SenderAvatarResult {
   reason?: string
 }
 
-/** 错误摘要：日志里要能一眼分出「没权限」「用户没头像」「TG 客户端不在」。 */
-function describeError(e: unknown): string {
-  if (!e || typeof e !== 'object')
-    return String(e)
-  const err = e as { code?: string, message?: string }
-  return `${err.code ? `${err.code}: ` : ''}${err.message ?? String(e)}`
-}
-
 /**
  * 「头像取不到」的 warn 只喊一次（按 sender+原因去重，上限 200 条）：
  * 一个人没头像会在每条消息上重试，无限刷 warn 会把日志淹掉，但第一次必须留证。
@@ -203,22 +197,6 @@ export function mapMemberStatusToTitle(status: unknown, rank?: string | null): s
   return undefined
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs)
-    promise.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      },
-    )
-  })
-}
-
 function putSenderTitle(key: string, title: string, ttlMs: number) {
   if (senderTitleCache.size >= SENDER_TITLE_CACHE_LIMIT) {
     const oldest = senderTitleCache.keys().next().value
@@ -265,13 +243,18 @@ export async function resolveSenderTitle(input: { unified: UnifiedMessage, pair?
         return tgChatId
       }
     })()
-    const chat: any = await withTimeout(telegram.getChat(chatId), SENDER_TITLE_TIMEOUT_MS)
+    const chat: any = await withTimeout(telegram.getChat(chatId), SENDER_TITLE_TIMEOUT_MS, {
+      // 文案保持收口前的 `timeout after ...`（不是 promise.ts 默认的 `timed out after`），
+      // 免得日志口径变化影响既有的排查习惯 / 关键字检索。
+      timeoutMessage: `timeout after ${SENDER_TITLE_TIMEOUT_MS}ms`,
+    })
     if (typeof chat?.getMember !== 'function')
       throw new Error('chat 没有 getMember（TG 客户端不是 mtcute 包装）')
     const memberId = Number(userId)
     const member: any = await withTimeout(
       chat.getMember(Number.isFinite(memberId) ? memberId : userId),
       SENDER_TITLE_TIMEOUT_MS,
+      { timeoutMessage: `timeout after ${SENDER_TITLE_TIMEOUT_MS}ms` },
     )
     title = mapMemberStatusToTitle(member?.status, member?.title)
   }

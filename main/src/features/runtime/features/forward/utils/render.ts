@@ -229,15 +229,18 @@ export function normalizeQqFaceLinks(text: string): NormalizedQqFaceLinks {
  *
  * 发送层只接受字符串文本（mtcute 走 entities 而不是 parseMode），
  * 因此这里不产出 HTML/Markdown，保持纯文本形态。
+ *
+ * `withLink=false` 是 TG→QQ 方向：那边正文进的是 QQ，`t.me/qq_face` 直链在 QQ 里
+ * 既点不开也不是卡片凭证，只是一串噪音，所以只留名字、不留链接。
  */
-function renderQQFace(data: any): string {
+function renderQQFace(data: any, withLink = true): string {
   const rawId = data?.id
   const faceId = rawId === null || rawId === undefined || rawId === '' ? undefined : Number(rawId)
   const hasId = faceId !== undefined && Number.isFinite(faceId)
 
   const rawText = typeof data?.text === 'string' ? data.text.trim() : ''
   const name = rawText || (hasId ? qfaceNames[faceId as number] : undefined)
-  const link = hasId ? getQqFaceChannelLink(faceId as number) : undefined
+  const link = hasId && withLink ? getQqFaceChannelLink(faceId as number) : undefined
 
   if (!name) {
     const fallback = hasId ? `[QQ表情${faceId}]` : '[表情]'
@@ -447,10 +450,16 @@ export function buildReplyPreviewFromMessage(message: any): ReplyPreview | null 
  * - 只有内容：`(回复：你好…)`
  * - 都没有（`get_msg` 失败 / 库里也没记录）：`(回复了一条消息)`
  */
-export function renderReplyPreview(data: { messageId?: unknown, senderName?: string, text?: string } | undefined | null): string {
+export function renderReplyPreview(
+  data: { messageId?: unknown, senderName?: string, text?: string } | undefined | null,
+  options: { useCache?: boolean } = {},
+): string {
   const inlineName = String(data?.senderName ?? '').trim()
   const inlineText = summarizeReplyText(data?.text)
-  const cached = lookupReplyPreview(data?.messageId)
+  // TG→QQ 方向的 `messageId` 是 **Telegram** 的 id，而这张缓存是按 **QQ** message_id 建的
+  // （只有 `MessageMapper.resolveReplyPreview` 往里写）。两个 id 空间互不相干，撞号就会
+  // 把「别人在 QQ 里引用过的另一条消息」的预览贴到这条上 —— 宁可只说「回复了一条消息」。
+  const cached = options.useCache === false ? undefined : lookupReplyPreview(data?.messageId)
 
   const name = inlineName || cached?.name || ''
   const text = inlineText || cached?.text || ''
@@ -480,7 +489,41 @@ function isAtAllMention(data: any): boolean {
   return userId === 'all' || userId === '-1'
 }
 
-export function renderContent(content: MessageContent): string {
+/** 渲染方向：QQ 段 → TG 正文（默认），或 TG 段 → QQ 正文。 */
+export type RenderDirection = 'qq2tg' | 'tg2qq'
+
+export interface RenderContentOptions {
+  /** 不传按 `qq2tg` 处理（历史默认，所有既有调用点行为不变） */
+  direction?: RenderDirection
+}
+
+/**
+ * **唯一一份** `MessageContent` 文本渲染。
+ *
+ * 两个方向吃的是同一个 `MessageContent` 结构（同一个 `@napgram/message-kit` 类型，
+ * 字段完全相同），所以它们**不是**「两份各自合理的实现」，而是「同一份实现的两次拷贝」：
+ * 曾经 `ForwardFeature` 里那份私有副本就是旧的 QQ 渲染逻辑，于是 QQ→TG 修好的
+ * @全体成员 / 表情名 / 引用预览全都没跟过去，TG→QQ 的摘要里还留着 `(回复 728491635)`。
+ * 现在只有这一份，方向差异**只在真正受方向约束的分支上**开一个开关（见下）。
+ *
+ * 与方向无关、两个方向共用的行为：
+ * - `text`：`\n` 字面量还原；
+ * - `at`：@全体成员 识别（`all` / `-1` / `isAll`），其余 `@昵称`；
+ * - `reply`：**绝不出现数字 id**，只出 `(回复 昵称：摘要…)` 或 `(回复了一条消息)`；
+ * - `forward` / `image` / `video` / `audio` / `file` / `dice` / `default`。
+ *
+ * 真正受方向约束、只在这里分叉的三处：
+ * - `face`：QQ→TG 要挂 `t.me/qq_face` 直链（TG 抓卡用），TG→QQ 不留 Telegram 链接；
+ * - `sticker`：QQ 的 mface 叫「商城表情」，TG 的 sticker 就是「贴纸」；
+ * - `location`：高德回链是给 TG 用户点的，TG→QQ 的摘要不进 QQ 正文（旧行为保持不变）。
+ */
+export function renderContent(content: MessageContent, options: RenderContentOptions = {}): string {
+  const direction = options.direction ?? 'qq2tg'
+  const isQqToTg = direction !== 'tg2qq'
+  // 入口容错：调用方（handler 的 `(content: any) => string`）可能塞进空段
+  if (!content || typeof content !== 'object')
+    return ''
+
   switch (content.type) {
     case 'text':
       // NapCat sometimes encodes newlines as literal "\n"
@@ -494,7 +537,7 @@ export function renderContent(content: MessageContent): string {
     case 'sticker':
       // 商城表情（mface）正常路径由 TelegramSender 当图片/动画发出，
       // 只有拿不到媒体源时才会落到这里——给个中文占位，别露出 "[sticker]"
-      return '[商城表情]'
+      return isQqToTg ? '[商城表情]' : '[贴纸]'
     case 'file':
       return `[文件:${content.data.filename || '文件'}]`
     case 'at': {
@@ -505,11 +548,11 @@ export function renderContent(content: MessageContent): string {
       return `@${name}`
     }
     case 'face':
-      return renderQQFace(content.data)
+      return renderQQFace(content.data, isQqToTg)
     case 'reply':
       // 被引用消息由 MessageMapper.resolveReplyPreview 预取进缓存；取不到也只会是
-      // 「(回复了一条消息)」，**不印 QQ 内部 message_id**
-      return renderReplyPreview(content.data)
+      // 「(回复了一条消息)」，**不印任何内部 message_id**（QQ 的、TG 的都不印）
+      return renderReplyPreview(content.data, { useCache: isQqToTg })
     case 'forward': {
       // 正文可能没取到（ResID 拉取失败/超时）——那时说「有 0 条」纯属添乱，给个中性占位
       const count = content.data.messages?.length ?? 0
@@ -518,11 +561,15 @@ export function renderContent(content: MessageContent): string {
     case 'location': {
       // 坐标是 QQ 的 GCJ-02。正文里的括号保留**原始值**（和 QQ 里看到的一致），
       // 后面那行高德回链也吃 GCJ；发到 TG 的 venue/geo 才做 gcj→wgs 纠偏
-      // （见 MediaSender.sendLocationToTG）。
+      // （见 MediaSender.sendLocationToTG）。回链只给 TG 侧。
       const title = content.data.title ?? ''
       const latitude = Number(content.data.latitude)
       const longitude = Number(content.data.longitude)
-      const head = `[位置:${title} ${content.data.latitude},${content.data.longitude}${content.data.address ? ` ${content.data.address}` : ''}]`
+      const head = isQqToTg
+        ? `[位置:${title} ${content.data.latitude},${content.data.longitude}${content.data.address ? ` ${content.data.address}` : ''}]`
+        : `[位置:${title} ${content.data.latitude},${content.data.longitude}]`
+      if (!isQqToTg)
+        return head
       return appendAmapLink(head, latitude, longitude, title || content.data.address)
     }
     case 'dice':
@@ -531,3 +578,12 @@ export function renderContent(content: MessageContent): string {
       return `[${content.type}]`
   }
 }
+
+/**
+ * TG→QQ 方向的渲染入口：同一个 `renderContent`，只把方向钉成 `tg2qq`。
+ * 存在意义是让 `ForwardFeature` 那一处既不用知道 options 的名字，也没法忘记传。
+ */
+export function renderTgToQqContent(content: MessageContent): string {
+  return renderContent(content, { direction: 'tg2qq' })
+}
+

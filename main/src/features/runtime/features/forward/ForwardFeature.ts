@@ -34,6 +34,7 @@ import { getTgFolderService } from './services/TgFolderService.js'
 import { ReplyResolver } from './services/ReplyResolver.js'
 import { resolveQQFlashPlaceholder } from './utils/flashPlaceholder.js'
 import { MessageUtils } from './utils/MessageUtils.js'
+import { renderTgToQqContent } from './utils/render.js'
 
 const logger = getLogger('ForwardFeature')
 const DEFAULT_TG_SEND_INTERVAL_MS = 350
@@ -1592,36 +1593,9 @@ export class ForwardFeature {
    */
   public readonly modeCommandHandler = this.handleModeCommand
 
+  /** TG→QQ 的正文渲染：**没有私有副本**，就是 `utils/render.ts` 那一份，方向钉成 `tg2qq`。 */
   private renderContent(content: MessageContent): string {
-    switch (content.type) {
-      case 'text':
-        // NapCat 上报的文本有时会把换行编码为字面 "\n"，这里还原为真实换行
-        return (content.data.text || '').replace(/\\n/g, '\n')
-      case 'image':
-        return '[图片]'
-      case 'video':
-        return '[视频]'
-      case 'audio':
-        return '[语音]'
-      case 'file':
-        return `[文件:${content.data.filename || '文件'}]`
-      case 'at':
-        return `@${content.data.userName || content.data.userId}`
-      case 'face':
-        return content.data.text || '[表情]'
-      case 'reply':
-        return `(回复 ${content.data.messageId}${content.data.text ? `:${content.data.text}` : ''})`
-      case 'forward': {
-        // 正文可能没取到（ResID 拉取失败/超时）——那时说「有 0 条」纯属添乱，给个中性占位
-        const count = content.data.messages?.length ?? 0
-        return count > 0 ? `[转发消息x${count}]` : '[转发消息]'
-      }
-      case 'location':
-        return `[位置:${content.data.title ?? ''} ${content.data.latitude},${content.data.longitude}]`
-
-      default:
-        return `[${content.type}]`
-    }
+    return renderTgToQqContent(content)
   }
 
   private isSelfQQMessage(msg: UnifiedMessage): boolean {
