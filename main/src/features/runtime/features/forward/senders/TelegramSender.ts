@@ -20,7 +20,7 @@ import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { formatSenderLabel } from '../utils/emoji.js'
 import { formatForwardBrief } from '../utils/forwardBrief.js'
-import { describeHeaderCardBody, isTextTooLongError, materializeSelfAtMention, renderContent, separateQqFaceLink, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
+import { containsQqFaceLink, describeHeaderCardBody, isTextTooLongError, materializeSelfAtMention, normalizeQqFaceLinks, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
 import { MediaSender } from './MediaSender.js'
@@ -599,8 +599,19 @@ export class TelegramSender {
         // 正文为空（空 content / 空文本段）时卡片那条的正文是**可见的类型文案**
         // （`[发送了图片]` / `[发送了消息]` …）：昵称已经在卡片里，绝不写成正文
         // （那正是「卡片 + `🔴昵称:`」的重复），也不再赌不可见字符（会被 Telegram 判空）。
-        if (richHeaderUrl && pendingLabel && await sendHeaderCard(body))
-          return
+        if (richHeaderUrl && pendingLabel) {
+          // 正文里带着 QQ 表情贴纸链接时，这条消息**唯一的预览位**必须留给 Telegram
+          // 自己抓的表情卡：富头描述符（`media: webpage`）会把它占掉，卡片就永远出不来
+          // （v4 用户截图：卡片下面只有一排光秃秃的 `[/doge]`）。
+          // 昵称卡片本来就是另一条消息，这里让它单独落地（正文 = 类型文案），
+          // 正文那条干净发出去：可见 URL + 预览开着 = TG 出表情卡。
+          if (containsQqFaceLink(body)) {
+            await sendHeaderCard()
+          }
+          else if (await sendHeaderCard(body)) {
+            return
+          }
+        }
         // 到这里只有两种情形：压根没有卡片（没配 WEB_ENDPOINT / 富头被关掉），
         // 或者卡片发不出去 —— 昵称退回文字头，和正文同一条气泡（正文为空时只剩昵称，
         // 但绝不写进卡片那条）。这是**唯一**允许 `🔴昵称:` 进正文的路径。
@@ -864,27 +875,23 @@ export class TelegramSender {
     replyTo?: number,
     atMention?: SelfAtMentionTarget,
   ): Promise<any> {
-    // QQ 表情转发的形态：正文 `[/坚强]` + 一条**可见的** `t.me/qq_face/<贴纸帖>`。
-    // 上一版把链接藏进 `params.media` web-page 描述符（`TelegramChat.sendMessage` 认，
-    // chat.ts:22-30 → `client.sendMedia` → TL `inputMediaWebPage{optional:!required}`），
-    // 结果是一条预览都没出：`optional:true` 的语义是「服务端抓不到就静默丢掉」，
-    // 卡片就随着那次 `messages.sendMedia` 一起消失，只剩光秃秃的 `[/吃糖]`。
-    // 现在让 URL 留在正文里（`disableWebPreview` 不传 → TL `noWebpage:false`），
-    // 由 Telegram 自己抓 og:image 出图卡 —— 这是唯一被线上验证过能出卡的路子。
-    const split = separateQqFaceLink(text)
-    // 正文永远取摘掉链接后的版本，链接最后统一追加到**本条消息的末尾**（只留第一条）
-    text = split.body
-    let faceLink = split.link
-    if (faceLink) {
-      // `baseParams.media` 非空 = 昵称卡片（富头）已经占掉本条消息唯一的预览位。
-      // 一条消息只能有一张预览卡，链接放回去既抢不到卡又只是一行噪音 → 不显示。
-      if (baseParams?.media) {
-        faceLink = undefined
-      }
-      else {
-        text = text ? `${text}\n${faceLink}` : faceLink
-      }
+    // QQ 表情转发的形态：正文里**必须有一条可见的** `t.me/qq_face/<贴纸帖>`。
+    // 四版线上实测（别再走回头路）：v1 可见链接 → 出卡；v2 顺手 `disableWebPreview`
+    // → 卡没了；v3 改挂 `params.media` 的 webpage 描述符（`required:false` → TL
+    // `optional:true`）→ 服务端抓不到就静默丢弃，一条预览都没有；v4 把链接摘出正文
+    // → Telegram 无内容可抓，压根没卡。所以这里**只去重、不搬家**：
+    // 第一个表情的链接留在原位，第 2 条起的表情链接摘掉（一条消息只有一张卡）。
+    const normalized = normalizeQqFaceLinks(text)
+    text = normalized.body
+    if (normalized.link && baseParams?.media) {
+      // 兜底：带 webpage 描述符的那条会走 `client.sendMedia`，预览位被描述符占掉，
+      // 正文 URL 再可见也不会出第二张卡。表情这条宁可让描述符让位（调用方已在
+      // flushPending 里把富头卡片拆成单独一条，正常不会走到这里）。
+      this.logger.debug('[Forward][QQ->TG] 表情消息带 media 描述符，摘掉描述符给 Telegram 抓表情卡')
+      delete baseParams.media
+      delete baseParams.invert
     }
+    const faceLink = normalized.link
 
     // 「@ 我」的占位符落成真文本 + 真实体：**必须**等文本彻底定型之后再算 offset
     // （上面的表情链接调整、富头 unescape、紧接着的切段都会改长度）。
@@ -941,7 +948,11 @@ export class TelegramSender {
         )
         const smaller = splitTelegramText(chunks[i], Math.max(1, Math.floor(TELEGRAM_TEXT_LIMIT / 2)))
         for (let j = 0; j < smaller.length; j++) {
-          const sent = await chat.sendMessage(smaller[j], { disableWebPreview: true })
+          // 重切后带着表情链接的那一小段同样不许关预览，否则砍半一次卡就没了
+          const retryParams: any = faceLink && smaller[j].includes(faceLink)
+            ? {}
+            : { disableWebPreview: true }
+          const sent = await chat.sendMessage(smaller[j], retryParams)
           if (sent)
             last = sent
         }

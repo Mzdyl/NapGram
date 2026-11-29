@@ -106,10 +106,9 @@ describe('telegramSender', () => {
 
     const [text, params] = mockChat.sendMessage.mock.calls[0]
     // 正文 = 表情名 + 一条**可见**的贴纸帖链接：卡片由 Telegram 自己抓 og:image 生成。
-    // 上一版把这行链接藏进 params.media 的 webpage 描述符（optional:true），
-    // 服务端抓不到就静默丢掉 → 用户截图里那排光秃秃的 `[/吃糖]`。
-    expect(text).toBe('[/坚强]\nhttps://t.me/qq_face/266')
-    // 不再走网页描述符：一条消息只能有一张卡，描述符那条路已被线上证伪
+    // 前几版把这行链接藏进 params.media 的描述符 / 干脆摘出正文 → 线上一条预览都没有。
+    expect(text).toBe('[/坚强] https://t.me/qq_face/266')
+    // 不带 web-page 描述符：描述符会走 client.sendMedia，把唯一的预览位占掉
     expect(params.media).toBeUndefined()
     // 预览必须开着（`disableWebPreview` 不传 → TL noWebpage:false），关了 TG 就只剩一行字
     expect(params.disableWebPreview).toBeUndefined()
@@ -130,10 +129,11 @@ describe('telegramSender', () => {
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
     const [text, params] = mockChat.sendMessage.mock.calls[0]
-    // 只有第一个表情带链接（一条消息只出一张卡），后面的表情只剩名字
-    expect(text).toBe('[/坚强] [/贴贴] [/流泪]\nhttps://t.me/qq_face/266')
+    // 三个表情名全留，只有第一个带链接（一条消息只出一张卡），且链接留在原位
+    expect(text).toBe('[/坚强] https://t.me/qq_face/266 [/贴贴] [/流泪]')
     expect(params.media).toBeUndefined()
     expect(params.disableWebPreview).toBeUndefined()
+    expect(mockChat.client.sendMedia).not.toHaveBeenCalled()
   })
 
   it('keeps the preview when the first link is a real one', async () => {
@@ -148,7 +148,7 @@ describe('telegramSender', () => {
     expect(params.disableWebPreview).toBeUndefined()
   })
 
-  it('gives the only card to the user link when a face link rides along', async () => {
+  it('keeps the face link visible even when the user has a real link too', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
@@ -157,9 +157,8 @@ describe('telegramSender', () => {
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
     const [text, params] = mockChat.sendMessage.mock.calls[0]
-    // 一条消息只有一张卡：用户自己的链接要独占（TG 从可见 URL 自动抓），
-    // 表情链接不带卡、留在正文里只是噪音，直接摘掉
-    expect(text).toBe('[/坚强] 看这个 https://example.com/x')
+    // 「正文里必须有可见 URL」是硬规则：不再因为「用户自己也有链接」把表情链接摘掉
+    expect(text).toBe('[/坚强] https://t.me/qq_face/266 看这个 https://example.com/x')
     expect(params.media).toBeUndefined()
     expect(params.disableWebPreview).toBeUndefined()
     expect(mockChat.client.sendMedia).not.toHaveBeenCalled()
@@ -180,6 +179,27 @@ describe('telegramSender', () => {
         media: expect.objectContaining({ type: 'webpage', size: 'small' }),
       }),
     )
+  })
+
+  it('sends the nickname card as its own message so a face preview card can survive (mode 10)', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'face', data: { id: 349 } }],
+    }
+    await sender.sendToTelegram(mockChat, msg, { apiKey: 'key' }, undefined, '10')
+
+    const calls = mockChat.sendMessage.mock.calls
+    expect(calls.length).toBe(2)
+    // 第 1 条：昵称卡片（web-page 描述符），正文是一句可见的类型文案
+    expect(calls[0][1].media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+    // 第 2 条：表情正文——链接可见、**不带**描述符、预览开着 → Telegram 自己抓表情卡。
+    // 描述符要是留在这一条上，预览位就被它占掉，卡片永远出不来（v4 线上截图）。
+    const [text, params] = calls[1]
+    expect(text).toBe('[/坚强] https://t.me/qq_face/266')
+    expect(params.media).toBeUndefined()
+    expect(params.disableWebPreview).toBeUndefined()
+    expect(mockChat.client.sendMedia).not.toHaveBeenCalled()
   })
 
   it('sendToTelegram handles media group (photo/video)', async () => {

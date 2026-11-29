@@ -95,19 +95,21 @@ export function splitTelegramText(text: string, limit: number = TELEGRAM_TEXT_LI
   return chunks
 }
 
-/** 文本里的裸 URL（http/https，到空白为止）。判定预览用，够用即可。 */
-const BARE_URL_RE = /https?:\/\/\S+/g
-
 /** 一条 t.me/qq_face 帖子链接（`?single`、锚点之类只影响尾巴，不参与判定）。 */
-const QQ_FACE_POST_URL_RE = /^https?:\/\/t\.me\/qq_face\/\d+/i
+const QQ_FACE_POST_URL_RE = /https?:\/\/t\.me\/qq_face\/\d+/i
 
-/** 正文里的表情链接**连同它前面的分隔空白**，一次摘掉才不会留下双空格。 */
+/** 正文里的第 2 条起表情链接**连同它前面的分隔空白**，摘掉时才不会留下双空格。 */
 const QQ_FACE_LINK_WITH_GAP_RE = /[ \t]*(https?:\/\/t\.me\/qq_face\/\d+\S*)/gi
 
-export interface SplitQqFaceLink {
-  /** 摘掉全部表情链接后的正文（`[/坚强] [/贴贴]`） */
+/** 这段文本里有没有 qq_face 贴纸帖链接（发送层据此把这条消息的预览位留给 Telegram 抓卡）。 */
+export function containsQqFaceLink(text: string): boolean {
+  return typeof text === 'string' && QQ_FACE_POST_URL_RE.test(text)
+}
+
+export interface NormalizedQqFaceLinks {
+  /** 最终正文：第一条表情链接**原样留在原位**（可见 URL 是唯一能出卡的方式），第 2 条起摘掉 */
   body: string
-  /** 第一条表情链接：发送层把它**写回正文**让 Telegram 自己抓预览卡；没有卡可用时为 undefined */
+  /** 正文里保留的那一条表情链接；文本里没有表情链接时为 undefined */
   link?: string
 }
 
@@ -177,44 +179,39 @@ export function describeHeaderCardBody(content: MessageContent[] | undefined): s
 }
 
 /**
- * 把正文里的 qq_face 表情链接**摘出来**，交给发送层决定挂在哪条消息上。
+ * 正文里的 qq_face 表情链接：**只去重、不搬家**。
  *
- * 为什么不再走 `params.media` 描述符（上一版的写法，线上没出卡）：
- * `TelegramChat.sendMessage`（telegram-client/src/chat.ts:22-30）确实认 `params.media` 并转
- * `client.sendMedia`，mtcute 也把它映射成 `inputMediaWebPage{ optional: !required }`
- * （normalize-input-media.js:175-182）。但 `optional: true` 的语义是「服务端抓不到就静默丢掉」，
- * 于是 `messages.sendMedia` 落成一条**没有预览**的纯文本 —— 用户截图里那排光秃秃的
- * `[/吃糖]`。现在改回「正文里带 URL + 不关预览」（`disableWebPreview` 不传 = `noWebpage:false`），
- * 由 Telegram 自己抓 `t.me/qq_face/<贴纸帖>` 的 og:image 出图卡（频道帖的卡确实能出：
- * 见 qfaceChannel.ts 里那张「Telegram / QQ 表情 / 349: /坚强」）。
+ * 为什么一条链接都不许从正文里摘走（四版线上实测，别走回头路）：
+ * - v1 正文 `[/坚强] https://t.me/qq_face/265` → **出卡**（可见 URL 让 Telegram 自己抓 og:image）；
+ * - v2 帖号修对了，但同时传了 `disableWebPreview` → `noWebpage:true` → 卡没了；
+ * - v3 把链接藏进 `params.media` 的 webpage 描述符（`required:false` → TL `optional:true`）
+ *   → 服务端抓不到就**静默丢弃**，落成一条没有预览的纯文本；
+ * - v4 改成「摘出正文、挂到卡片上」→ 正文里没有 URL，Telegram 无内容可抓 → 压根没卡。
+ * 结论：**正文里必须有一条可见的 `t.me/qq_face/<贴纸帖>`**，且这条消息不设
+ * `disableWebPreview`、不带 `media` 描述符，让 Telegram 自己去抓。
  *
- * 三条规则：
- * 1. 一条消息只留**第一条**表情链接 —— Telegram 一条消息只出一张预览卡，第 2、3 个表情
- *    再挂链接纯属噪音，名字留在正文就够；
- * 2. 正文里已经有用户自己的链接 → 表情链接全部摘掉且**不出卡**：那张唯一的卡要留给用户的
- *    链接（`https://example.com/x 然后 [/坚强]`），表情链接既抢不到卡又只剩噪音；
- * 3. 摘完正文为空（整条消息就是一条裸链接）→ 原样返回，别把消息掏空。
+ * 唯一动的只有第 2 条起重复的链接（一条消息只出一张卡，多挂只是噪音）：
+ * 名字全留，链接只留第一个，且**留在它原来的位置**（`[/坚强] <url> [/贴贴] [/流泪]`）。
  */
-export function separateQqFaceLink(text: string): SplitQqFaceLink {
-  if (typeof text !== 'string' || !text.includes('qq_face/'))
+export function normalizeQqFaceLinks(text: string): NormalizedQqFaceLinks {
+  if (!containsQqFaceLink(text))
     return { body: text }
 
-  let faceLink: string | undefined
-  let hasOtherLink = false
-  for (const url of text.match(BARE_URL_RE) ?? []) {
-    if (!QQ_FACE_POST_URL_RE.test(url))
-      hasOtherLink = true
-    else if (faceLink === undefined)
-      faceLink = url
-  }
-  if (faceLink === undefined)
+  let keptLink: string | undefined
+  let removed = 0
+  const body = text.replace(QQ_FACE_LINK_WITH_GAP_RE, (match: string, url: string) => {
+    // 第一条原样留在正文里（它就是那张卡的唯一凭证）
+    if (keptLink === undefined) {
+      keptLink = url
+      return match
+    }
+    removed++
+    return ''
+  })
+  if (keptLink === undefined)
     return { body: text }
 
-  const body = text.replace(QQ_FACE_LINK_WITH_GAP_RE, '').trimEnd()
-  if (!body.trim())
-    return { body: text }
-
-  return hasOtherLink ? { body } : { body, link: faceLink }
+  return { body: removed > 0 ? body.trimEnd() : text, link: keptLink }
 }
 
 /**
@@ -222,9 +219,9 @@ export function separateQqFaceLink(text: string): SplitQqFaceLink {
  *
  * QQ 侧的名字自带斜杠（`/惊讶`），直接发出去在 TG 里像一条打坏的斜杠命令，
  * 所以统一套上方括号（对齐 Q2TG 的 `[/惊讶]` 观感）；命中 t.me/qq_face 频道映射时
- * 再附上**贴纸帖**直链。这里保留链接是为了让这段文本单独看也是完整信息，
- * 发送层 `sendTextChunked` 用 `separateQqFaceLink()` 把链接统一挪到消息末尾
- * （正文 = `[/坚强]` + 一条可见的 `t.me/qq_face/<贴纸帖>`），由 Telegram 抓 og:image 出图卡。
+ * 再在同一行附上**贴纸帖**直链：`[/坚强] https://t.me/qq_face/266`。
+ * 链接就留在正文里（发送层 `normalizeQqFaceLinks()` 只在多个表情时把第 2 条起去重），
+ * 由 Telegram 抓 og:image 出预览卡 —— 可见 URL 是唯一被线上验证过能出卡的方式。
  *
  * 名字查不到时**只丢名字、不丢链接**：NapCat 的 face 段可能既没有 `faceText`
  * 又落在名称表之外（老版本上报的新表情），这种 id 只要频道里有贴纸帖，

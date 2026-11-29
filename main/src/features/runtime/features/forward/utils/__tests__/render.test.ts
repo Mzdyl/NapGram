@@ -1,42 +1,49 @@
 import { describe, expect, it } from 'bun:test'
-import { isTextTooLongError, renderContent, separateQqFaceLink, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../render.js'
+import { containsQqFaceLink, isTextTooLongError, normalizeQqFaceLinks, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../render.js'
 
-describe('separateQqFaceLink', () => {
-  it('lifts the sticker link out of the body', () => {
-    // 正文只留 `[/坚强]`，链接交给发送层做成预览卡（卡里点开就是那张贴纸）
-    expect(separateQqFaceLink('[/坚强] https://t.me/qq_face/266'))
-      .toEqual({ body: '[/坚强]', link: 'https://t.me/qq_face/266' })
-    // 客户端复制出来的单帖链接会带 ?single，摘走后正文不能留尾巴
-    expect(separateQqFaceLink('[/坚强] https://t.me/qq_face/266?single'))
-      .toEqual({ body: '[/坚强]', link: 'https://t.me/qq_face/266?single' })
+describe('normalizeQqFaceLinks', () => {
+  it('keeps the only sticker link in the body (visible URL = the preview card)', () => {
+    // 正文里留着可见链接，Telegram 自己抓 og:image 出卡；链接一条都不许摘走
+    expect(normalizeQqFaceLinks('[/坚强] https://t.me/qq_face/266'))
+      .toEqual({ body: '[/坚强] https://t.me/qq_face/266', link: 'https://t.me/qq_face/266' })
+    // 客户端复制出来的单帖链接会带 ?single，原样保留
+    expect(normalizeQqFaceLinks('[/坚强] https://t.me/qq_face/266?single'))
+      .toEqual({ body: '[/坚强] https://t.me/qq_face/266?single', link: 'https://t.me/qq_face/266?single' })
   })
 
-  it('keeps only the first face link (one message = one preview card)', () => {
-    expect(separateQqFaceLink('[/坚强] https://t.me/qq_face/266 [/贴贴] https://t.me/qq_face/270 [/流泪] https://t.me/qq_face/434'))
-      .toEqual({ body: '[/坚强] [/贴贴] [/流泪]', link: 'https://t.me/qq_face/266' })
+  it('keeps every face name but only the first face link', () => {
+    expect(normalizeQqFaceLinks('[/坚强] https://t.me/qq_face/266 [/贴贴] https://t.me/qq_face/270 [/流泪] https://t.me/qq_face/434'))
+      .toEqual({ body: '[/坚强] https://t.me/qq_face/266 [/贴贴] [/流泪]', link: 'https://t.me/qq_face/266' })
   })
 
-  it('cleans the gap when the face sits mid-sentence', () => {
-    expect(separateQqFaceLink('哈哈哈 [/坚强] https://t.me/qq_face/266 收工'))
-      .toEqual({ body: '哈哈哈 [/坚强] 收工', link: 'https://t.me/qq_face/266' })
+  it('leaves a mid-sentence face link where it is', () => {
+    expect(normalizeQqFaceLinks('哈哈哈 [/坚强] https://t.me/qq_face/266 收工'))
+      .toEqual({ body: '哈哈哈 [/坚强] https://t.me/qq_face/266 收工', link: 'https://t.me/qq_face/266' })
   })
 
-  it('drops every face link when the user already has a real link', () => {
-    // TG 一条消息只出一张卡，那张卡必须留给用户自己的链接
-    expect(separateQqFaceLink('看这个 https://example.com/x 然后 [/坚强] https://t.me/qq_face/266'))
-      .toEqual({ body: '看这个 https://example.com/x 然后 [/坚强]' })
+  it('keeps the face link even when the user already has a real link', () => {
+    // 用户自己的链接仍会抢到那张唯一的卡，但表情链接**不许**因此被摘掉：
+    // 「正文里必须有可见 URL」是硬规则，摘掉就再也没有卡片可抓
+    expect(normalizeQqFaceLinks('看这个 https://example.com/x 然后 [/坚强] https://t.me/qq_face/266'))
+      .toEqual({ body: '看这个 https://example.com/x 然后 [/坚强] https://t.me/qq_face/266', link: 'https://t.me/qq_face/266' })
   })
 
   it('leaves text without a face link untouched', () => {
     const plain = '[/蛇年快乐] 哈哈哈 https://example.com/x'
-    expect(separateQqFaceLink(plain)).toEqual({ body: plain })
-    expect(separateQqFaceLink('')).toEqual({ body: '' })
+    expect(normalizeQqFaceLinks(plain)).toEqual({ body: plain })
+    expect(normalizeQqFaceLinks('')).toEqual({ body: '' })
   })
 
-  it('keeps the body when it would become empty', () => {
-    // 整条消息就是一条裸链接：不能把正文摘空（空正文 = 一条什么都不发的消息）
-    expect(separateQqFaceLink('https://t.me/qq_face/266'))
-      .toEqual({ body: 'https://t.me/qq_face/266' })
+  it('keeps a bare sticker link as the whole body', () => {
+    // 整条消息就是一条裸链接：正文原样（空正文 = 一条什么都不发的消息）
+    expect(normalizeQqFaceLinks('https://t.me/qq_face/266'))
+      .toEqual({ body: 'https://t.me/qq_face/266', link: 'https://t.me/qq_face/266' })
+  })
+
+  it('detects face links for the header-card split', () => {
+    expect(containsQqFaceLink('[/doge] https://t.me/qq_face/266')).toBe(true)
+    expect(containsQqFaceLink('https://example.com/x')).toBe(false)
+    expect(containsQqFaceLink('')).toBe(false)
   })
 })
 
