@@ -21,6 +21,35 @@ mock.module('file-type', () => ({
   fileTypeFromBuffer: mock(),
 }))
 
+/** OLE2 文件头（.xls/.doc/.ppt 都是它）+ 目录扇区里 UTF-16LE 的流名。 */
+const CFB_MAGIC = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+function cfbBytes(...streams: string[]): Uint8Array {
+  const out = new Uint8Array(1024)
+  out.set(CFB_MAGIC, 0)
+  let offset = 512
+  for (const name of ['Root Entry', ...streams]) {
+    for (let i = 0; i < name.length; i++) {
+      out[offset + (i * 2)] = name.charCodeAt(i) & 0xFF
+      out[offset + (i * 2) + 1] = 0
+    }
+    offset += 128
+  }
+  return out
+}
+
+/** ZIP 本地头 + 明文条目名。 */
+function zipBytes(...entries: string[]): Uint8Array {
+  const parts = [new Uint8Array([0x50, 0x4B, 0x03, 0x04]), ...entries.map(entry => bytesFromUtf8(entry))]
+  const total = parts.reduce((sum, part) => sum + part.length, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
 describe('fileNormalizer', () => {
   let normalizer: FileNormalizer
   const mediaFeature = {
@@ -53,7 +82,33 @@ describe('fileNormalizer', () => {
       const buf = bytesFromUtf8('data')
       const src = { data: buf, fileName: 'test.png' }
       const result = await normalizer.normalizeInputFile(src, 'f.jpg')
-      expect(result).toMatchObject({ fileName: 'test.jpg' })
+      // 探测到 jpg 也不改名字：原扩展名优先（magic 只给 mime 和「没有扩展名」兜底）
+      expect(result).toMatchObject({ fileName: 'test.png', fileMime: 'image/jpeg' })
+    })
+
+    // QQ → TG 的 .xls 变 .cfb 就是这么来的：OLE2 的 magic 报 cfb，旧代码无条件改名。
+    it('keeps .xls name when OLE2 magic reports cfb', async () => {
+      ;(fileTypeFromBuffer as any).mockResolvedValue({ ext: 'cfb', mime: 'application/x-cfb' } as any)
+      const buf = cfbBytes('Workbook')
+      const result = await normalizer.normalizeInputFile({ data: buf, fileName: 'report.xls' }, 'report.xls')
+      expect(result).toMatchObject({ fileName: 'report.xls', fileMime: 'application/x-cfb' })
+    })
+
+    it('keeps .xlsx name when ZIP magic reports zip', async () => {
+      ;(fileTypeFromBuffer as any).mockResolvedValue({ ext: 'zip', mime: 'application/zip' } as any)
+      const buf = zipBytes('[Content_Types].xml', 'xl/workbook.xml')
+      const result = await normalizer.normalizeInputFile({ data: buf, fileName: 'report.xlsx' }, 'report.xlsx')
+      expect(result).toMatchObject({ fileName: 'report.xlsx' })
+    })
+
+    it('infers an extension only when the name has none', async () => {
+      ;(fileTypeFromBuffer as any).mockResolvedValue({ ext: 'cfb', mime: 'application/x-cfb' } as any)
+      const xls = await normalizer.normalizeInputFile({ data: cfbBytes('Workbook'), fileName: 'report' }, 'report')
+      expect(xls).toMatchObject({ fileName: 'report.xls' })
+
+      ;(fileTypeFromBuffer as any).mockResolvedValue({ ext: 'zip', mime: 'application/zip' } as any)
+      const xlsx = await normalizer.normalizeInputFile({ data: zipBytes('[Content_Types].xml', 'xl/workbook.xml'), fileName: 'sheet' }, 'sheet')
+      expect(xlsx).toMatchObject({ fileName: 'sheet.xlsx' })
     })
 
     it('should handle Stream in Object', async () => {
@@ -317,7 +372,9 @@ describe('fileNormalizer', () => {
       fileIOMocks.readBytes.mockRejectedValueOnce(new Error('gone'))
       fileIOMocks.readBytes.mockResolvedValueOnce(bytesFromUtf8('dot'))
       const res = await normalizer.normalizeInputFile('/tmp/clip.1.mp4', 'clip.mp4')
-      expect(res).toMatchObject({ fileName: 'clip.jpg' })
+      // 命中的是 `/tmp/clip.mp4`，名字沿用候选路径的 `.mp4`：
+      // mock 的检测结果是 jpg，但探测结果不再改写已有扩展名。
+      expect(res).toMatchObject({ fileName: 'clip.mp4' })
       expect(bytesToUtf8((res as any).data)).toBe('dot')
     })
 

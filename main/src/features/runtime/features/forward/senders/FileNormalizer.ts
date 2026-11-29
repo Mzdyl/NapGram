@@ -7,6 +7,7 @@ import {
   fetchRemoteMediaBytes,
   findReadableNapCatPath,
   readLocalMediaWithFallback,
+  resolveFileNameWithDetectedType,
 } from '../../../../../shared/media/index.js'
 import { convertWithFfmpeg } from '@napgram/media-kit'
 import { runtimeFileIO } from '@napgram/runtime-kit'
@@ -106,11 +107,14 @@ export class FileNormalizer {
 
     try {
       const type = await detectMediaType(data)
-      if (type?.ext) {
-        const base = parsePath(fileName).name || 'file'
-        fileName = `${base}.${type.ext}`
-      }
+      // 原扩展名优先：magic 只补「没有扩展名」的文件名，外加 mime。
+      // 以前这里无条件 `${base}.${type.ext}`，于是 `report.xls`（OLE2）被改名成
+      // `report.cfb`、`report.xlsx`（ZIP）被改名成 `report.zip`，用户的 Excel 到 TG
+      // 就变成了 .cfb 打不开的文件。
+      fileName = resolveFileNameWithDetectedType(fileName, type, data)
       fileMime = type?.mime
+      if (type?.ext)
+        this.logger.debug(`Detected file type: ext=${type.ext}, mime=${type.mime ?? ''}, name=${fileName}`)
     }
     catch (err) {
       this.logger.debug(err, 'File type detection failed:')

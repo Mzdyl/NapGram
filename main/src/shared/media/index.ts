@@ -38,6 +38,11 @@ export { resolveQqMedia } from './resolveQqMedia.js'
 export { resolveTgMediaSource } from './tgSource.js'
 export { publishMediaBytes, writeTempBytes } from './tempFile.js'
 export { detectMediaType, looksLikeStillImage } from './detect.js'
+export {
+  refineContainerExtension,
+  resolveFileNameWithDetectedType,
+} from './detect.js'
+export type { DetectedFileType } from './detect.js'
 export { readLocalMediaWithFallback, waitFileStable } from './localFile.js'
 export {
   createMediaBytesCache,
