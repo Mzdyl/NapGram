@@ -24,14 +24,14 @@ describe('richHeaderBuilder', () => {
 
       expect(url).toContain('/richHeader/api-key-123/user-456')
       expect(url).toContain('hash=')
-      expect(url).toContain('v=2')
+      expect(url).toContain('v=3')
     })
 
     it('generates URL without hash when messageHeader is empty', () => {
       const url = builder.generateRichHeaderUrl('api-key', 'user', '')
 
       expect(url).toContain('/richHeader/api-key/user')
-      expect(url).toContain('v=2')
+      expect(url).toContain('v=3')
       expect(url).not.toContain('hash=')
     })
   })

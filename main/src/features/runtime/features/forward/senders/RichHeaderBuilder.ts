@@ -17,7 +17,10 @@ export class RichHeaderBuilder {
     if (messageHeader) {
       url.searchParams.set('hash', md5Hex(messageHeader).substring(0, 10))
     }
-    url.searchParams.set('v', env.RICH_HEADER_VERSION || '2')
+    // `v` 是 Telegram 预览缓存的破发键：同一个 URL 抓过一次就不再重抓。
+    // 旧页面缺 `og:description`/`og:site_name`，Telegram 当时缓存的是"没有卡片"的结果，
+    // 所以修好页面**必须**换版本号，否则线上仍是旧缓存、卡片继续不渲染。
+    url.searchParams.set('v', env.RICH_HEADER_VERSION || '3')
     return url.toString()
   }
 

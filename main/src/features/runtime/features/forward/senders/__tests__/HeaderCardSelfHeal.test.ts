@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { forwardColorEmoji } from '../../utils/emoji.js'
 import {
   buildHeaderCardFallbackText,
+  hasWebPageMedia,
   HeaderCardSelfHealer,
   HEADER_CARD_HEAL_FAILURE_THRESHOLD,
   HEADER_CARD_VERIFY_DELAY_MS,
@@ -188,6 +189,25 @@ describe('headerCardSelfHeal / 发送 ≠ 成功', () => {
     expect(warns.join('\n')).toContain('读回空消息')
   })
 
+  /**
+   * 事故复现（2026-11-29T15:59/16:02Z）：读回来是 `messageMediaWebPage{webPageEmpty}`
+   * （预览还在服务端跑，或这次没抓成），旧逻辑把它判成「没渲染」→ edit → 卡片消失。
+   * 现在这一档必须**只留痕不动消息**：本地无从证伪，改动只能是破坏性的。
+   */
+  it('② 补充：读回 `messageMediaWebPage{webPageEmpty}` → accepted，绝不 edit（否则把卡片改没）', async () => {
+    chat.client.getMessages.mockResolvedValue([{
+      media: null,
+      raw: { media: { _: 'messageMediaWebPage', webpage: { _: 'webPageEmpty' } } },
+    }])
+
+    await sender.sendToTelegram(chat, textMessage('hello'), groupPair, undefined, mode)
+    await healer.waitForIdle()
+
+    expect(chat.client.editMessage).not.toHaveBeenCalled()
+    expect(warns.join('\n')).not.toContain('已补文字头')
+    expect(healer.breakerOpen).toBe(false)
+  })
+
   it('④ 连续 5 次没渲染 → 熔断：一条汇总 warn，之后连读都不读', async () => {
     chat.client.getMessages.mockResolvedValue([{ media: null }])
     let nextId = 200
@@ -249,7 +269,7 @@ describe('headerCardSelfHeal / 发送 ≠ 成功', () => {
     expect(bareHealer.scheduleVerify({ client: undefined, chatId: undefined, messageId: undefined as any, fallbackText: 'x' })).toBe(false)
   })
 
-  it('默认定时器：3 秒，并且 unref()（不拖住进程退出）', () => {
+  it('默认定时器：8 秒（Telegram 抓 og:image 要到 +3s，3 秒读太早），并且 unref()（不拖住进程退出）', () => {
     const unref = mock()
     const original = globalThis.setTimeout
     const fake = mock(() => ({ unref }))
@@ -257,7 +277,7 @@ describe('headerCardSelfHeal / 发送 ≠ 成功', () => {
     try {
       const task = mock()
       scheduleHeaderCardCheck(task, HEADER_CARD_VERIFY_DELAY_MS)
-      expect(fake.mock.calls[0][1]).toBe(3_000)
+      expect(fake.mock.calls[0][1]).toBe(8_000)
       expect(unref).toHaveBeenCalledTimes(1)
     }
     finally {
@@ -274,9 +294,24 @@ describe('headerCardSelfHeal / 判据', () => {
     expect(isWebPagePreview({ raw: { media: { _: 'messageMediaWebPage', webpage: { _: 'webPage' } } } })).toBe(true)
     // 还在抓（`webPagePending`）：补文字头会和马上出现的卡片叠成「卡片 + 昵称」，当成功
     expect(isWebPagePreview({ raw: { media: { _: 'messageMediaWebPage', webpage: { _: 'webPagePending' } } } })).toBe(true)
-    // 抓不到（`webPageEmpty`）才算没渲染
+    // 抓不到（`webPageEmpty`）**不能**当作「没渲染」去 edit —— 见下一条判据
     expect(isWebPagePreview({ raw: { media: { _: 'messageMediaWebPage', webpage: { _: 'webPageEmpty' } } } })).toBe(false)
     expect(isWebPagePreview(null)).toBe(false)
+  })
+
+  /**
+   * 事故（2026-11-29T16:02Z）：5 条消息全被判成「没渲染」并 edit，卡片因此消失。
+   * nginx access.log 同期显示 TelegramBot 抓 richHeader 10 次、抓 og:image(`/qqAvatar`) 10 次
+   * ——服务端每次都真的建了预览。所以「描述符落地了」必须是**独立于**「预览已可渲染」的判据：
+   * 只要消息上还挂着 `messageMediaWebPage`，就不许 edit。
+   */
+  it('描述符落地（任何 `messageMediaWebPage` 变体）→ 不 edit，绝不用自愈把卡片改没', () => {
+    expect(hasWebPageMedia({ media: { type: 'webpage' } })).toBe(true)
+    expect(hasWebPageMedia({ raw: { media: { _: 'messageMediaWebPage', webpage: { _: 'webPage' } } } })).toBe(true)
+    expect(hasWebPageMedia({ raw: { media: { _: 'messageMediaWebPage', webpage: { _: 'webPageEmpty' } } } })).toBe(true)
+    // 压根没有媒体 = 描述符真的没落地，这一档才允许 edit
+    expect(hasWebPageMedia({ media: null })).toBe(false)
+    expect(hasWebPageMedia({ raw: { media: { _: 'messageMediaEmpty' } } })).toBe(false)
   })
 
   it('文字头：昵称 + 正文，超长只留第一段（edit 也吃 4096 上限）', () => {

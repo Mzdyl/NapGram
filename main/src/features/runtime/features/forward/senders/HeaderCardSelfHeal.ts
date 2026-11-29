@@ -29,10 +29,27 @@ import { splitTelegramText } from '../utils/render.js'
  *   3. **熔断**：5 分钟内自愈失败 5 次就停手，只打一条汇总 warn。
  *      整条链路坏掉时（richHeader 服务挂了、WEB_ENDPOINT 配错），
  *      每条消息都去读一次、edit 一次只会把 API 打爆，还不如安静地退回文字头。
+ *
+ * **第四条边界（2026-11-29T16:02Z 事故后补）**：`edit` 是**破坏性**的 —— 卡片那条如果
+ * 其实挂着网页预览，`edit` 一改正文（新正文里没有 URL），Telegram 就把预览摘掉了，
+ * 于是「卡片正常」反而被自愈亲手改成「没有卡片 + 一行昵称」。
+ *
+ * az-server 的 nginx access.log 是铁证：当天 TelegramBot 抓 richHeader 页面 **10 次**、
+ * 紧接着抓 `og:image`（`/qqAvatar/<uin>`）**10 次**，1:1 全中 —— 服务端每次都真的把预览
+ * 建出来了（不建就不会去下缩略图），而 5 次校验全部判成「没渲染」并 edit 掉了。
+ *
+ * 所以判定改成「**只有拿到‘描述符压根没落地’的证据才 edit**」：
+ * 只要消息上还有 `messageMediaWebPage`（`webPage` / `webPagePending` / `webPageEmpty` 都算），
+ * 就认为描述符已经被服务端接受 —— 预览是服务端异步抓的，这边没有任何本地办法证伪，
+ * 而 edit 错的代价（卡片消失）远大于晚一条文字头。
  */
 
-/** 3 秒：Q2TG `ForwardService.ts:670-685` 的实测值。早读会读到还没抓完的预览（`media === null`）。 */
-export const HEADER_CARD_VERIFY_DELAY_MS = 3_000
+/**
+ * 8 秒：Q2TG `ForwardService.ts:670-685` 用的是 3 秒，但线上实测（2026-11-29）
+ * Telegram 抓 richHeader 页在 **+1s**、抓 `og:image` 在 **+3s** —— 3 秒这个点正好卡在
+ * 预览还没定型的时候。8 秒给它留够时间，反正 `setTimeout(...).unref()` 不拖进程。
+ */
+export const HEADER_CARD_VERIFY_DELAY_MS = 8_000
 
 /** 熔断窗口：5 分钟 */
 export const HEADER_CARD_HEAL_WINDOW_MS = 5 * 60 * 1000
@@ -50,6 +67,11 @@ export interface HeaderCardHealLogger {
 export type HeaderCardHealOutcome =
   /** 读回来是网页预览 —— 卡片在，什么都不做 */
   | 'rendered'
+  /**
+   * 描述符落地了（`messageMediaWebPage` 在，但 `webpage` 是 `webPageEmpty` / 还没抓完）——
+   * **什么都不做**。见文件头「第四条边界」：这边没有本地办法证伪，而 edit 会把真实卡片改没。
+   */
+  | 'accepted'
   /** 没渲染成卡片 → 已 edit 成文字头 */
   | 'healed'
   /** 没渲染成卡片，但 edit 失败（没有权限 / 消息已被删） */
@@ -118,6 +140,24 @@ export function isWebPagePreview(message: any): boolean {
     const kind = rawMedia?.webpage?._
     return kind === 'webPage' || kind === 'webPagePending'
   }
+  return false
+}
+
+/**
+ * 「描述符落地了」—— 只要消息上还挂着 `messageMediaWebPage` 就算，不区分 `webpage` 的具体变体。
+ *
+ * 判据来源（`@mtcute/core/tl/index.d.cts` → `RawInputMediaWebPage`）：
+ * `optional` 只控制**报不报错**，不控制「要不要建预览」。所以消息上出现
+ * `messageMediaWebPage` 本身就说明服务端接受了这个描述符；`webPageEmpty` 是服务端
+ * 「这次没来得及/没抓成」的表述，它**不是**「描述符没落地」，本地也无从区分，
+ * 因此一律不 edit —— 见文件头第四条边界。
+ */
+export function hasWebPageMedia(message: any): boolean {
+  if (message?.media && message.media.type === 'webpage')
+    return true
+  const rawMedia = message?.raw?.media
+  if (rawMedia?._ === 'messageMediaWebPage')
+    return true
   return false
 }
 
@@ -273,6 +313,15 @@ export class HeaderCardSelfHealer {
 
     if (isWebPagePreview(message))
       return 'rendered'
+
+    // 描述符落地了（`messageMediaWebPage` 在）但 `webpage` 还不是能渲染的 `webPage`：
+    // 预览是服务端异步抓的，这边**没有任何本地证据**能证明它不会出现；
+    // 而下面那次 edit 会把已经渲染好的卡片改没（真实事故：当天 10 次抓取 10 次建卡，
+    // 5 条消息全被自愈 edit 成了纯文字）。所以这一档只留痕、不动消息。
+    if (hasWebPageMedia(message)) {
+      this.logger.debug(`[Forward] 卡片已带 webpage 描述符，预览仍在服务端处理中，不补文字头（${where}）`)
+      return 'accepted'
+    }
 
     const text = buildHeaderCardFallbackText(request.fallbackText)
     if (!text) {

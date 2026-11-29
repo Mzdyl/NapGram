@@ -660,12 +660,26 @@ export class TelegramSender {
         const cardLabel = pendingLabel
         // 挂预览的是**第一段**（`sendTextChunked` 只给第一段带 media），所以只认它
         let cardMessage: any
+        // `media = { type:'webpage', url:richHeaderUrl, size:'small', required:false }`
+        // → `TelegramChat.sendMessage` 转给 `client.sendMedia`
+        // → TL `inputMediaWebPage{url, force_small_media, optional:true}`
+        // （`normalize-input-media.js:175-183`）。**唯一**被线上验证能出卡的形态：
+        // az-server 的 access.log 里 TelegramBot 每次都对 richHeader 与 `/qqAvatar/<uin>`
+        // 各抓一次（抓缩略图 = 服务端真的把预览建出来了）。
+        //
+        // `required` 必须是 **false**：`optional = !required`（同上），而 TL 里「不设 optional」
+        // 的语义是「建不出预览就回 `WEBPAGE_NOT_FOUND`，整条消息发送失败」—— 不是「强制出卡」。
+        // 设成 true 只会把「没有卡片」升级成「连正文都没有」。
+        //
+        // 不做「失败后退回正文带 URL 重发」：超时那种失败可能消息其实已经落地，
+        // 重发就是用户最讨厌的重复气泡；失败就让昵称退回文字头（调用方已有这条路）。
+        this.logger.debug(`[Forward] 昵称卡片走 webpage 描述符：${card}`)
         await sendPlainText(caption, card, (sent) => {
           cardMessage = sent
         })
         headerCardDelivered = true
         pendingLabel = ''
-        // 「发送 ≠ 成功」：3 秒后回读这条消息，没渲染成网页预览就 edit 成文字头
+        // 「发送 ≠ 成功」：8 秒后回读这条消息，确认描述符到底落没落地（见 HeaderCardSelfHeal）
         scheduleHeaderCardVerify(cardMessage, caption, cardLabel)
         return true
       }

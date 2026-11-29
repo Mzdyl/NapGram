@@ -2008,6 +2008,16 @@ describe('telegramSender / 带媒体消息恢复「卡片 + 媒体」两条', ()
     })
     expect(cardParams.invert).toBe(true)
 
+    // 断言的重点（2026-11-29 卡片全灭的事故面）：`media` 必须真的带 url，
+    // 而 `required` 必须是 **false** —— mtcute 把它映射成 TL 的 `optional: !required`
+    // （normalize-input-media.js:175-183）。`optional` 的语义是「建不出预览时**要不要报错**」，
+    // 不是「强制出卡」：设成 required:true 只会让 URL 抓取失败升级成 `WEBPAGE_NOT_FOUND`，
+    // 把整条消息（含正文）一起打掉。
+    expect(cardParams.media.url).toContain('/richHeader/')
+    expect(cardParams.media.required).toBe(false)
+    // 预览必须是开的：这条消息只能靠描述符出卡，任何 `disableWebPreview` 都会让卡片消失
+    expect(cardParams.disableWebPreview).toBeUndefined()
+
     const caption = chat.client.sendMedia.mock.calls[0][2].caption
     expect(caption).toBeUndefined()
   })
