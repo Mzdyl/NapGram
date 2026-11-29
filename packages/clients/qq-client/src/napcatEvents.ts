@@ -1,5 +1,6 @@
 import type { MessageEvent } from '@naplink/naplink'
 import type { NapLink } from '@naplink/naplink'
+import type { PokeEventMeta } from './interface.js'
 import type { LoggerLike } from './deps.js'
 import type { RecallEvent } from './message.js'
 import { getQQClientDependencies } from './deps.js'
@@ -30,6 +31,27 @@ export interface NapCatEventBridgeDeps {
  * request/response API surface; the translation of raw NapCat notices into
  * NapGram's unified events lives here.
  */
+/**
+ * 戳一戳的动作原文。
+ *
+ * NapCat 把「拍了拍 / 抱了抱 / 摸了摸头」这些自定义文案塞在 `raw_info` 的 nor 串里
+ * （`[{ type: 'nor', str: '拍了拍' }]`），也有的实现对 `poke_name` / `action` 直给。
+ * 一个都拿不到就返回空串 —— 由 ForwardFeature 回退到默认动作，绝不在这里编造。
+ */
+function extractPokeMeta(data: any): PokeEventMeta | undefined {
+  const rawInfo = Array.isArray(data?.raw_info) ? data.raw_info : []
+  const fromRawInfo = rawInfo
+    .map((item: any) => (typeof item?.str === 'string' ? item.str : typeof item?.text === 'string' ? item.text : ''))
+    .join('')
+    .trim()
+  const action = String(data?.poke_name ?? data?.action ?? fromRawInfo ?? '').trim()
+  const subType = String(data?.sub_type ?? '').trim()
+  // 两个都空就不带第 4 个参数：保持老监听器的调用形状不变
+  if (!action && !subType)
+    return undefined
+  return { subType, action }
+}
+
 export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
   const { client, logger, emit, refreshSelfInfo } = deps
 
@@ -185,7 +207,14 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
   client.on('notice.input_status', emitInputStatus)
 
   client.on('notice.notify.poke', (data: any) => {
-    emit('poke', String(data.group_id || data.user_id), String(data.user_id), String(data.target_id))
+    const chatId = String(data.group_id || data.user_id)
+    const operatorId = String(data.user_id)
+    const targetId = String(data.target_id)
+    const meta = extractPokeMeta(data)
+    if (meta)
+      emit('poke', chatId, operatorId, targetId, meta)
+    else
+      emit('poke', chatId, operatorId, targetId)
   })
 
   client.on('request.friend', (data: any) => {

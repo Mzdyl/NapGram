@@ -25,6 +25,19 @@ export interface GroupMemberEventMeta {
   operatorId?: string
 }
 
+/**
+ * 戳一戳的原始动作信息（NapCat `notice.notify.poke`）。
+ *
+ * QQ 允许自定义动作（「拍了拍」「抱了抱」「摸了摸头」…），文案在 `raw_info` 的 nor 串里
+ * （部分实现给 `poke_name` / `action`）。拿不到就留空，下游按默认的「戳了戳」渲染。
+ */
+export interface PokeEventMeta {
+  /** OneBot 的 `sub_type`（`poke` / `poke_v2` …），个别实现直接给动作名 */
+  subType?: string
+  /** 动作原文，例如「拍了拍」 */
+  action?: string
+}
+
 /** QQ 群名变更（NapCat `notice.notify.group_name`）。 */
 export interface GroupNameChangeEvent {
   groupId: string
@@ -268,7 +281,7 @@ export interface IQQClient extends EventEmitter {
   & ((event: 'group.name', listener: (event: GroupNameChangeEvent) => void) => this)
   & ((event: 'group.avatar', listener: (event: GroupAvatarChangeEvent) => void) => this)
   & ((event: 'input.status', listener: (event: InputStatusEvent) => void) => this)
-  & ((event: 'poke', listener: (chatId: string, operatorId: string, targetId: string) => void) => this)
+  & ((event: 'poke', listener: (chatId: string, operatorId: string, targetId: string, meta?: PokeEventMeta) => void) => this)
   & ((event: 'error', listener: (error: Error) => void) => this)
   & ((event: 'offline', listener: () => void) => this)
   & ((event: 'online', listener: () => void) => this)
