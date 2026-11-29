@@ -1,0 +1,27 @@
+{
+  "self_id": 993794095,
+  "user_id": 2316954406,
+  "time": 1795926216,
+  "message_id": 555910833,
+  "message_seq": 555910833,
+  "real_id": 555910833,
+  "message_type": "private",
+  "sender": {
+    "user_id": 2316954406,
+    "nickname": "槿～辰",
+    "card": ""
+  },
+  "raw_message": "[CQ:json,data={\"ver\":\"1.0.0.19\",\"prompt\":\"[QQ小程序]《绝区零》挽昼EP | Triple Threat\",\"config\":{\"type\":\"normal\",\"width\":0,\"height\":0,\"forward\":1,\"autoSize\":0,\"ctime\":1795926187,\"token\":\"0a956997badc708697154c8e62401fb1\"},\"needShareCallBack\":false,\"app\":\"com.tencent.miniapp_01\",\"view\":\"view_8C8E89B49BE609866298ADDFF2DBABA4\",\"meta\":{\"detail_1\":{\"appid\":\"1109937557\",\"appType\":0,\"title\":\"哔哩哔哩\",\"desc\":\"《绝区零》挽昼EP | Triple Threat\",\"icon\":\"https://open.gtimg.cn/open/app_icon/00/95/17/76/100951776_100_m.png?t=1795760517\",\"preview\":\"https://qq.ugcimg.cn/v1/90l2fj452ueusetgle7i3le8fobkrjc2uhnd1s8rj6a0csh21225pbmep9bfhe24g1qsn91gooc160gtco0f8jn0mf9ad81m94tgod9oeqvtre5c2ljvsap3g3ssqodh/e9vf2tsqr6j29hl2kodb3vahlc\",\"url\":\"m.q.qq.com/a/s/4e1a3908fd5e5319dd37e93e017414fd\",\"scene\":1036,\"host\":{\"uin\":2316954406,\"nick\":\"槿～辰\"},\"shareTemplateId\":\"8C8E89B49BE609866298ADDFF2DBABA4\",\"shareTemplateData\":{},\"qqdocurl\":\"https://bili2233.cn/oeL9HMS?share_medium=android&share_source=qq&bbid=XU84B0984E3183AF24265E24FBDB61027CB0F&ts=1795926188151\",\"showLittleTail\":\"\",\"gamePoints\":\"\",\"gamePointsUrl\":\"\",\"shareOrigin\":0}}}]",
+  "font": 14,
+  "sub_type": "friend",
+  "message": [
+    {
+      "type": "json",
+      "data": {
+        "data": "{\"ver\":\"1.0.0.19\",\"prompt\":\"[QQ小程序]《绝区零》挽昼EP | Triple Threat\",\"config\":{\"type\":\"normal\",\"width\":0,\"height\":0,\"forward\":1,\"autoSize\":0,\"ctime\":1795926187,\"token\":\"0a956997badc708697154c8e62401fb1\"},\"needShareCallBack\":false,\"app\":\"com.tencent.miniapp_01\",\"view\":\"view_8C8E89B49BE609866298ADDFF2DBABA4\",\"meta\":{\"detail_1\":{\"appid\":\"1109937557\",\"appType\":0,\"title\":\"哔哩哔哩\",\"desc\":\"《绝区零》挽昼EP | Triple Threat\",\"icon\":\"https://open.gtimg.cn/open/app_icon/00/95/17/76/100951776_100_m.png?t=1795760517\",\"preview\":\"https://qq.ugcimg.cn/v1/90l2fj452ueusetgle7i3le8fobkrjc2uhnd1s8rj6a0csh21225pbmep9bfhe24g1qsn91gooc160gtco0f8jn0mf9ad81m94tgod9oeqvtre5c2ljvsap3g3ssqodh/e9vf2tsqr6j29hl2kodb3vahlc\",\"url\":\"m.q.qq.com/a/s/4e1a3908fd5e5319dd37e93e017414fd\",\"scene\":1036,\"host\":{\"uin\":2316954406,\"nick\":\"槿～辰\"},\"shareTemplateId\":\"8C8E89B49BE609866298ADDFF2DBABA4\",\"shareTemplateData\":{},\"qqdocurl\":\"https://bili2233.cn/oeL9HMS?share_medium=android&share_source=qq&bbid=XU84B0984E3183AF24265E24FBDB61027CB0F&ts=1795926188151\",\"showLittleTail\":\"\",\"gamePoints\":\"\",\"gamePointsUrl\":\"\",\"shareOrigin\":0}}}"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

@@ -27,8 +27,12 @@ import { TTLCache } from './web-cache.js'
 
 const logger = getLogger('ChatRecord')
 const FETCH_TIMEOUT_MS = 8000
-/** resId 对应的内容不会再变，短 TTL 只用来挡住连续刷新 */
-const forwardViewCache = new TTLCache<string, ChatRecordMessage[]>(60_000)
+/**
+ * 取到的正文短期缓存：resId 的内容不会再变，5 分钟足够挡住连续刷新 / 群里多人点开，
+ * 又不会把一次临时的 NapCat 抖动永久钉死（失败不写缓存）。
+ */
+const FORWARD_VIEW_CACHE_TTL_MS = 5 * 60 * 1000
+const forwardViewCache = new TTLCache<string, ChatRecordMessage[]>(FORWARD_VIEW_CACHE_TTL_MS)
 
 /** 记录存活期：超过（且记录带 createdAt 时）就当作过期凭据 */
 const RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -274,28 +278,70 @@ export function normalizeForwardNodes(nodes: unknown): ChatRecordMessage[] {
   return out
 }
 
-async function loadForwardMessages(entry: any, instance: any): Promise<{ messages: ChatRecordMessage[], reason?: string }> {
+/**
+ * 解析这条记录该用哪个运行时实例去取正文。
+ *
+ * 优先读关系查询带出来的 `fromPair.instanceId`；关系缺失时再按 `fromPairId`
+ * 显式查 `ForwardPair`。**绝不回退到 0** —— 多 QQ 部署里 0 号实例的 NapCat
+ * 拿不到别的账号的 ResID，只会静默返回空内容。
+ */
+export async function resolveForwardInstanceId(entry: any): Promise<number | null> {
+  const related = Number((entry as any)?.fromPair?.instanceId)
+  if (Number.isFinite(related))
+    return related
+
+  const pairId = Number((entry as any)?.fromPairId)
+  if (!Number.isFinite(pairId))
+    return null
+
+  const pair = await db.query.forwardPair.findFirst({
+    where: eq(schema.forwardPair.id, pairId),
+  })
+  const instanceId = Number((pair as any)?.instanceId)
+  return Number.isFinite(instanceId) ? instanceId : null
+}
+
+/**
+ * 正文不落库：每次（缓存未命中时）都用 `ForwardMultiple.resId` 现取。
+ *
+ * `NapCatAdapter.getForwardMsg` 自带 8s 预算、120s 缓存和并发合并；超时 / ResID
+ * 失效统一返回 `[]`（异常在适配器内部被吞掉），所以空数组必须当成“取不到”而不是
+ * “没有内容”，给页面一个 `reason` 去显示「内容已过期或无法获取」。
+ */
+async function loadForwardMessages(
+  entry: any,
+  instance: any,
+  instanceId: number,
+): Promise<{ messages: ChatRecordMessage[], reason?: string }> {
   const cached = forwardViewCache.get(entry.id)
   if (cached)
     return { messages: cached }
 
   const qqClient = instance?.qqClient
-  if (!qqClient || typeof qqClient.getForwardMsg !== 'function')
+  if (!qqClient || typeof qqClient.getForwardMsg !== 'function') {
+    logger.warn(`[ChatRecord] instance ${instanceId} has no qqClient (resId=${entry.resId})`)
     return { messages: [], reason: 'qq-client-unavailable' }
+  }
 
   try {
+    logger.info(`[ChatRecord] fetching forward messages: instance=${instanceId} resId=${entry.resId}`)
     const nodes = await qqClient.getForwardMsg(
       entry.resId,
       entry.fileName || undefined,
       { timeoutMs: FETCH_TIMEOUT_MS },
     )
     const messages = normalizeForwardNodes(nodes)
-    if (messages.length > 0)
+    if (messages.length > 0) {
       forwardViewCache.set(entry.id, messages)
-    return { messages }
+      return { messages }
+    }
+
+    // NapCat 超时 / ResID 失效都会走到这里（适配器把异常吞成 []）
+    logger.warn(`[ChatRecord] get_forward_msg returned no messages (instance=${instanceId} resId=${entry.resId})`)
+    return { messages: [], reason: 'content-unavailable' }
   }
   catch (error) {
-    logger.warn(error, `[ChatRecord] get_forward_msg failed (resId=${entry.resId})`)
+    logger.warn(error, `[ChatRecord] get_forward_msg failed (instance=${instanceId} resId=${entry.resId})`)
     return { messages: [], reason: 'fetch-failed' }
   }
 }
@@ -521,8 +567,20 @@ body{background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMa
   function render(data) {
     var messages = data && Array.isArray(data.messages) ? data.messages : [];
     if (messages.length === 0) {
-      if (data && data.needFetch) showEmpty('消息内容还没取到，请稍后重试', true);
-      else showEmpty('这段合并转发没有内容', false);
+      if (data && data.needFetch) {
+        var reason = String(data.reason || '');
+        var message = reason === 'content-unavailable' || reason === 'fetch-failed'
+          ? '内容已过期或无法获取'
+          : reason === 'qq-client-unavailable'
+            ? 'QQ 客户端未连接，请稍后重试'
+            : reason === 'instance-unresolved'
+              ? '找不到对应的实例，请稍后重试'
+              : '内容暂时无法获取，请稍后重试';
+        showEmpty(message, true);
+      }
+      else {
+        showEmpty('这段合并转发没有内容', false);
+      }
       return;
     }
 
@@ -616,9 +674,20 @@ export default async function (fastify: FastifyInstance) {
         return reply.code(410).send(ApiResponse.error('记录已过期'))
       }
 
-      const instanceId = Number((entry as any).fromPair?.instanceId ?? 0)
-      const instance = messageBridgeContext.getInstance(Number.isFinite(instanceId) ? instanceId : 0)
-      const { messages, reason } = await loadForwardMessages(entry, instance)
+      // 正文从不落库：拿到 resId 后按 fromPair 的实例现取
+      const instanceId = await resolveForwardInstanceId(entry)
+      if (instanceId === null) {
+        logger.warn(`[ChatRecord] cannot resolve instance for forward record ${entry.id}`)
+        return ApiResponse.success({
+          id: entry.id,
+          messages: [],
+          needFetch: true,
+          reason: 'instance-unresolved',
+        })
+      }
+
+      const instance = messageBridgeContext.getInstance(instanceId)
+      const { messages, reason } = await loadForwardMessages(entry, instance, instanceId)
 
       // 不返回 resId；senderId 已是不可逆分组键
       return ApiResponse.success({

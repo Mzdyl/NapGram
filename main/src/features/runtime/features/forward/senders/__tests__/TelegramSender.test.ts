@@ -1054,11 +1054,10 @@ describe('telegramSender', () => {
     expect(calls[0][2]).toBe('caption text')
     expect(calls[0][3]).toBe(undefined)
     expect(calls[0][4]).toEqual({})
-    expect(calls[0][5]).toBe('')
-    expect(calls[0][6]).toBe(false)
-    expect(calls[0][7]).toBe(undefined)
-    expect(calls[0][8]).toBe(msg.id)
-    expect(typeof calls[0][9]).toBe('function')
+    // caption 之后只剩 qqMsgId / sendMediaToTG：MediaSender 没有第二个「文字头」入口
+    expect(calls[0][5]).toBe(msg.id)
+    expect(typeof calls[0][6]).toBe('function')
+    expect(calls[0]).toHaveLength(7)
     expect(mockChat.sendMessage).not.toHaveBeenCalled()
   })
 
@@ -1397,7 +1396,9 @@ describe('telegramSender', () => {
       // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
       expect(albumCaption).toContain(`${forwardColorEmoji('q1')}QQUser:`)
       expect(albumCaption).not.toContain('(q1)')
-      expect(groupSpy.mock.calls[0][5]).toBe('')
+      // caption 之后只有 qqMsgId / sendMediaToTG：MediaSender 不再收「文字头」参数，
+      // 昵称只可能出现在已经合成好的 caption 里（卡片失败才由 takeCaption 并进去）
+      expect(groupSpy.mock.calls[0]).toHaveLength(7)
     })
 
     it('merges nickname and text into the media caption (one bubble, text above)', async () => {
@@ -1471,8 +1472,6 @@ describe('telegramSender / 图片取不到时必须可见', () => {
       content,
       undefined,
       {},
-      false,
-      undefined,
       'qq-msg-42',
     )
 
@@ -2275,5 +2274,200 @@ describe('telegramSender / FLOOD_WAIT 只重放失败的那一次调用（卡片
 
     expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
     expect(chat.sendMessage).toHaveBeenCalledTimes(3)
+  })
+})
+
+/**
+ * QQ 里有人 @ 本实例的 QQ 号 → 转发到 TG 的文本末尾追加一个**真提及**（Q2TG 的做法），
+ * TG 才会弹出提及通知。@全体成员 / @别人 都不许追加，否则每条公告都会误报。
+ */
+describe('telegramSender / QQ @ 我 → TG 真提及', () => {
+  const makeInstance = (overrides: any = {}) =>
+    ({
+      id: 7,
+      flags: 0,
+      qqClient: { uin: 10001 },
+      tgBot: { me: { username: 'napgram_bot' }, downloadMedia: mock() },
+      ...overrides,
+    }) as any
+
+  const makeChat = () =>
+    ({
+      id: 200,
+      sendMessage: mock().mockResolvedValue({ id: 1 }),
+      client: { sendMedia: mock().mockResolvedValue({ id: 2 }) },
+    }) as any
+
+  const sentText = (chat: any) => String(chat.sendMessage.mock.calls[0]?.[0] ?? '')
+
+  it('① 消息 @ 了本账号 → 文本里带上 @botusername', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: '看这个' } },
+          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
+        ],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    const text = sentText(chat)
+    expect(text).toContain('@napgram_bot')
+    expect(text).toContain('看这个')
+    // mtcute 走 entities，不是 parseMode：不许出现 HTML / Markdown 标记
+    expect(text).not.toContain('<b>')
+    expect(text).not.toContain('**')
+  })
+
+  it('① NapCat 的 at 段 qq 是数字也认（string/number 两种形态）', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'at', data: { userId: 10001, userName: 'NapGram' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).toContain('@napgram_bot')
+  })
+
+  it('② @ 的是别人 → 不追加提及', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: '看这个' } },
+          { type: 'at', data: { userId: '20002', userName: '别人' } },
+        ],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    const text = sentText(chat)
+    expect(text).not.toContain('@napgram_bot')
+    expect(text).not.toContain('（@了你）')
+    expect(text).toContain('@别人')
+  })
+
+  it('③ @全体成员 → 保持 `@全体成员` 文本，不当成 @我', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'at', data: { userId: 'all', userName: '全体成员', isAll: true } },
+          { type: 'text', data: { text: '开会了' } },
+        ],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    const text = sentText(chat)
+    expect(text).toContain('@全体成员')
+    expect(text).not.toContain('@napgram_bot')
+    expect(text).not.toContain('（@了你）')
+  })
+
+  it('③ `-1` 形态的 @全体 同样不算 @我', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'at', data: { userId: '-1', userName: '全体成员' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).not.toContain('@napgram_bot')
+    expect(sentText(chat)).not.toContain('（@了你）')
+  })
+
+  it('④ 拿不到 bot username → 退回所有者 username', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance({
+      tgBot: { me: {}, downloadMedia: mock() },
+      tgUserBot: { me: { username: 'pair_owner' } },
+    }))
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: '在吗' } },
+          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
+        ],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).toContain('@pair_owner')
+  })
+
+  it('④ 所有 username 都拿不到 → 兜底 `（@了你）`', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance({ tgBot: { me: {}, downloadMedia: mock() } }))
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: '在吗' } },
+          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
+        ],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    const text = sentText(chat)
+    expect(text).toContain('（@了你）')
+    expect(text).toContain('在吗')
+  })
+
+  it('好友配对（DM）不追加：DM 里没有「群里 @ 你」这回事', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [
+          { type: 'text', data: { text: '在吗' } },
+          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
+        ],
+      } as any,
+      { qqChatType: 'private' },
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).not.toContain('@napgram_bot')
   })
 })

@@ -14,16 +14,19 @@ import { join } from 'node:path'
  *  ① `ForwardMultiple.id` 当不可猜测凭据，不要求管理员权限；
  *  ② 能取到就返回 `{ success, data: { id, messages } }`（needFetch=false）——
  *     **不返回 `resId`**，`senderId` 是 8 位不可逆分组键而非 QQ 号；
- *  ③ QQ 客户端不在 / 取不到内容时返回 `needFetch: true`，页面显示可重试的空态；
+ *  ③ 正文不落库：每次都用 resId 现取；NapCat 超时 / ResID 失效返回
+ *     `needFetch: true` + `reason: content-unavailable`，页面显示「内容已过期或无法获取」；
  *  ④ `/chatRecord` 和 `/ui/chatRecord` 都必须命中同一个页面；
  *  ⑤ 接口与页面都 `no-store`，单 IP 60s/30 次后 429，带 `createdAt` 且超 30 天返回 410。
  */
 
 const state: {
   entry: any
+  pair: any
   instance: any
 } = {
   entry: null,
+  pair: null,
   instance: undefined,
 }
 
@@ -38,6 +41,7 @@ const silentLogger = {
 }
 
 const findFirstMock = mock(async () => state.entry)
+const pairFindFirstMock = mock(async () => state.pair)
 
 mock.module('../runtime-context.js', () => ({
   createMessageBridgeContext: () => ({ getInstance: getInstanceMock }),
@@ -56,9 +60,17 @@ mock.module('../web-deps.js', () => {
 
   return {
     ApiResponse,
-    db: { query: { forwardMultiple: { findFirst: findFirstMock } } },
+    db: {
+      query: {
+        forwardMultiple: { findFirst: findFirstMock },
+        forwardPair: { findFirst: pairFindFirstMock },
+      },
+    },
     eq: (left: any, right: any) => ({ left, right }),
-    schema: { forwardMultiple: { id: 'ForwardMultiple.id' } },
+    schema: {
+      forwardMultiple: { id: 'ForwardMultiple.id' },
+      forwardPair: { id: 'ForwardPair.id' },
+    },
     getLogger: () => silentLogger,
     env: { DATA_DIR: '/tmp/napgram-chatrecord-test' },
   }
@@ -80,9 +92,11 @@ beforeEach(() => {
     fileName: 'record.json',
     fromPair: { instanceId: 7 },
   }
+  state.pair = null
   state.instance = undefined
   getInstanceMock.mockClear()
   findFirstMock.mockClear()
+  pairFindFirstMock.mockClear()
 })
 
 describe('normalizeForwardNodes', () => {
@@ -147,7 +161,7 @@ describe('GET /api/forward/:uuid', () => {
   })
 
   it('QQ 客户端不在时返回 needFetch=true，页面据此显示可重试空态', async () => {
-    // 换个 uuid：上一个用例已经把 uuid-1 的内容写进 60s 缓存
+    // 换个 uuid：上一个用例已经把 uuid-1 的内容写进 5 分钟缓存
     state.entry = { ...state.entry, id: 'uuid-2', resId: 'res-2' }
     const app = await createApp()
     const response = await app.inject({ method: 'GET', url: '/api/forward/uuid-2' })
@@ -169,6 +183,60 @@ describe('GET /api/forward/:uuid', () => {
     expect(response.statusCode).toBe(404)
     expect(response.json().success).toBe(false)
   })
+
+  it('NapCat 取不到时真的调用了 getForwardMsg，并返回 reason=content-unavailable', async () => {
+    state.entry = { ...state.entry, id: 'uuid-empty', resId: 'res-empty' }
+    const getForwardMsg = mock(async () => [])
+    state.instance = { qqClient: { getForwardMsg } }
+
+    const app = await createApp()
+    const response = await app.inject({ method: 'GET', url: '/api/forward/uuid-empty' })
+    await app.close()
+
+    expect(response.statusCode).toBe(200)
+    // 接口必须真的拿 resId 去打 NapCat（超时/ResID 失效在适配器里被吞成 []）
+    expect(getForwardMsg).toHaveBeenCalledWith('res-empty', 'record.json', { timeoutMs: 8000 })
+    expect(response.json().data).toMatchObject({
+      messages: [],
+      needFetch: true,
+      reason: 'content-unavailable',
+    })
+  })
+
+  it('关系缺失时按 fromPairId 显式查实例，绝不回退 0', async () => {
+    state.entry = { id: 'uuid-pair', resId: 'res-pair', fileName: 'record.json', fromPairId: 42 }
+    state.pair = { id: 42, instanceId: 9 }
+    const getForwardMsg = mock(async () => [
+      { user_id: 1, nickname: 'A', time: 1, seq: 1, message: [{ type: 'text', text: 'hi' }] },
+    ])
+    state.instance = { qqClient: { getForwardMsg } }
+
+    const app = await createApp()
+    const response = await app.inject({ method: 'GET', url: '/api/forward/uuid-pair' })
+    await app.close()
+
+    expect(pairFindFirstMock).toHaveBeenCalledTimes(1)
+    expect(getInstanceMock).toHaveBeenCalledWith(9)
+    expect(getInstanceMock).not.toHaveBeenCalledWith(0)
+    expect(response.json().data.needFetch).toBe(false)
+  })
+
+  it('同一 uuid 的正文缓存 5 分钟，连续打开只打一次 NapCat', async () => {
+    state.entry = { ...state.entry, id: 'uuid-cache', resId: 'res-cache' }
+    const getForwardMsg = mock(async () => [
+      { user_id: 1, nickname: 'A', time: 1, seq: 1, message: [{ type: 'text', text: 'hi' }] },
+    ])
+    state.instance = { qqClient: { getForwardMsg } }
+
+    const app = await createApp()
+    const first = await app.inject({ method: 'GET', url: '/api/forward/uuid-cache' })
+    const second = await app.inject({ method: 'GET', url: '/api/forward/uuid-cache' })
+    await app.close()
+
+    expect(first.json().data.needFetch).toBe(false)
+    expect(second.json().data.messages).toHaveLength(1)
+    expect(getForwardMsg).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('查看页路由', () => {
@@ -185,6 +253,8 @@ describe('查看页路由', () => {
       // 三种 URL 参数都必须能从页面脚本里被读到
       expect(response.body).toContain('tgWebAppStartParam')
       expect(response.body).toContain('startapp')
+      // 取不到时的空态文案（不是空白）
+      expect(response.body).toContain('内容已过期或无法获取')
     }
 
     await app.close()

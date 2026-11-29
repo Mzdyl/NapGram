@@ -31,17 +31,15 @@ describe('mediaSender', () => {
     const result = await sender.sendMediaGroup(
       {} as any,
       [{ type: 'image', data: {} } as any],
-      '',
+      'caption-only',
       1,
       {},
-      'header',
-      false,
-      undefined,
       'qq1',
       sendMediaToTG,
     )
 
-    expect(sendMediaToTG).toHaveBeenCalled()
+    // 单张只是把「已经合成好的 caption」连同 qqMsgId 一起转交，没有第二个文字头入口
+    expect(sendMediaToTG).toHaveBeenCalledWith({}, 'caption-only', { type: 'image', data: {} }, 1, {}, 'qq1')
     expect(result).toEqual({ id: 1 })
   })
 
@@ -68,16 +66,13 @@ describe('mediaSender', () => {
       'caption',
       55,
       { tgThreadId: 0 },
-      'header:',
-      false,
-      undefined,
       'qq2',
     )
 
     expect(chat.client.sendMediaGroup).toHaveBeenCalled()
     const mediaInputs = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
-    expect(mediaInputs[0].caption).toContain('header:')
-    expect(mediaInputs[0].caption).toContain('caption')
+    // caption 原样透传：昵称要不要并进来是调用方（takeCaption）决定的
+    expect(mediaInputs[0].caption).toBe('caption')
     const sendParams = chat.client.sendMediaGroup.mock.calls[0][2]
     expect(sendParams.replyTo).toBe(77)
     expect(result).toEqual({ id: 10 })
@@ -181,17 +176,14 @@ describe('mediaSender', () => {
       'caption',
       55,
       { tgThreadId: 1 },
-      'header:',
-      true,
-      'http://example.com',
       'qq3',
     )
 
-    // 不再单发富头卡片：昵称进第一张的 caption，整组 1 个气泡
+    // 不再单发富头卡片：整组 1 个气泡，caption 里是什么由调用方决定
     expect(chat.sendMessage).not.toHaveBeenCalled()
     expect(chat.client.sendMediaGroup).toHaveBeenCalled()
     const inputs = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
-    expect(inputs[0].caption).toBe('header:caption')
+    expect(inputs[0].caption).toBe('caption')
     expect(inputs[0].parseMode).toBeUndefined()
     expect(chat.client.sendMediaGroup.mock.calls[0][2].invertMedia).toBe(true)
   })
@@ -218,9 +210,6 @@ describe('mediaSender', () => {
       'caption',
       55,
       {},
-      'header:',
-      true,
-      'http://example.com',
       'qq4',
     )
 
@@ -485,9 +474,6 @@ describe('mediaSender / 相册里有图取不到时不许静默', () => {
       '',
       undefined,
       {},
-      '',
-      false,
-      undefined,
       'qq-msg-7',
     )
 
@@ -526,9 +512,6 @@ describe('mediaSender / 相册里有图取不到时不许静默', () => {
       '',
       undefined,
       {},
-      '',
-      false,
-      undefined,
       'qq-msg-8',
     )
 

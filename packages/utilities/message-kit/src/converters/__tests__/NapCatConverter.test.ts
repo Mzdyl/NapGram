@@ -20,6 +20,40 @@ mock.module('@napgram/logger-kit', () => ({
   getLogger: mock(() => ({ debug: mock(), info: mock(), warn: mock() })),
 }))
 
+/**
+ * fixture 只在 `src/` 下有一份（真实 NapCat 报文，别复制第二份）。
+ * `bun test` / `tsc` 会把测试一并编译到 `dist/`，那里没有 fixtures 目录，
+ * 所以向上找到包根再回到 `src/converters/__tests__/fixtures`。
+ */
+const FIXTURE_DIR = (() => {
+  let dir = dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 6; depth++) {
+    if (existsSync(join(dir, 'package.json'))) {
+      return join(dir, 'src', 'converters', '__tests__', 'fixtures')
+    }
+    dir = dirname(dir)
+  }
+  return join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
+})()
+
+/** 读一份真实 NapCat 报文 */
+const loadFixture = (name: string) =>
+  JSON.parse(readFileSync(join(FIXTURE_DIR, name), 'utf8'))
+
+/** 报文 → content 段数组 */
+const contentOfFixture = (name: string) => {
+  const converter = new NapCatConverter()
+  return converter.fromNapCat(loadFixture(name)).content
+}
+
+/** 报文 → 最后发到 TG 的那行文本（并保证它确实是文本段、确实非空） */
+const fixtureTextOf = (name: string) => {
+  const content = contentOfFixture(name)
+  expect(content.length).toBeGreaterThan(0)
+  expect(content[0].type).toBe('text')
+  return String(content[0].data.text)
+}
+
 describe('napCatConverter', () => {
   it('converts napcat segments and uses sender card', () => {
     const converter = new NapCatConverter()
@@ -144,7 +178,8 @@ describe('napCatConverter', () => {
       message_id: 3,
       time: 123,
       user_id: 1,
-      message: [{ type: 'json', data: { data: '{}' } }],
+      // 小程序卡片才走 `jsonCardConverter`（返回对象/数组的那条分支）
+      message: [{ type: 'json', data: { data: '{"app":"com.tencent.miniapp_01","prompt":"[QQ小程序]哔哩哔哩"}' } }],
     }
     const result = converter.fromNapCat(napCatMsg)
     // Should return the converted object directly (line 128)
@@ -325,36 +360,9 @@ describe('napCatConverter', () => {
   // **唯一**的一段：解析不出标题时若产出空文本，发送侧会当成空正文整条丢掉，
   // 用户那边就只剩一个没有任何内容的气泡。所以这里锁死「永远非空 + 可读」。
   describe('cash cards (红包 / 转账 / 小程序)', () => {
-    /**
-     * fixture 只在 `src/` 下有一份（真实 NapCat 报文，别复制第二份）。
-     * `bun test` / `tsc` 会把测试一并编译到 `dist/`，那里没有 fixtures 目录，
-     * 所以向上找到包根再回到 `src/converters/__tests__/fixtures`。
-     */
-    const fixtureDir = (() => {
-      let dir = dirname(fileURLToPath(import.meta.url))
-      for (let depth = 0; depth < 6; depth++) {
-        if (existsSync(join(dir, 'package.json'))) {
-          return join(dir, 'src', 'converters', '__tests__', 'fixtures')
-        }
-        dir = dirname(dir)
-      }
-      return join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
-    })()
-
-    const fixture = (name: string) =>
-      JSON.parse(readFileSync(join(fixtureDir, name), 'utf8'))
-
-    const convertEvent = (name: string) => {
-      const converter = new NapCatConverter()
-      return converter.fromNapCat(fixture(name)).content
-    }
-
-    const textOf = (name: string) => {
-      const content = convertEvent(name)
-      expect(content.length).toBeGreaterThan(0)
-      expect(content[0].type).toBe('text')
-      return String(content[0].data.text)
-    }
+    const fixture = loadFixture
+    const convertEvent = contentOfFixture
+    const textOf = fixtureTextOf
 
     it('renders a typical group red packet xml as `[红包] …`', () => {
       // 真实报文：brief="[QQ红包]恭喜发财，大吉大利"，<title> 是同一句话
@@ -526,6 +534,118 @@ describe('napCatConverter', () => {
       expect(convert([])).toHaveLength(0)
       expect(convert('   ')).toHaveLength(0)
       expect(convert(undefined)).toHaveLength(0)
+    })
+  })
+
+  // 真实事故：一条 B 站内容分享卡片（`《绝区零》挽昼EP | Triple Threat`）被标成 `[红包]`。
+  //
+  // 根因是 `appid=1109937557` 被硬编码成红包 —— 但真实报文里这个 appid 是**哔哩哔哩**
+  // （`meta.detail_1.title = '哔哩哔哩'`，落地页 `qqdocurl = bili2233.cn/…`）。
+  // 分类靠强特征（文案 / 落地域名），appid 和 serviceID 只能做弱特征。
+  describe('card classification (分享 / 音乐 / 小程序 / 未知卡片)', () => {
+    /** 真实报文里的落地页（NapCat 原样给出，我们原样发出去，不做 URL encode） */
+    const BILIBILI_SHARE_URL = 'https://bili2233.cn/oeL9HMS?share_medium=android&share_source=qq&bbid=XU84B0984E3183AF24265E24FBDB61027CB0F&ts=1795926188151'
+
+    it('renders the B站 content-share card as `[分享]` + link, never `[红包]`', () => {
+      const text = fixtureTextOf('share-bilibili-json.json')
+
+      expect(text).toBe(`[分享] 《绝区零》挽昼EP | Triple Threat\n${BILIBILI_SHARE_URL}`)
+      expect(text).not.toContain('红包')
+      // 链接单独一行，且原样保留（长查询串也不截断）
+      expect(text.split('\n')).toHaveLength(2)
+    })
+
+    it('keeps `appid=1109937557` from becoming a red packet on its own', () => {
+      // 同一条 appid，去掉 B 站落地域名和分享文案 → 只能当小程序，不能当红包
+      const converter = new NapCatConverter()
+      const text = String(converter.fromNapCat({
+        message_id: 31,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{
+          type: 'json',
+          data: { data: JSON.stringify({ app: 'com.tencent.miniapp_01', prompt: '[QQ小程序]某个小程序', meta: { detail_1: { appid: '1109937557', title: '某个小程序' } } }) },
+        }],
+      } as any).content[0].data.text)
+
+      expect(text.startsWith('[QQ小程序]')).toBe(true)
+      expect(text).not.toContain('红包')
+    })
+
+    it('renders a QQ音乐 share as `[QQ音乐]` + link', () => {
+      const text = fixtureTextOf('music-qqmusic-json.json')
+
+      expect(text).toBe('[QQ音乐] 周杰伦 - 晴天\nhttps://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV')
+    })
+
+    it('renders an unknown card as `[卡片消息]` + link', () => {
+      const text = fixtureTextOf('unknown-card-xml.json')
+
+      expect(text).toBe('[卡片消息] 周末团建去哪\nhttps://docs.qq.com/form/page/DQWxZkdR')
+    })
+
+    it('renders a miniapp json card as `[QQ小程序]` (rich render keeps its own link line)', () => {
+      const text = fixtureTextOf('miniapp-json.json')
+
+      expect(text.startsWith('[QQ小程序] 哔哩哔哩')).toBe(true)
+      expect(text).toContain('https://m.q.qq.com/a/s/abcdef')
+      expect(text).not.toContain('红包')
+    })
+
+    it('never attaches a link to 红包 / 转账 (mqqapi and wallet pages do not open in TG)', () => {
+      for (const name of ['redpacket-xml.json', 'redpacket-xml-empty-title.json', 'redpacket-json.json', 'transfer-xml.json']) {
+        const text = fixtureTextOf(name)
+        expect(text).not.toContain('http')
+        expect(text).not.toContain('\n')
+      }
+    })
+
+    it('keeps a single line when the card carries no usable url', () => {
+      const converter = new NapCatConverter()
+      const text = String(converter.fromNapCat({
+        message_id: 32,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{ type: 'xml', data: { data: '<msg><title>群公告</title></msg>' } }],
+      } as any).content[0].data.text)
+
+      expect(text).toBe('[卡片消息] 群公告')
+    })
+
+    it('drops non-http(s) jump links (mqqapi://)', () => {
+      const converter = new NapCatConverter()
+      const text = String(converter.fromNapCat({
+        message_id: 33,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{ type: 'xml', data: { data: '<msg url="mqqapi://card/show?card_type=5"><title>名片</title></msg>' } }],
+      } as any).content[0].data.text)
+
+      expect(text).toBe('[卡片消息] 名片')
+    })
+
+    it('shortens only links longer than 200 chars (keeps scheme://host/path)', () => {
+      const longUrl = `https://b23.tv/av123456?${'x'.repeat(240)}`
+      const converter = new NapCatConverter()
+      const text = String(converter.fromNapCat({
+        message_id: 34,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [{
+          type: 'json',
+          data: { data: JSON.stringify({ app: 'com.tencent.miniapp_01', prompt: '[QQ小程序]某个视频', meta: { detail_1: { title: '某个视频', qqdocurl: longUrl } } }) },
+        }],
+      } as any).content[0].data.text)
+
+      expect(text).toBe('[分享] 某个视频\nhttps://b23.tv/av123456')
     })
   })
 })

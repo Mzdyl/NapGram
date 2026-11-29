@@ -253,6 +253,85 @@ export function withFloodWaitRetry(chat: any, retry: TelegramCallRetry): any {
   })
 }
 
+/**
+ * 本实例自己的 QQ 号。NapCat 的 at 段里 `qq` 可能是字符串也可能是数字，这里统一成字符串比。
+ * `Instance.qqUin` 本身就是 `qqClient?.uin` 的 getter，但测试/插件可能只给其中一个，所以都试。
+ */
+export function resolveSelfQqUin(instance: any): string {
+  const raw = instance?.qqClient?.uin ?? instance?.qqUin ?? instance?.qq?.uin
+  if (raw === undefined || raw === null)
+    return ''
+  return String(raw).trim()
+}
+
+/**
+ * at 段是不是「@ 我」。
+ *
+ * Q2TG 在 QQ 侧直接用事件自带的 `atme`（q2tg `main/src/client/OicqClient.ts:193`），
+ * NapGram 的 `UnifiedMessage` 没有这个字段，只能自己拿本账号 UIN 比 at 段的 `userId`。
+ *
+ * @全体成员 不是真实 QQ 号（`all` / `-1`）：它有自己的文本 `@全体成员`，绝不能算成「@我」，
+ * 否则每条公告都会让 bot 自己弹一次提及。
+ */
+export function isSelfAtSegment(content: any, selfUin: string): boolean {
+  if (!content || content.type !== 'at' || !selfUin)
+    return false
+  const data: any = content.data ?? {}
+  if (data.isAll === true)
+    return false
+  const raw = data.userId ?? data.qq
+  if (raw === undefined || raw === null)
+    return false
+  const userId = String(raw).trim()
+  if (!userId || userId.toLowerCase() === 'all' || userId === '-1')
+    return false
+  return userId === selfUin
+}
+
+/** username 只认合法形态：去空白、去前导 `@`，带空格/怪字符的一律当没有 */
+function normalizeUsername(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim().replace(/^@+/, '').trim() : ''
+  return /^[\w.]{1,32}$/.test(value) ? value : ''
+}
+
+/**
+ * QQ 里 @ 了本实例 → 转发到 TG 时追加的**真提及**。
+ *
+ * Q2TG 的做法（`main/src/services/ForwardService.ts:591-595`）：在正文末尾追加
+ * `@<bot 用户名>`，Telegram 会把纯文本里的 `@username` 自动解析成 mention 实体，
+ * 被提及的账号才会收到推送。
+ *
+ * 这里**不拼 HTML/Markdown**：mtcute 走 entities 而不是 parseMode，拼 `<b>@x</b>`
+ * 只会把标签原样发出去。
+ *
+ * 兜底顺序：bot 自己的 username（`tgBot.me.username`）→ 所有者用户会话的 username
+ * （`tgUserBot.me.username`，即 pair 的 TG 所有者；pair 记录上若带 owner 字段也认）
+ * → 纯文本 `（@了你）`。
+ */
+export function resolveSelfMentionSuffix(instance: any, pair: any, content: MessageContent[]): string {
+  const selfUin = resolveSelfQqUin(instance)
+  if (!selfUin || !Array.isArray(content))
+    return ''
+  if (!content.some(item => isSelfAtSegment(item, selfUin)))
+    return ''
+
+  const botUsername = normalizeUsername(instance?.tgBot?.me?.username)
+  if (botUsername)
+    return `@${botUsername}`
+
+  const ownerUsername = normalizeUsername(
+    instance?.tgUserBot?.me?.username
+    ?? pair?.tgOwnerUsername
+    ?? pair?.ownerUsername
+    ?? pair?.tgUsername,
+  )
+  if (ownerUsername)
+    return `@${ownerUsername}`
+
+  // 所有 username 都拿不到：@ 不出实体，至少让人看懂「这条是在叫你」
+  return '（@了你）'
+}
+
 export class TelegramSender {
   private readonly logger = getLogger('ForwardFeature')
   private readonly audioConverter: AudioConverter
@@ -279,13 +358,20 @@ export class TelegramSender {
     // 只看 chat.type 会把好友会话误判成群，于是又冒出「发来一张图片」的卡片。
     const isFriendPair = String((pair as any)?.qqChatType ?? '').toLowerCase() === 'private'
     const isPrivateTarget = isFriendPair || this.isPrivateChat(chat)
+    // QQ 里有人 @ 本实例 → 末尾追加一个**真提及**（Q2TG 同款），TG 才会推通知。
+    // 好友配对（DM）里没有「群里 @ 你」这回事，Q2TG 也只在非私聊时追加（ForwardService.ts:591 `!event.dm`）。
+    const selfMentionSuffix = isPrivateTarget ? '' : resolveSelfMentionSuffix(this.instance, pair, msg.content)
     const showQQToTGNickname = nicknameMode[0] === '1' && !isPrivateTarget
     // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
     // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
     const senderLabel = formatSenderLabel(msg.sender.name, msg.sender.id)
     // 昵称头**只允许**一种落地形态：网页预览卡片（见 sendHeaderCard）。
-    // 这里的 pendingLabel 只是「卡片压根发不出去」时的兜底文字头 —— 不进主路径，
-    // 主路径上媒体的 caption / 合并转发简报里永远看不到 `🔴昵称:`。
+    //
+    // `pendingLabel` 是「昵称还没有落地的地方」的**唯一真相**（昵称头上唯一的共享状态）：
+    //   - 非空 = 卡片还没发出去，昵称只能以 `🔴昵称:` 的文字头回到正文；
+    //   - 空   = 身份已经由卡片承担（或已经作为文字头发过一次）。
+    // 任何出口（卡片正文 / 媒体 caption / 纯文本 / 合并转发简报 / 位置 / 骰子）都不自己判断，
+    // 一律走 takeFallbackLabel() —— 一条 QQ 消息里 `🔴昵称:` 最多出现一次，而且只在卡片失败时出现。
     let pendingLabel = showQQToTGNickname && senderLabel ? `${senderLabel}:` : ''
     let textParts: string[] = []
 
@@ -327,6 +413,19 @@ export class TelegramSender {
     let headerCardTried = false
 
     /**
+     * 昵称退回文字头的**唯一判定点**：返回空串 = 卡片已经承担了身份，正文里不许再有昵称。
+     *
+     * 取走即消费（`pendingLabel = ''`），所以同一条 QQ 消息里 `🔴昵称:` 最多出现一次。
+     * 以前每个出口各写一遍 `headerCardDelivered ? '' : pendingLabel`，漏一处就漏一行昵称
+     * （合并转发简报、骰子、空正文卡片都各漏过一次），现在只有这一处。
+     */
+    const takeFallbackLabel = (): string => {
+      const label = headerCardDelivered ? '' : pendingLabel
+      pendingLabel = ''
+      return label
+    }
+
+    /**
      * 取媒体 / 位置 / 合并转发要用的正文。
      *
      * **先发卡片、再取正文**：顺序焊死在这个函数里，任何调用点都不可能「先拿 caption
@@ -337,9 +436,8 @@ export class TelegramSender {
     const takeCaption = async (): Promise<string> => {
       await sendHeaderCard()
       const body = textParts.join(' ').trim()
-      const label = headerCardDelivered ? '' : pendingLabel
+      const label = takeFallbackLabel()
       textParts = []
-      pendingLabel = ''
       richHeaderUrl = undefined
       return [label, body].filter(Boolean).join('\n')
     }
@@ -379,25 +477,30 @@ export class TelegramSender {
      * caption / 正文里」的唯一真相，不依赖某个分支记得清变量。
      * 失败隔离：卡片发不出去只 warn，昵称退回文字头，媒体照发（绝不让身份信息一起消失）。
      *
-     * 正文：只放 `HEADER_CARD_BODY`（零宽空格），**不是**昵称。
-     * 以前这里把 `🔴昵称:` 当正文发，卡片（网页预览）在上、这行正文在下 → 卡片下面多一条
-     * 一模一样的昵称，就是用户截图那个重复。身份已经在卡片里，正文只需要一个不可见载体。
+     * 正文：只放**用户自己的正文**，没有正文就放 `HEADER_CARD_BODY`（零宽空格）。
+     * 以前这里是 `body || label`：任何「正文为空」的消息（空的 content、空文本段、
+     * 只剩被吃掉的 reply 段）都会把 `🔴昵称:` 写成卡片那条的正文 —— 卡片（网页预览）在上、
+     * 这行正文在下，就是用户截图那个重复。身份已经在卡片里，正文只需要一个不可见载体。
+     *
+     * @param body 卡片那条消息要带的正文字（纯文本消息把自己的正文挂上来；带媒体时留空）
+     * @returns 卡片是否落地 —— false 时调用方按「昵称退回文字头」处理，本函数不碰正文
      */
-    const sendHeaderCard = async (): Promise<void> => {
+    const sendHeaderCard = async (body: string = ''): Promise<boolean> => {
       const card = richHeaderUrl
-      const label = pendingLabel
-      if (headerCardTried || !card || !label)
-        return
+      if (headerCardTried || !card || !pendingLabel)
+        return false
       headerCardTried = true
       richHeaderUrl = undefined
       try {
-        await sendPlainText(HEADER_CARD_BODY, card)
+        await sendPlainText(body || HEADER_CARD_BODY, card)
         headerCardDelivered = true
         pendingLabel = ''
+        return true
       }
       catch (e) {
         // 卡片没落地 → `pendingLabel` 原样留着，昵称退回文字头（caption / 正文 / 简报）
         this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回文字头（caption / 正文），媒体继续发送')
+        return false
       }
     }
 
@@ -410,34 +513,19 @@ export class TelegramSender {
     const flushPending = async (): Promise<void> => {
       if (mediaBatch.length === 0) {
         const body = textParts.join(' ').trim()
-        const card = richHeaderUrl
         if (!body && !pendingLabel)
           return
         textParts = []
-        // 纯文本：卡片就挂在这一条上（正文在上、预览卡在下）→ 总共 1 个气泡
-        if (card && pendingLabel) {
-          const label = pendingLabel
-          headerCardTried = true
-          pendingLabel = ''
-          richHeaderUrl = undefined
-          try {
-            await sendPlainText(body || label, card)
-            headerCardDelivered = true
-            return
-          }
-          catch (e) {
-            // 卡片和正文是同一条消息：卡片挂了正文不能跟着丢，退回「文字头 + 正文」再发一次
-            this.logger.warn(e, '[Forward] 昵称卡片发送失败，正文退回纯文本（昵称改用文字头），1 条不丢')
-            headerCardDelivered = true
-            await sendPlainText([label, body].filter(Boolean).join('\n'))
-            return
-          }
-        }
-        // 没有卡片（没配 WEB_ENDPOINT / 富头被关掉 / 已经发过卡片）：只剩用户正文
-        const label = pendingLabel
-        pendingLabel = ''
+        // 纯文本：卡片就挂在这一条上（正文在上、预览卡在下）→ 总共 1 个气泡。
+        // 正文为空（空 content / 空文本段）时卡片那条的正文是零宽字符：昵称已经在卡片里，
+        // 绝不写成正文（那正是「卡片 + `🔴昵称:`」的重复）。
+        if (richHeaderUrl && pendingLabel && await sendHeaderCard(body))
+          return
+        // 到这里只有两种情形：压根没有卡片（没配 WEB_ENDPOINT / 富头被关掉），
+        // 或者卡片发不出去 —— 昵称退回文字头，和正文同一条气泡（正文为空时只剩昵称，
+        // 但绝不写进卡片那条）。这是**唯一**允许 `🔴昵称:` 进正文的路径。
         richHeaderUrl = undefined
-        await sendPlainText([label, body].filter(Boolean).join('\n'))
+        await sendPlainText([takeFallbackLabel(), body].filter(Boolean).join('\n'))
         return
       }
 
@@ -447,15 +535,14 @@ export class TelegramSender {
       const { caption, overflow } = splitCaption(await takeCaption())
       // 单张也走 sendMediaGroup：它内部会把单张转给 sendMediaToTG（caption 一路传下去），
       // 保证「1 张」和「1 组」是同一条代码路径，不会各自漂移。
+      // caption 是**已经合成好的**（含卡片失败时的文字头）—— MediaSender 不认识昵称，
+      // 也就没有第二个能把 `🔴昵称:` 拼进 caption 的地方。
       const sent = await this.mediaSender.sendMediaGroup(
         chat,
         items,
         caption,
         replyToMsgId,
         pair,
-        '',
-        false,
-        undefined,
         msg.id,
         this.sendMediaToTG.bind(this),
       )
@@ -529,7 +616,7 @@ export class TelegramSender {
           }
           // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
           // （takeCaption 内部先发卡片，卡片成功就不会把昵称写进 caption）
-          lastSent = (await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, false, undefined, msg.id)) || lastSent
+          lastSent = (await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id)) || lastSent
           break
 
         case 'forward': {
@@ -538,7 +625,7 @@ export class TelegramSender {
           }
           // 合并转发同样走卡片头：卡片 1 条 + 简报（带按钮）1 条，简报里不再有 `🔴昵称:`
           const caption = await takeCaption()
-          lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '', false)) || lastSent
+          lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '')) || lastSent
           break
         }
 
@@ -557,9 +644,10 @@ export class TelegramSender {
           }
           // 身份只能靠卡片；卡片发不出去时宁可不显示昵称，也不额外发一条只有
           // `🔴昵称:` 的气泡（用户明确要求去掉文字头，骰子这条没有地方挂它）。
+          // 取走即消费：这条消息的昵称到此为止，不会再漏进后面任何正文。
           await sendHeaderCard()
-          pendingLabel = ''
-          lastSent = (await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '', false, undefined, pair)) || lastSent
+          takeFallbackLabel()
+          lastSent = (await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '')) || lastSent
           break
 
         default:
@@ -567,6 +655,11 @@ export class TelegramSender {
           break
       }
     }
+
+    // 「@ 我」的提及落在正文末尾（Q2TG 也是追加在最后）：@全体成员和 @别人 根本不会算到这里，
+    // 所以它们的文本仍是原来的 `@全体成员` / `@名字`，不会多出一次提及通知。
+    if (selfMentionSuffix)
+      textParts.push(selfMentionSuffix)
 
     // 收尾：剩下的媒体/文本一次发完
     await flushPending()
@@ -725,7 +818,14 @@ export class TelegramSender {
     return last
   }
 
-  private async sendMediaToTG(chat: any, captionInput: string, content: MessageContent, replyToMsgId?: number, pair?: any, richHeaderUsed?: boolean, richHeaderUrl?: string, qqMsgId?: string) {
+  /**
+   * 单条媒体（图片/视频/语音/文件/贴纸）。
+   *
+   * `captionInput` 是**已经合成好的** caption（`takeCaption()` 的产物）：卡片落地时它只有用户
+   * 自己的正文，卡片失败时开头才有 `🔴昵称:` 文字头。这里不再接收 `richHeaderUsed/Url` ——
+   * 「卡片发过没有」的判断只允许在 `takeCaption()` 里做一次，多一个入参就多一个漏昵称的口子。
+   */
+  private async sendMediaToTG(chat: any, captionInput: string, content: MessageContent, replyToMsgId?: number, pair?: any, qqMsgId?: string) {
     let fileSrc: any
 
     try {
@@ -744,7 +844,7 @@ export class TelegramSender {
 
     const commonParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
 
-    // caption = 昵称 + 正文：媒体和文字落在同一条消息里（1 个气泡，对齐 Q2TG）。
+    // caption = 用户正文（卡片落地后昵称只在卡片上；卡片失败时 takeCaption 已把文字头并进来）。
     // 只在媒体上挂纯文本 —— 带 web preview 的富头卡片塞进 caption 会变成一张超大卡片。
     let captionText: any
     let formattingParams: any = {}
@@ -1056,8 +1156,11 @@ export class TelegramSender {
    * `header` 是**卡片发不出去时**才非空的文字头（调用方 `takeCaption` 产出的
    * `🔴昵称:` / 正文）。正常路径身份已经在那张网页预览卡片上，这里只发简报，
    * 所以简报第一行永远是「转发的消息记录」，不会再多一行昵称。
+   *
+   * 只有 `header` 一个入口：不再有 `richHeaderUsed` 那种「调用方自报卡片发过了」的参数
+   * —— 那个布尔一旦和真实状态漂移，简报就会既带卡片又带 `🔴昵称:`。
    */
-  private async sendForwardToTG(chat: any, content: MessageContent, pair: any, replyToMsgId?: number, header: string = '', richHeaderUsed?: boolean) {
+  private async sendForwardToTG(chat: any, content: MessageContent, pair: any, replyToMsgId?: number, header: string = '') {
     // 诊断用：NapCat 的真实段结构是 `data: { id: msg.msgId }`（4.5.20 的
     // multiForwardMsgElement），`parseMultMsg` 打开时还会带 `data.content`（节点数组）。
     // 真出问题时不打日志就只能靠猜「id 到底有没有值」。
@@ -1087,7 +1190,7 @@ export class TelegramSender {
     // `header` 只在**卡片发不出去**时才非空：那时它是 `🔴昵称:` 文字头（外加用户正文）；
     // 卡片成功时调用方已经把它消费掉，这里拿到的就只剩简报 —— 用户要的是「卡片 + 简报」。
     const forwardText = formatForwardBrief(forwardMessages) ?? FORWARD_PLACEHOLDER_TEXT
-    let messageText = richHeaderUsed ? forwardText : `${header}${forwardText}`
+    let messageText = `${header}${forwardText}`
     const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
     // 「📃查看」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。
     const webEntryId = await this.recordForwardEntry(content, pair)

@@ -31,14 +31,12 @@ export class MediaSender {
    * Send multiple images/videos as a Telegram Media Group
    * @param chat - Telegram chat object
    * @param mediaItems - Array of image/video MessageContent
-   * @param caption - Caption text for the first media
+   * @param caption - **已经合成好的** caption（第一条媒体挂它）。昵称由调用方
+   *   `takeCaption()` 决定要不要并进来：卡片落地时只有用户正文，卡片发不出去时开头
+   *   才是 `🔴昵称:` 文字头。这里**不认识昵称**，所以没有第二个把昵称拼进 caption 的地方
+   *   （以前那个 `header` 参数 + `richHeaderUsed` 布尔就是「卡片 + `🔴昵称:` + 图片」的成因）。
    * @param replyToMsgId - Message ID to reply to
    * @param pair - Pair object
-   * @param header - **卡片发不出去时的文字头**（`🔴昵称:`）。卡片路径必须传空串：
-   *   身份已经在那条网页预览卡片上，相册 caption 里再写一遍就是用户实测到的
-   *   「卡片 + `🔴昵称:` + 图片」。
-   * @param richHeaderUsed - 仅为兼容老调用点保留，不再表示「卡片已经发过了」
-   * @param richHeaderUrl - 同上，仅为兼容老调用点保留
    * @param qqMsgId - QQ message ID for logging
    * @param sendMediaToTG - Function to send single media (fallback for single item)
    */
@@ -48,11 +46,8 @@ export class MediaSender {
     caption: string,
     replyToMsgId?: number,
     pair?: any,
-    header?: string,
-    richHeaderUsed?: boolean,
-    richHeaderUrl?: string,
     qqMsgId?: string,
-    sendMediaToTG?: (chat: any, header: string, content: MessageContent, replyToMsgId?: number, pair?: any, richHeaderUsed?: boolean, richHeaderUrl?: string, qqMsgId?: string) => Promise<any>,
+    sendMediaToTG?: (chat: any, caption: string, content: MessageContent, replyToMsgId?: number, pair?: any, qqMsgId?: string) => Promise<any>,
   ) {
     if (mediaItems.length === 0)
       return null
@@ -61,12 +56,10 @@ export class MediaSender {
     if (mediaItems.length === 1 && sendMediaToTG) {
       return await sendMediaToTG(
         chat,
-        `${header || ''}${caption || ''}`,
+        caption || '',
         mediaItems[0],
         replyToMsgId,
         pair,
-        richHeaderUsed,
-        richHeaderUrl,
         qqMsgId,
       )
     }
@@ -148,16 +141,8 @@ export class MediaSender {
 
     // 相册的 caption 只放纯文本，也不设 parseMode ——
     // 昵称/正文是任意用户文本，按 HTML 解析会把 `<` `&` 当成标签。
-    // 昵称现在由调用方先单发一条富头卡片：`header` 只在卡片发不出去时作为退回前缀，
-    // 正常路径传空串，caption 里就只剩用户自己的正文。
-    // richHeaderUsed 只为兼容老调用点保留：它不再意味着「卡片已经发过了」。
-    let fullCaption = ''
-    if (header) {
-      fullCaption += header
-    }
-    if (caption) {
-      fullCaption += caption
-    }
+    // caption 是调用方合成好的：卡片落地时只有用户正文，卡片发不出去时开头才有文字头。
+    const fullCaption = caption || ''
 
     if (fullCaption && mediaInputs[0]) {
       mediaInputs[0].caption = fullCaption
@@ -203,10 +188,10 @@ export class MediaSender {
   /**
    * Send location or venue to Telegram
    *
-   * `header` 是媒体 caption（文字在上、地图在下）。昵称由调用方那张卡片承担，
+   * `caption` 是**已经合成好的**正文（文字在上、地图在下）：昵称由调用方那张卡片承担，
    * 所以正常路径这里只拿到用户正文；只有卡片发不出去时才会以 `🔴昵称:` 开头。
    */
-  async sendLocationToTG(chat: any, content: MessageContent, replyTo?: number, messageThreadId?: number, header?: string, _richHeaderUsed?: boolean, _richHeaderUrl?: string) {
+  async sendLocationToTG(chat: any, content: MessageContent, replyTo?: number, messageThreadId?: number, caption?: string) {
     const loc = (content as any).data || {}
     if (loc.latitude == null || loc.longitude == null) {
       return null
@@ -228,7 +213,7 @@ export class MediaSender {
           longitude: loc.longitude,
         }
 
-    const captionText = header && header.trim() ? header : undefined
+    const captionText = caption && caption.trim() ? caption : undefined
     const sendParams: any = telegramSend.applyTelegramReplyTo({
       caption: captionText,
       // 文字在上、地图在下（sendMedia 的翻转参数叫 invert，不是 invertMedia）
@@ -244,9 +229,11 @@ export class MediaSender {
    * Send dice/emoji to Telegram
    *
    * 骰子没有 caption 通道：身份只能由调用方那张卡片承担，正常路径 `header` 传空串。
-   * 只有卡片发不出去时，不支持的骰子（石头剪刀布）才退回 `🔴昵称:` + 文案的文字头。
+   * 不支持的骰子（石头剪刀布）走文本：`header` 是**卡片发不出去时**调用方才可能传的
+   * `🔴昵称:` 文字头；`TelegramSender` 永远传空串（用户要的是「骰子这条不加文字头」），
+   * 所以这里只负责「有就拼、没有就只发文案」，不自己判断卡片状态。
    */
-  async sendDiceToTG(chat: any, content: MessageContent, replyTo?: number, messageThreadId?: number, header?: string, richHeaderUsed?: boolean, richHeaderUrl?: string, _pair?: any) {
+  async sendDiceToTG(chat: any, content: MessageContent, replyTo?: number, messageThreadId?: number, header?: string) {
     const dice = (content as any).data || {}
     const emoji = dice.emoji || '🎲'
     const value = dice.value
@@ -261,7 +248,7 @@ export class MediaSender {
       }
       const choice = value && rpsMap[value] ? rpsMap[value] : `${emoji}`
       const text = `发来一个石头剪刀布：${choice}`
-      const { text: msgText, params } = this.richHeaderBuilder.applyRichHeader(header ? `${header}${text}` : text, richHeaderUsed ? richHeaderUrl : undefined)
+      const { text: msgText, params } = this.richHeaderBuilder.applyRichHeader(header ? `${header}${text}` : text, undefined)
       return await chat.sendMessage(msgText, telegramSend.applyTelegramReplyTo(params, replyTo ?? messageThreadId))
     }
 

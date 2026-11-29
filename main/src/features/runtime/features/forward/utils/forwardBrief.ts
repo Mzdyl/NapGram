@@ -57,13 +57,25 @@ const SEGMENT_PLACEHOLDERS: Record<string, string> = {
   transfer: '[转账]',
 }
 
-/** 卡片段落的标签（与 message-kit `NapCatConverter` 的 `[红包]/[转账]/[QQ小程序]/[卡片消息]` 对齐） */
+/**
+ * 卡片段落的标签（与 message-kit `NapCatConverter` 的
+ * `[红包]/[转账]/[QQ音乐]/[分享]/[QQ小程序]/[卡片消息]` 对齐）。
+ * 正文和简报对同一条卡片必须是同一个标签，否则用户看到「两副面孔」。
+ */
 const CARD_LABELS = {
   redpacket: '[红包]',
   transfer: '[转账]',
+  music: '[QQ音乐]',
+  share: '[分享]',
   miniapp: '[QQ小程序]',
   card: '[卡片消息]',
 } as const
+
+/** 音乐分享：QQ音乐 / 网易云 / 酷狗 / 酷我 的落地域名或品牌名（与 NapCatConverter 一致） */
+const MUSIC_SHARE_HINT = /qqmusic|y\.qq\.com|music\.163\.com|kugou|kuwo|QQ音乐|网易云音乐|酷狗音乐|酷我音乐/i
+
+/** 内容分享（视频 / 音乐 / 图文）：落地域名属于内容平台（与 NapCatConverter 一致） */
+const CONTENT_SHARE_HINT = /bili2233\.cn|bilibili\.com|b23\.tv|acg\.tv|douyin|iesdouyin|kuaishou|xhslink|xiaohongshu|weibo\.|youtu\.be|youtube\.com|v\.qq\.com|iqiyi|zhihu\.com|share_medium=/i
 
 /**
  * 卡片原文（xml / json 字符串）→ `[红包] 恭喜发财`。
@@ -92,6 +104,14 @@ function describeCard(payload: string, fallbackKind: keyof typeof CARD_LABELS = 
   }
   else if (/红包|redpacket|red_packet|redbag|hongbao|qianbao\.qq\.com/i.test(text)) {
     kind = 'redpacket'
+  }
+  // 音乐 / 内容分享排在 miniapp 之前：B 站分享卡片的 `app` 也是 `com.tencent.miniapp_01`，
+  // 先按小程序判就会把一条分享叫成 `[QQ小程序]`。
+  else if (MUSIC_SHARE_HINT.test(text)) {
+    kind = 'music'
+  }
+  else if (CONTENT_SHARE_HINT.test(text)) {
+    kind = 'share'
   }
   else if (/com\.tencent\.miniapp|QQ小程序|mini_?app|com\.tencent\.news|com\.tencent\.structmsg/i.test(text)) {
     kind = 'miniapp'

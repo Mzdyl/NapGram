@@ -9,6 +9,8 @@ import { TextSegmentConverter } from './segments/TextSegmentConverter.js'
 const CARD_LABELS = {
   redpacket: '红包',
   transfer: '转账',
+  music: 'QQ音乐',
+  share: '分享',
   miniapp: 'QQ小程序',
   card: '卡片消息',
 } as const
@@ -57,23 +59,48 @@ const CQ_TYPE_LABELS: Record<string, string> = {
 const CARD_RAW_LIMIT = 500
 
 /**
- * 只认有实证的 serviceID / appid。
+ * 弱特征：`146` = QQ 钱包卡片（红包与转账共用）。
  *
- * `146` = QQ 钱包卡片：红包和转账共用这一个 serviceID，所以只能定到「红包」这一档；
- * 真正区分红包 / 转账靠标题、brief、summary 里的关键词（见 `detectCardKind`）。
+ * 它排在**所有强特征之后**，只在「文案、域名、app 全都认不出」时才落到 `[红包]`。
+ * 红包与转账在到达这里之前已经被 `TRANSFER_COPY` / `REDPACKET_COPY` 分走。
  */
 const SERVICE_ID_KINDS: Record<string, CardKind> = {
   146: 'redpacket',
 }
 
-/** json 卡片的 `app` / `appid` → 卡片类别。命中即定性，不再看标题。 */
-const APP_ID_KINDS: Record<string, CardKind> = {
-  'com.tencent.pay.redpacket': 'redpacket',
-  'com.tencent.pay.hongbao': 'redpacket',
-  'com.tencent.pay.transfer': 'transfer',
-  // QQ 红包小程序的 appid（`com.tencent.miniapp_01` 卡片里的 detail_1.appid）
-  1109937557: 'redpacket',
-}
+/**
+ * 转账（强特征）。必须比红包先判：QQ 钱包的转账卡片 brief 也是 `[QQ红包] 转账 ￥90`。
+ */
+const TRANSFER_COPY = /转账|收款|付款|点击收取|com\.tencent\.pay\.transfer|\btransfer\b/i
+
+/**
+ * 红包（强特征）：**文案本身得像红包**才敢叫红包。
+ *
+ * 只靠 `serviceID` / `appid` 不算数 —— 真实事故就是这么来的：
+ * B 站视频/音乐分享卡片 `appid=1109937557`（`title=哔哩哔哩`）曾被硬编码成红包，
+ * 用户看到「[红包] 《绝区零》挽昼EP | Triple Threat」。appid 不是稳定标识。
+ */
+const REDPACKET_COPY = /红包|恭喜发财|大吉大利|拆红包|手气最佳|手气王|redpacket|red_packet|redbag|hongbao|com\.tencent\.pay\.(?:redpacket|hongbao)/i
+
+/** 音乐分享：QQ音乐 / 网易云 / 酷狗 / 酷我 的落地域名或品牌名。 */
+const MUSIC_SHARE_HINT = /qqmusic|y\.qq\.com|music\.163\.com|kugou|kuwo|QQ音乐|网易云音乐|酷狗音乐|酷我音乐/i
+
+/**
+ * 内容分享（视频 / 音乐 / 图文）：落地域名属于内容平台，而不是小程序本体。
+ * B 站分享卡片落 `bili2233.cn`，`share_medium=` 之类的分享参数也算一个通用信号。
+ */
+const CONTENT_SHARE_HINT = /bili2233\.cn|bilibili\.com|b23\.tv|acg\.tv|douyin|iesdouyin|kuaishou|xhslink|xiaohongshu|weibo\.|youtu\.be|youtube\.com|v\.qq\.com|iqiyi|zhihu\.com|share_medium=/i
+
+/**
+ * 卡片链接：只有这几档的 url 是能在 TG 里点开的 http(s) 落地页。
+ *
+ * 红包 / 转账**不加**：它们的 url 是 `mqqapi://` 或 h5 钱包页，在 TG 里点不开，
+ * 加了只会把气泡撑长。`music` 和 `share` 同类（音乐卡片本身就是一条可播放的链接）。
+ */
+const CARD_LINK_KINDS: ReadonlySet<CardKind> = new Set<CardKind>(['miniapp', 'share', 'music', 'card'])
+
+/** 链接超过这个长度时只留 `scheme://host/path`（撑爆它的基本都是追踪参数）。 */
+const CARD_URL_LIMIT = 200
 
 export class NapCatConverter extends BaseConverter {
   private textConverter = new TextSegmentConverter()
@@ -367,32 +394,35 @@ export class NapCatConverter extends BaseConverter {
   /**
    * json 卡片 → 内容段。
    *
-   * 红包/转账先自己出文案：`JsonCardConverter` 会把它们渲染成 `[QQ小程序] QQ红包`
-   * 加一堆 `mqqapi://` 链接，还不如 QQ 会话列表里那句「恭喜发财，大吉大利」清楚。
-   * 其余 json（小程序 / 文章 / 音乐 / 位置）仍交给 `JsonCardConverter`，它给的
-   * 标题 + 来源 + 描述 + 链接 + 预览图更全；它也给不出内容时才落到 `[卡片消息]`。
+   * 红包 / 转账 / 音乐 / 内容分享自己出文案：`JsonCardConverter` 会把它们统统叫
+   * `[QQ小程序]`，红包还带上打不开的 `mqqapi://` 链接。
+   * 只有 `[QQ小程序]` 这一档仍交给 `JsonCardConverter` —— 它给的标题 + 来源 + 描述 +
+   * 链接 + 预览图更全；它也给不出内容时才落到 `[卡片消息]`。
    */
   private convertJsonCard(data: any): MessageContent | MessageContent[] {
     const payload = this.cardPayload(data)
     const kind = this.detectCardKind(payload, data)
-    if (kind === 'redpacket' || kind === 'transfer') {
-      return this.textSegment(this.buildCardText(payload, data, kind))
+
+    // 只有两档值得交给 `JsonCardConverter`：
+    //   - `[QQ小程序]`：它的标题 + 来源 + 描述 + 链接 + 预览图比一行文案全；
+    //   - 未知卡片里的**位置卡片**（`meta.Location.Search` 的 lat/lng）：只有它会产出
+    //     `location` 段，自己渲染成文本就把地图弄丢了。
+    // 红包 / 转账 / 音乐 / 内容分享自己出文案：它会把这几档统统叫 `[QQ小程序]`。
+    const needsRichRender = kind === 'miniapp' || (kind === 'card' && this.hasLocationMeta(payload))
+    if (needsRichRender) {
+      const converted = this.jsonCardConverter.convertJsonCard(data)
+      // `[]` 等于「没转出东西」（位置卡片 lat/lng 不是数字时它会返回空数组），
+      // 空数组拼进 content 等于整段消失 —— 又是一条空消息。
+      if (Array.isArray(converted) ? converted.length > 0 : Boolean(converted)) {
+        return converted as MessageContent[]
+      }
     }
 
-    const converted = this.jsonCardConverter.convertJsonCard(data)
-    // `[]` 也要当「没转出东西」处理：位置卡片 lat/lng 不是数字时它会返回空数组，
-    // 空数组拼进 content 等于整段消失 —— 又是一条空消息。
-    if (Array.isArray(converted) && converted.length === 0) {
-      return this.textSegment(this.buildCardText(payload, data))
-    }
-    if (converted) {
-      return converted
-    }
-    return this.textSegment(this.buildCardText(payload, data))
+    return this.textSegment(this.buildCardText(payload, data, kind))
   }
 
   /**
-   * miniapp 段（小程序分享）→ `[QQ小程序] 标题`。
+   * miniapp 段（小程序分享）→ `[QQ小程序] 标题`（有落地页时第二行是链接）。
    * 少数实现会把红包也报成 miniapp 段，所以类别仍先让 `detectCardKind` 判一遍。
    */
   private buildMiniappText(data: any): string {
@@ -412,27 +442,43 @@ export class NapCatConverter extends BaseConverter {
    * 卡片占位文案，**永不返回空串**：
    * `[红包] 恭喜发财，大吉大利` / `[转账] 转账 ￥90` / `[QQ小程序] 哔哩哔哩` / `[卡片消息]`。
    *
-   * `forcedKind` 用于调用方已经定性（json 的 app 命中、红包专用段类型）的场合。
+   * 小程序 / 分享 / 音乐 / 未知卡片有 http(s) 落地页时，**链接单独占第二行**：
+   * 标题按 40 字截断，链接原样保留（超过 `CARD_URL_LIMIT` 才退到 `scheme://host/path`）。
+   * 红包 / 转账不加链接（见 `CARD_LINK_KINDS`）。
+   *
+   * `forcedKind` 用于调用方已经定性（红包专用段类型、miniapp 段）的场合。
    */
   private buildCardText(payload: string, data?: any, forcedKind?: CardKind): string {
     const kind = forcedKind ?? this.detectCardKind(payload, data)
     const label = `[${CARD_LABELS[kind]}]`
     const title = this.extractCardTitle(payload, data)
-    if (title) {
-      return `${label} ${this.truncateText(title, CARD_TITLE_LIMIT)}`
-    }
-    // 一个字的标题都提不出来时，别把整段 xml/json 灌进 TG：留个标签就够，
-    // 认不出类别的场合再附上原文（截断），至少能判断是不是重要卡片。
-    const raw = this.truncateText(payload.trim(), CARD_RAW_LIMIT)
-    return kind === 'card' && raw ? `${label} ${raw}` : label
+    const head = title
+      ? `${label} ${this.truncateText(title, CARD_TITLE_LIMIT)}`
+      // 一个字的标题都提不出来时，别把整段 xml/json 灌进 TG：留个标签就够，
+      // 认不出类别的场合再附上原文（截断），至少能判断是不是重要卡片。
+      : (kind === 'card' && payload.trim() ? `${label} ${this.truncateText(payload.trim(), CARD_RAW_LIMIT)}` : label)
+
+    const url = CARD_LINK_KINDS.has(kind) ? this.extractCardUrl(payload, data) : undefined
+    return url ? `${head}\n${url}` : head
   }
 
   /**
-   * 卡片类别的判据。
+   * 卡片类别的判据 —— 顺序就是优先级，**强特征先判，弱特征后退**：
    *
-   * 只看标题不够：真实报文里 `<title>` 会被清空（`<title size="30" color="#000000"></title>`
-   * 这种假红包卡片就是空标题），`serviceID` 也会变。所以 `brief` / `<summary>` /
-   * `serviceID` / 跳转 url / json 的 `app`·`appid`·`prompt` 全部纳入判据，任意一条命中就定性。
+   *   1. 转账（brief 也是 `[QQ红包]` 开头，必须先分走）
+   *   2. 红包（文案 / 域名本身像红包）
+   *   3. 音乐 / 内容分享（落地域名属于 QQ音乐 / B站 …）
+   *   4. 小程序 / 公众号（`com.tencent.miniapp_01`、`[QQ小程序]`）
+   *   5. serviceID（弱特征：146 = QQ 钱包）
+   *   6. `[卡片消息]` 兜底
+   *
+   * 顺错一步就会重演真实事故：B 站视频/音乐分享卡片（`appid=1109937557`、
+   * `title=哔哩哔哩`、`qqdocurl=bili2233.cn/…`）曾被硬编码成红包。
+   * 宁可用兜底标签，也不打错的强标签。
+   *
+   * 只看标题也不够：真实报文里 `<title>` 会被清空（`<title size="30" color="#000000"></title>`
+   * 这种空标题红包卡），所以 `brief` / `<summary>` / `serviceID` / 跳转 url /
+   * json 的 `app`·`appid`·`prompt` 全部纳入 `haystack`（payload 里已含全部嵌套字段）。
    */
   private detectCardKind(payload: string, data?: any): CardKind {
     const haystack = [
@@ -449,34 +495,138 @@ export class NapCatConverter extends BaseConverter {
       .filter(value => typeof value === 'string' || typeof value === 'number')
       .join(' ')
 
-    // 1) 明确的应用标识（json 卡片的 app / appid），命中即可定性
-    for (const [id, kind] of Object.entries(APP_ID_KINDS)) {
-      if (haystack.includes(id)) {
-        return kind
-      }
-    }
-
-    // 2) 关键词。转账**先判**：QQ 钱包的转账卡片 brief 也是 `[QQ红包] 转账 ￥90`，
-    //    先按「红包」判会把它叫成红包。
-    if (/转账|收款|付款|点击收取|transfer/i.test(haystack)) {
+    // 1) 转账
+    if (TRANSFER_COPY.test(haystack)) {
       return 'transfer'
     }
-    if (/红包|redpacket|red_packet|redbag|hongbao|qianbao\.qq\.com|redbag/i.test(haystack)) {
+
+    // 2) 红包：文案得像红包（转账已在上面分走）
+    if (REDPACKET_COPY.test(haystack)) {
       return 'redpacket'
     }
 
-    // 3) 小程序 / 公众号文章
+    // 3) 音乐 / 内容分享：落地域名比 appid 可信
+    if (MUSIC_SHARE_HINT.test(haystack) || this.hasMusicMeta(payload)) {
+      return 'music'
+    }
+    if (CONTENT_SHARE_HINT.test(haystack)) {
+      return 'share'
+    }
+
+    // 4) 小程序 / 公众号文章
     if (/com\.tencent\.miniapp|QQ小程序|mini_?app|com\.tencent\.news|com\.tencent\.structmsg/i.test(haystack)) {
       return 'miniapp'
     }
 
-    // 4) serviceID（146 = QQ 钱包卡片：红包与转账共用，所以只能定到红包这一档）
+    // 5) 弱特征：serviceID（146 = QQ 钱包卡片）
     const serviceId = haystack.match(/\bserviceID\s*=\s*["']?(\d+)/i)?.[1]
     if (serviceId && SERVICE_ID_KINDS[serviceId]) {
       return SERVICE_ID_KINDS[serviceId]
     }
 
     return 'card'
+  }
+
+  /** json 卡片里 `meta.music` 这种结构化信号：音乐分享的另一条实证。 */
+  private hasMusicMeta(payload: string): boolean {
+    const parsed = this.tryParseJson(payload)
+    if (!parsed || typeof parsed !== 'object') {
+      return false
+    }
+    const meta = (parsed as any).meta ?? {}
+    return Boolean(meta.music || meta.Music || meta.detail_1?.type === 'music')
+  }
+
+  /**
+   * json 卡片是否带位置信息。
+   *
+   * 判据与 `JsonCardConverter` 完全一致（`meta['Location.Search']` / `meta.location` 等），
+   * 这样「要不要把这张卡交给它渲染 location 段」和「它自己认不认得出位置」不会打架。
+   */
+  private hasLocationMeta(payload: string): boolean {
+    const parsed = this.tryParseJson(payload)
+    if (!parsed || typeof parsed !== 'object') {
+      return false
+    }
+    const meta = (parsed as any).meta ?? {}
+    return Boolean(meta['Location.Search'] || meta.Location?.Search || meta.location?.search || meta.location)
+  }
+
+  /**
+   * 卡片的落地页链接，取不到返回 `undefined`。
+   *
+   * 候选顺序：json `meta.*.qqdocurl` → `jumpUrl` / `pcJumpUrl` / `url` → json 顶层
+   * `url` → xml/none 的 `url="…"`、`qqdocurl="…"` 属性 → 段字段 `data.url`。
+   *
+   * 只放行 http(s)：`mqqapi://` / `mqq://` 在 TG 里点不开，和正文挤在一起只是噪音。
+   */
+  private extractCardUrl(payload: string, data?: any): string | undefined {
+    const candidates: string[] = []
+    const parsed = this.tryParseJson(payload)
+    if (parsed && typeof parsed === 'object') {
+      const meta = (parsed as any).meta ?? {}
+      const details = [
+        meta.detail_1,
+        meta.news,
+        meta.detail,
+        meta.card,
+        meta.miniapp,
+        meta.mini_app,
+        meta.music,
+        meta.video,
+      ].filter(Boolean)
+      for (const detail of details) {
+        candidates.push(
+          this.asText(detail.qqdocurl),
+          this.asText(detail.jumpUrl),
+          this.asText(detail.pcJumpUrl),
+          this.asText(detail.url),
+        )
+      }
+      candidates.push(this.asText((parsed as any).qqdocurl), this.asText((parsed as any).url))
+    }
+    // xml 卡片：`<msg … url="…">` / `qqdocurl="…"`（属性里的 `&amp;` 由 normalize 解）
+    for (const match of payload.matchAll(/\b(?:url|qqdocurl)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      candidates.push(match[1] ?? match[2] ?? '')
+    }
+    candidates.push(this.asText(data?.url), this.asText(data?.qqdocurl))
+
+    for (const candidate of candidates) {
+      const url = this.normalizeCardUrl(candidate)
+      if (url) {
+        return url
+      }
+    }
+    return undefined
+  }
+
+  /** 链接清洗：解实体 / 反转义斜杠 / 补协议；只认 http(s)，超长才砍追踪参数。 */
+  private normalizeCardUrl(raw: string): string | undefined {
+    if (typeof raw !== 'string') {
+      return undefined
+    }
+    let url = this.decodeXmlEntities(raw).replace(/\\\//g, '/').trim()
+    if (!url) {
+      return undefined
+    }
+    if (url.startsWith('//')) {
+      url = `https:${url}`
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      return undefined
+    }
+    return url.length > CARD_URL_LIMIT ? this.shortCardUrl(url) : url
+  }
+
+  /** 超长链接只留 `scheme://host/path`：撑爆长度的基本都是 `?share_medium=…&ts=…`。 */
+  private shortCardUrl(url: string): string {
+    try {
+      const parsed = new URL(url)
+      return `${parsed.origin}${parsed.pathname}`
+    }
+    catch {
+      return url.slice(0, CARD_URL_LIMIT)
+    }
   }
 
   /**
