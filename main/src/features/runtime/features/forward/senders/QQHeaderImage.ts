@@ -22,13 +22,26 @@ const logger = getLogger('ForwardFeature')
  */
 const CANVAS_MODULE = '@napi-rs/' + 'canvas'
 
+/**
+ * 失败原因摘要：日志里要能一眼分出「包没进镜像」（ERR_MODULE_NOT_FOUND）
+ * 和「包在、原生二进制不对」（Cannot find module ... skia.*.node / invalid ELF）。
+ */
+function describeError(e: unknown): string {
+  if (!e || typeof e !== 'object')
+    return String(e)
+  const err = e as { code?: string, message?: string }
+  return `${err.code ? `${err.code}: ` : ''}${err.message ?? String(e)}`
+}
+
 /** 默认加载器：模块名是运行时拼的（见文件头），这里只是 try/catch 的收口。 */
 async function defaultCanvasLoader(): Promise<any | undefined> {
   try {
     return await import(CANVAS_MODULE)
   }
   catch (e) {
-    logger.warn('[Forward][TG->QQ] @napi-rs/canvas unavailable, header image disabled:', e)
+    // 这条是「降级成纯文字头」的最强信号，必须是 warn 且带原因，
+    // 否则线上只看到文字头却查不出是缺包还是缺原生二进制。
+    logger.warn(`[Forward][TG->QQ] header canvas unavailable (${CANVAS_MODULE}: ${describeError(e)}), falling back to plain text header`)
     return undefined
   }
 }
@@ -238,7 +251,7 @@ export class QQHeaderImage {
           return mod
         }
         catch (e) {
-          logger.warn('[Forward][TG->QQ] header canvas init failed:', e)
+          logger.warn(`[Forward][TG->QQ] header canvas init failed (${describeError(e)}), falling back to plain text header`)
           return undefined
         }
       })()
@@ -280,8 +293,12 @@ export class QQHeaderImage {
 
   private async draw(input: QQHeaderImageInput & { name: string }, avatar: Uint8Array): Promise<Uint8Array | undefined> {
     const canvasMod = await this.loadCanvas()
-    if (!canvasMod?.createCanvas || !canvasMod?.loadImage)
+    if (!canvasMod?.createCanvas || !canvasMod?.loadImage) {
+      // 模块 import 成功但导出不全（典型是原生二进制没加载上）——以前这里静默返回，
+      // 现在显式 warning，免得降级成文字头却查不到原因。
+      logger.warn(`[Forward][TG->QQ] header canvas incomplete (createCanvas=${typeof canvasMod?.createCanvas}, loadImage=${typeof canvasMod?.loadImage}), falling back to plain text header`)
       return undefined
+    }
 
     const image = await canvasMod.loadImage(Buffer.from(avatar))
     const canvas = canvasMod.createCanvas(QQ_HEADER_WIDTH, QQ_HEADER_HEIGHT)

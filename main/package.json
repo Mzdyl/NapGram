@@ -52,6 +52,7 @@
     "@napgram/request-kit": "workspace:*",
     "@napgram/runtime-kit": "workspace:*",
     "@napgram/telegram-client": "workspace:*",
+    "@napi-rs/canvas": "1.2.1",
     "@napi-rs/image": "1.16.0",
     "@naplink/naplink": "^1.2.0",
     "drizzle-kit": "^0.31.11",
