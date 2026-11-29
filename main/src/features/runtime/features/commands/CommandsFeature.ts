@@ -289,6 +289,24 @@ export class CommandsFeature {
   }
 
   /**
+   * `/mode`（昵称 / 转发开关）。
+   *
+   * 定义在命令表（registry/CommandCatalog.ts），执行体留在 core-forward 的
+   * `ForwardFeature.modeCommandHandler` —— 以前 ForwardFeature 在自己的构造函数里
+   * 内联 `registerCommand`，而 core-forward 与 core-commands 由事件总线**并发** attach：
+   * forward 先到就拿到 `undefined`，`/mode` 永远不注册、`setMyCommands` 也漏它。
+   * 现在注册只依赖命令表，执行体在**调用时**才从 instance 上解析，两边谁先 attach 都不影响。
+   */
+  private async handleForwardModeCommand(msg: UnifiedMessage, args: string[]): Promise<void> {
+    const handler = this.instance.forwardFeature?.modeCommandHandler
+    if (!handler) {
+      await this.replyWorkModeMessage(msg, '转发功能尚未就绪（core-forward 未加载），请稍后再试')
+      return
+    }
+    await handler(msg, args)
+  }
+
+  /**
    * 调度系统消息（工作模式提示等）的自动撤回，TG / QQ 均生效。
    * 延迟由环境变量 SYSTEM_MESSAGE_RECALL_SECONDS 控制（秒，0 = 禁用）。
    */
@@ -640,6 +658,7 @@ export class CommandsFeature {
       bind: (msg, args, chatType) => this.bindHandler.execute(msg, args, chatType),
       addQQTarget: (msg, args, chatType) => this.handleAddQQTargetCommand(msg, args, chatType),
       forwardControl: (msg, args, action) => this.forwardControlHandler.execute(msg, args, action),
+      mode: (msg, args) => this.handleForwardModeCommand(msg, args),
     }
   }
 

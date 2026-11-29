@@ -4,14 +4,19 @@ import type { Instance, IQQClient } from '../../../runtime-types.js'
 import type { PairDegradedCause } from '../services/PairLifecycleService.js'
 import type { ReplyResolver } from '../services/ReplyResolver.js'
 import type { MediaGroupHandler } from './MediaGroupHandler.js'
+import type { SenderHeader } from './senderHeader.js'
 import { messageConverter } from '@napgram/message-kit'
-import flags from '../../../../../domain/constants/flags.js'
 import { recordFailure, summarizeUnifiedMessage } from '../../../../../shared/utils/failureLog.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { performanceMonitor } from '../../../capabilities/observability.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
 import { QQHeaderImage } from '../senders/QQHeaderImage.js'
 import { isTextTooLongError } from '../utils/render.js'
+import {
+  buildPairSenderHeader,
+  buildSenderHeaderText,
+  resolveQqChatType,
+} from './senderHeader.js'
 
 const logger = getLogger('ForwardFeature')
 
@@ -157,68 +162,22 @@ export class TelegramMessageHandler {
    */
   readonly qqHeaderImage = new QQHeaderImage()
 
-  /** 头像头只在群会话生效：好友配对里 QQ 侧就是机器人直发，头没有信息量。 */
-  private useQQHeaderImage(pair: any): boolean {
-    if (this.getQqChatType(pair) !== 'group')
-      return false
-    const pairFlags = Number(pair?.flags ?? 0)
-    const instanceFlags = Number(this.instance?.flags ?? 0)
-    return ((pairFlags | instanceFlags) & flags.QQ_HEADER_IMAGE) !== 0
-  }
-
-  /** 取 TG 发送者头像；拿不到就是 undefined（头像头会退回文本头，不影响消息本身）。 */
-  private async downloadSenderAvatar(unified: UnifiedMessage): Promise<Uint8Array | undefined> {
-    const telegram = this.instance?.tgBot as any
-    const senderId = Number(unified.sender?.id)
-    if (!telegram || typeof telegram.downloadProfilePhoto !== 'function' || !Number.isFinite(senderId))
-      return undefined
-    try {
-      const avatar = await telegram.downloadProfilePhoto(senderId)
-      return avatar?.length ? avatar : undefined
-    }
-    catch (e) {
-      logger.debug('[Forward][TG->QQ] download sender avatar failed:', e)
-      return undefined
-    }
-  }
-
   /**
-   * 生成「头像头」图片段：QQ_HEADER_IMAGE 打开时插在消息最前面，
-   * 与后续媒体同一条消息 —— 不再像原来那样先发一条「名字：发来一张图片」文本气泡。
-   * 任何一步失败都返回 undefined，调用方保持原来的文本头。
+   * 发送者头部：**唯一实现**在 `./senderHeader.ts`，相册（MediaGroupHandler）调的是同一个入口。
    */
-  private async buildQQHeaderSegment(
-    pair: any,
-    unified: UnifiedMessage,
-  ): Promise<{ type: string, data: any } | undefined> {
-    if (!this.useQQHeaderImage(pair))
-      return undefined
-    try {
-      const png = await this.qqHeaderImage.render({
-        name: unified.sender?.name || String(unified.sender?.id ?? ''),
-        uin: String(unified.sender?.id ?? ''),
-        avatarProvider: () => this.downloadSenderAvatar(unified),
-      })
-      if (!png?.length)
-        return undefined
-
-      // 走 converter 的图片通路落一个临时文件：NapCat 只认本地路径 / URL，
-      // 不能把 Buffer 直接塞进 OneBot 段的 `file` 里。
-      const segments = await messageConverter.toNapCat({
-        ...unified,
-        content: [{ type: 'image', data: { file: png, mimeType: 'image/png' } }],
-      } as UnifiedMessage, this.convertCtx)
-      const segment = segments.find(s => String(s.type) === 'image')
-      return segment ? { type: String(segment.type), data: segment.data } : undefined
-    }
-    catch (e) {
-      logger.warn('[Forward][TG->QQ] header image segment failed, falling back to text header:', e)
-      return undefined
-    }
+  private async buildSenderHeader(pair: any, unified: UnifiedMessage, actionText?: string): Promise<SenderHeader> {
+    return await buildPairSenderHeader({
+      pair,
+      unified,
+      actionText,
+      getNicknameMode: this.getNicknameMode,
+      instance: this.instance,
+      headerImage: this.qqHeaderImage,
+    })
   }
 
   private getQqChatType(pair: any): 'private' | 'group' | 'channel' {
-    return pair?.qqChatType === 'private' ? 'private' : pair?.qqChatType === 'channel' ? 'channel' : 'group'
+    return resolveQqChatType(pair)
   }
 
   private getReplyChatType(pair: any) {
@@ -271,12 +230,6 @@ export class TelegramMessageHandler {
     return this.qqClient.sendMessage(qqRoomId, fallbackMsg)
   }
 
-  /** R7: 统一拼昵称标签，带上「转发自 X」（来源由 converter 写进 metadata.forwardedFrom）。 */
-  private senderLabel(msg: UnifiedMessage): string {
-    const forwardedFrom = (msg.metadata?.forwardedFrom ?? (msg as any).senderLabel) as string | undefined
-    return forwardedFrom ? `${msg.sender.name} 转发自 ${forwardedFrom}` : msg.sender.name
-  }
-
   /** 提示语（「发来一个视频/文件」）。失败不影响主流程。 */
   private async sendHint(pair: any, unified: UnifiedMessage, actionText: string): Promise<void> {
     try {
@@ -285,7 +238,8 @@ export class TelegramMessageHandler {
         platform: 'qq',
         sender: unified.sender,
         chat: { id: String(pair.qqRoomId), type: this.getQqChatType(pair) },
-        content: [{ type: 'text', data: { text: `${this.senderLabel(unified)}：\n${actionText}` } }],
+        // 与正文头同一份实现（全角冒号 / 转发来源回退），见 ./senderHeader.ts
+        content: [{ type: 'text', data: { text: buildSenderHeaderText(unified, actionText) } }],
         timestamp: Date.now(),
       }
       await this.qqClient.sendMessage(String(pair.qqRoomId), hintMsg)
@@ -710,7 +664,7 @@ export class TelegramMessageHandler {
             const size = typeof c.data?.size === 'number' ? ` (${c.data.size} B)` : ''
             return `文件：${name}${size}`
           }).join('\n')
-          const label = showTGToQQNickname ? `${this.senderLabel(unified)}：\n` : ''
+          const label = showTGToQQNickname ? buildSenderHeaderText(unified) : ''
           const segments = [
             ...replySegment.map(r => ({ type: r.type, data: r.data })),
             { type: 'text', data: { text: `${label}${summary}` } },
@@ -782,13 +736,10 @@ export class TelegramMessageHandler {
 
         // QQ_HEADER_IMAGE：把「圆头像 + bold45 彩色名」合成 450×150 PNG，插到**同一条消息**
         // 的最前面（Q2TG 的 avatar/brief 做法）。命中以后不再有文字头，一条消息 = 图头 + 正文 + 媒体。
-        const headerImageSegment = showTGToQQNickname
-          ? await this.buildQQHeaderSegment(pair, unified)
-          : undefined
-
-        const headerText = showTGToQQNickname && !headerImageSegment
-          ? (actionText ? `${this.senderLabel(unified)}：\n${actionText}` : `${this.senderLabel(unified)}：\n`)
-          : ''
+        // 头部怎么拼（全角冒号 / 转发来源 / 头像卡）统一由 ./senderHeader.ts 决定，相册用的是同一份。
+        const header = await this.buildSenderHeader(pair, unified, actionText)
+        const headerImageSegment = header.imageSegment
+        const headerText = header.text
 
         // 顺序写死：文本在前、媒体在后。toNapCat 按 content 顺序吐段，所以先把两段按
         // 「文本段 + 媒体段」排好再一次转换 —— 以前这里是两次 sendMessage。
@@ -886,10 +837,10 @@ export class TelegramMessageHandler {
       else {
         // 普通文本消息，保持原样；QQ_HEADER_IMAGE 打开时头像头就是第一个段，
         // 不再额外塞一行「名字：」（否则同一条消息里会同时有图头和文字头）。
-        const headerImageSegment = showTGToQQNickname
-          ? await this.buildQQHeaderSegment(pair, unified)
-          : undefined
-        const headerText = showTGToQQNickname && !headerImageSegment ? `${this.senderLabel(unified)}:\n` : ''
+        // 头部与媒体分支 / 相册共用 ./senderHeader.ts 的同一份实现。
+        const header = await this.buildSenderHeader(pair, unified)
+        const headerImageSegment = header.imageSegment
+        const headerText = header.text
         // Convert to NapCat segments first, then add reply
         const baseSegments = await messageConverter.toNapCat(unified, this.convertCtx)
 

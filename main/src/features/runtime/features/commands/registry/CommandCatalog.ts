@@ -35,6 +35,11 @@ export type CommandBinding =
   | { readonly kind: 'bind', readonly chatType?: QqChatType }
   | { readonly kind: 'addQQTarget', readonly chatType: QqChatType }
   | { readonly kind: 'forwardControl', readonly action: ForwardControlAction }
+  /**
+   * `/mode` 的执行体在 core-forward（`ForwardFeature.modeCommandHandler`）里：
+   * 命令定义进表，行为留在原处，handler 由 CommandsFeature **调用时**解析。
+   */
+  | { readonly kind: 'mode' }
 
 /** 内置命令定义 */
 export interface BuiltinCommandDefinition {
@@ -205,6 +210,19 @@ export const BUILTIN_COMMAND_DEFINITIONS: readonly BuiltinCommandDefinition[] = 
     permission: { level: 1 },
     adminOnly: true,
     binding: { kind: 'cmdpolicy' },
+  },
+  {
+    // 以前由 ForwardFeature 在自己的构造函数里内联 registerCommand：core-forward 与
+    // core-commands 由事件总线**并发** attach，forward 先到时 `instance.commandsFeature`
+    // 还是 undefined → 这条命令永远不会注册，`setMyCommands` 也漏它。定义搬进命令表后
+    // 「注册」与「谁先 attach」解耦，执行体仍由 ForwardFeature 提供（见 binding: 'mode'）。
+    name: 'mode',
+    aliases: ['模式'],
+    description: '控制昵称显示和转发开关 (QQ->TG/TG->QQ)',
+    usage: '/mode <nickname|forward> <00|01|10|11>',
+    permission: { level: 1 },
+    adminOnly: true,
+    binding: { kind: 'mode' },
   },
 ]
 

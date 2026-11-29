@@ -435,3 +435,108 @@ describe('mediaGroupHandler', () => {
     expect(qqClient.sendMessage).not.toHaveBeenCalled()
   })
 })
+
+/**
+ * 回归：相册头部与单图头部必须是**同一份实现**（handlers/senderHeader.ts）。
+ *
+ * 旧行为：相册用半角 `:` + 裸 `sender.name`，完全忽略 QQ_HEADER_IMAGE；
+ * 同一发送者发单图有头像卡、发相册只剩纯文字头。
+ */
+describe('相册头部与单图一致（共享 senderHeader）', () => {
+  const prepareMediaForQQ = mock().mockResolvedValue(undefined)
+  const qqClient = {
+    sendMessage: mock().mockResolvedValue({ success: true, messageId: '123' }),
+  }
+
+  const ONE_IMAGE = [{ type: 'image', data: { url: 'img' } }]
+
+  function stubConverter() {
+    messageConverter.fromTelegram.mockImplementation((msg: any) => ({
+      id: String(msg.id),
+      platform: 'telegram',
+      sender: { id: String(msg.sender?.id ?? '100'), name: msg.sender?.displayName || '' },
+      chat: { id: '100', type: 'group' },
+      content: msg.__content ?? ONE_IMAGE,
+      metadata: msg.__metadata,
+      timestamp: 1,
+    }) as UnifiedMessage)
+    messageConverter.toNapCat.mockImplementation(async (msg: any) => msg.content.map((c: any) => ({ type: c.type, data: c.data })))
+  }
+
+  function albumMsg(id: number, overrides: Record<string, unknown> = {}) {
+    return {
+      id,
+      text: '',
+      date: new Date(),
+      sender: { id: 100, displayName: 'Alice' },
+      chat: { id: 100 },
+      mediaGroupId: 'g-header',
+      ...overrides,
+    } as any
+  }
+
+  beforeEach(() => {
+    mock.clearAllMocks()
+    jest.useFakeTimers()
+    stubConverter()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  it('用全角冒号，并带上「转发自 X」回退（与单图逐字一致）', async () => {
+    const handler = new MediaGroupHandler(qqClient as any, prepareMediaForQQ, () => '01')
+    const pair = { qqRoomId: '888', qqChatType: 'group' }
+
+    await handler.handleMediaGroup(albumMsg(50, { __metadata: { forwardedFrom: 'TG Channel' } }), pair)
+    await jest.runAllTimers()
+
+    expect(qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = qqClient.sendMessage.mock.calls[0][1] as any
+    expect(sent.content[0]).toEqual({ type: 'text', data: { text: 'Alice 转发自 TG Channel：\n' } })
+  })
+
+  it('QQ_HEADER_IMAGE 打开时相册也发头像卡：一条气泡、图头在第一段、不再有文字头', async () => {
+    const headerPng = new Uint8Array([7, 7, 7])
+    const handler = new MediaGroupHandler(qqClient as any, prepareMediaForQQ, () => '01')
+    ;(handler as any).qqHeaderImage = { render: mock(async () => headerPng) }
+    const pair = { qqRoomId: '888', qqChatType: 'group', flags: 524288 }
+
+    await handler.handleMediaGroup(albumMsg(60), pair)
+    await handler.handleMediaGroup(albumMsg(61), pair)
+    await jest.runAllTimers()
+
+    // 相册仍然只有**一条**气泡：图头是这条消息的第一段，不是新的气泡
+    expect(qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const sent = qqClient.sendMessage.mock.calls[0][1] as any
+    expect(sent.content[0]).toEqual({ type: 'image', data: { file: headerPng, mimeType: 'image/png' } })
+    expect(sent.content.filter((seg: any) => seg.type === 'text')).toHaveLength(0)
+    // 两张图都还在图头后面
+    expect(sent.content.filter((seg: any) => seg.type === 'image')).toHaveLength(3)
+  })
+
+  it('图头渲染失败时退回文字头（同一套回退，不丢头部）', async () => {
+    const handler = new MediaGroupHandler(qqClient as any, prepareMediaForQQ, () => '01')
+    ;(handler as any).qqHeaderImage = { render: mock(async () => undefined) }
+
+    await handler.handleMediaGroup(albumMsg(70), { qqRoomId: '888', qqChatType: 'group', flags: 524288 })
+    await jest.runAllTimers()
+
+    const sent = qqClient.sendMessage.mock.calls[0][1] as any
+    expect(sent.content[0]).toEqual({ type: 'text', data: { text: 'Alice：\n' } })
+  })
+
+  it('昵称缺失时回退到 sender id，不发出空的「：」头', async () => {
+    const handler = new MediaGroupHandler(qqClient as any, prepareMediaForQQ, () => '01')
+
+    await handler.handleMediaGroup(
+      albumMsg(80, { sender: { id: 100, displayName: '' } }),
+      { qqRoomId: '888', qqChatType: 'group' },
+    )
+    await jest.runAllTimers()
+
+    const sent = qqClient.sendMessage.mock.calls[0][1] as any
+    expect(sent.content[0].data.text).toBe('100：\n')
+  })
+})

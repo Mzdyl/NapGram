@@ -20,6 +20,11 @@ export interface CommandHandlerTargets {
   bind: (msg: UnifiedMessage, args: string[], chatType?: QqChatType) => Promise<void>
   addQQTarget: (msg: UnifiedMessage, args: string[], chatType: QqChatType) => Promise<void>
   forwardControl: (msg: UnifiedMessage, args: string[], action: ForwardControlAction) => Promise<void>
+  /**
+   * `/mode` 的执行体不在 CommandsFeature 里（属于 core-forward 的 ForwardFeature）。
+   * 这里只给出「调用时去解析」的入口，构造期的先后顺序因此不影响命令注册。
+   */
+  mode: CommandHandler
 }
 
 /**
@@ -48,5 +53,7 @@ export function createCommandHandler(binding: CommandBinding, targets: CommandHa
       return (msg, args) => targets.addQQTarget(msg, args, binding.chatType)
     case 'forwardControl':
       return (msg, args) => targets.forwardControl(msg, args, binding.action)
+    case 'mode':
+      return (msg, args) => targets.mode(msg, args)
   }
 }

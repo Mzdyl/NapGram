@@ -1,10 +1,17 @@
 import type { Message } from '@mtcute/core'
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { Instance, IQQClient } from '../../../runtime-types.js'
+import type { SenderHeader } from './senderHeader.js'
 import { messageConverter } from '@napgram/message-kit'
 import { getLogger } from '../../../capabilities/logging.js'
 import { ALBUM_MEDIA_TYPES } from '../../../../../shared/utils/mediaTypes.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
+import { QQHeaderImage } from '../senders/QQHeaderImage.js'
+import {
+  buildPairSenderHeader,
+  resolveQqChatType,
+  toHeaderSegments,
+} from './senderHeader.js'
 
 const logger = getLogger('MediaGroupHandler')
 
@@ -70,8 +77,29 @@ export class MediaGroupHandler {
     return this.instance ? { instance: this.instance } : undefined
   }
 
+  /**
+   * QQ_HEADER_IMAGE 的头像卡渲染器。和 TelegramMessageHandler 各持一个实例（各自的 PNG 缓存），
+   * 但**渲染与头部拼装**共用 `./senderHeader.ts` —— 这里不再有第二份头部实现。
+   */
+  readonly qqHeaderImage = new QQHeaderImage()
+
+  /**
+   * 发送者头部：与单条消息（TelegramMessageHandler）调用**同一个**共享入口，
+   * 全角冒号 / `forwardedFrom` 回退 / `QQ_HEADER_IMAGE` 头像卡 / 昵称缺失回退都在那里。
+   */
+  private async buildSenderHeader(pair: any, unified: UnifiedMessage, actionText?: string): Promise<SenderHeader> {
+    return await buildPairSenderHeader({
+      pair,
+      unified,
+      actionText,
+      getNicknameMode: this.getNicknameMode,
+      instance: this.instance,
+      headerImage: this.qqHeaderImage,
+    })
+  }
+
   private getQqChatType(pair: any): 'private' | 'group' | 'channel' {
-    return pair?.qqChatType === 'private' ? 'private' : pair?.qqChatType === 'channel' ? 'channel' : 'group'
+    return resolveQqChatType(pair)
   }
 
   /** 组一条 QQ 消息（`__napCatSegments` = 段链已经就绪，QQ 客户端不必再转换）。 */
@@ -144,26 +172,26 @@ export class MediaGroupHandler {
 
   /** R13 · 逐条单独发送（相册含遮罩时用），遮罩图本身留给单条路径的卡片。 */
   private async sendIndividually(messages: Message[], pair: any): Promise<void> {
-    const showHeader = this.getNicknameMode(pair)[1] === '1'
     let failed = 0
     let lastReason = 'unknown'
 
     for (const msg of messages) {
       try {
         const { segments, unified } = await this.collectSegments(msg)
-        const segmentsOut = [...segments]
+        const body = [...segments]
 
         const text = String(msg.text ?? '').trim()
         if (text)
-          segmentsOut.push({ type: 'text', data: { text } })
+          body.push({ type: 'text', data: { text } })
 
-        if (segmentsOut.length === 0) {
+        if (body.length === 0) {
           failed++
           lastReason = '没有可发送的媒体'
           continue
         }
-        if (showHeader)
-          segmentsOut.unshift({ type: 'text', data: { text: `${unified.sender.name}:\n` } })
+        // 逐条发送时每条都是独立气泡，所以这里和单图路径完全一致（含头像卡）。
+        const header = await this.buildSenderHeader(pair, unified)
+        const segmentsOut: any[] = [...toHeaderSegments(header), ...body]
 
         const out: UnifiedMessage = {
           ...unified,
@@ -316,10 +344,11 @@ export class MediaGroupHandler {
       const nicknameMode = this.getNicknameMode(buffer.pair)
       const showTGToQQNickname = nicknameMode[1] === '1'
       if (showTGToQQNickname) {
-        const firstMsg = buffer.messages[0]
-        const unified = messageConverter.fromTelegram(firstMsg as any)
-        const headerText = `${unified.sender.name}:\n`
-        napCatSegments.unshift({ type: 'text', data: { text: headerText } })
+        // 头部与单条消息同源：全角冒号 + forwardedFrom 回退 + QQ_HEADER_IMAGE 头像卡。
+        // 图头/文字头作为**同一批消息的第一段**插进去，不会多出一条气泡。
+        const firstUnified = messageConverter.fromTelegram(buffer.messages[0] as any)
+        const header = await this.buildSenderHeader(buffer.pair, firstUnified)
+        napCatSegments.unshift(...toHeaderSegments(header))
       }
 
       // Use last message for metadata (ID, timestamp, etc)
