@@ -30,6 +30,18 @@ const MAX_ID_LENGTH = 120
  */
 const UNSAFE_ID_CHARS = /[\\/?#%\s]/g
 
+/**
+ * `produce()` 的默认超时：60 秒。
+ *
+ * `store` 用一个模块级 in-flight 表按目标路径合并并发写入，但那张表只在 job **落地**
+ * 时才清 —— `produce` 永不 resolve 时 job 永不落地，这个键就被永久锁死（后续同键请求
+ * 全部挂在同一个卡死的 Promise 上，连带占住内存）。所以必须给 produce 一道超时护栏。
+ */
+const DEFAULT_PRODUCE_TIMEOUT_MS = 60_000
+
+/** `produce()` 超时的哨兵：与「合法返回 undefined」区分开（返回 undefined 是正常语义）。 */
+const PRODUCE_TIMED_OUT = Symbol('media-cache:produce-timeout')
+
 /** 同一路径上正在进行的写入/发布：并发到达的第二个调用直接复用第一路的 Promise。 */
 const inFlightWrites = new Map<string, Promise<string | undefined>>()
 
@@ -85,7 +97,8 @@ export interface MediaCache {
   lookup: (key: string, ext?: string) => Promise<string | undefined>
   /**
    * 按键落盘：命中直接返回；并发只跑一路；`produce` 给字节就写，给路径/URL 就原样返回。
-   * 返回 undefined 表示没有可落盘的东西（与改动前的发布语义一致）。
+   * 返回 undefined 表示没有可落盘的东西（与改动前的发布语义一致）——写入 / rename 失败、
+   * 或 `produce` 超时（默认 60s）都算这一类：不抛错、不留 `.part-*`、也不把键钉死。
    */
   store: (key: string, ext: string | undefined, produce: () => Promise<Uint8Array | string | undefined>) => Promise<string | undefined>
 }
@@ -94,11 +107,14 @@ export interface MediaCacheOptions {
   dir: string
   fileIO?: BunFileIO
   logger?: MediaLogger
+  /** `produce()` 的超时（毫秒），默认 60 秒。超时按「没有可落盘的东西」处理并释放键。 */
+  produceTimeoutMs?: number
 }
 
 export function createMediaCache(options: MediaCacheOptions): MediaCache {
   const fileIO: BunFileIO = options.fileIO ?? runtimeFileIO
   const { dir, logger } = options
+  const produceTimeoutMs = options.produceTimeoutMs ?? DEFAULT_PRODUCE_TIMEOUT_MS
 
   const pathFor = (key: string, ext?: string) => joinPath(dir, `${key}${ext ?? ''}`)
 
@@ -110,6 +126,38 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
     catch (err) {
       logger?.debug?.(err, `[media-cache] exists() failed for ${target}, treating as a miss`)
       return false
+    }
+  }
+
+  /**
+   * 清掉 staging 半成品。清理本身失败只记日志：这时候真正的错误已经在往上走了，
+   * 别让「删除失败」盖掉「写入失败」。
+   */
+  const discardStaging = async (staging: string): Promise<void> => {
+    try {
+      await fileIO.remove(staging, { force: true })
+    }
+    catch (err) {
+      logger?.debug?.(err, `[media-cache] failed to remove the staged file ${staging}`)
+    }
+  }
+
+  /** `produce()` + 超时护栏。超时返回哨兵（不抛错：缓存永远不是失败点）。 */
+  const produceWithTimeout = async (
+    produce: () => Promise<Uint8Array | string | undefined>,
+  ): Promise<Uint8Array | string | undefined | typeof PRODUCE_TIMED_OUT> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        produce(),
+        new Promise<typeof PRODUCE_TIMED_OUT>((resolve) => {
+          timer = setTimeout(() => resolve(PRODUCE_TIMED_OUT), produceTimeoutMs)
+        }),
+      ])
+    }
+    finally {
+      if (timer !== undefined)
+        clearTimeout(timer)
     }
   }
 
@@ -133,7 +181,16 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
         if (await has(target))
           return target
 
-        const input = await produce()
+        const produced = await produceWithTimeout(produce)
+        if (produced === PRODUCE_TIMED_OUT) {
+          // `${target}.part-*` 是本次唯一可能留下的痕迹，但这里还没开始写，不需要清理。
+          // 关键是别返回 staging / 别占住键：job 落地后 finally 会把 in-flight 记录删掉。
+          logger?.warn?.(
+            `[media-cache] produce() timed out after ${produceTimeoutMs}ms for ${target}, releasing the key`,
+          )
+          return undefined
+        }
+        const input = produced
         if (!input)
           return undefined
         // 已经是本进程可读路径 / 可访问 URL：不复制、不落盘（与 publishMediaBytes 的旧语义一致）
@@ -146,13 +203,28 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
         await fileIO.mkdir(dir, { recursive: true })
         // 先写 staging 再 rename：否则进程在写入中途退出会留下一个「永远命中」的半个文件
         const staging = `${target}.part-${Math.random().toString(16).slice(2)}`
-        await fileIO.write(staging, input)
+
+        try {
+          await fileIO.write(staging, input)
+        }
+        catch (err) {
+          // 写到一半失败会留下 `.part-*` 半成品：每发布一次漏一个文件，目录只涨不降。
+          // 清掉再按「没有可落盘的东西」返回，绝不让残留留在缓存目录里。
+          await discardStaging(staging)
+          logger?.warn?.(err, `[media-cache] write failed for ${target}, discarded the staged file`)
+          return undefined
+        }
+
         try {
           await fileIO.rename(staging, target)
         }
         catch (err) {
-          logger?.warn?.(err, `[media-cache] rename failed for ${target}, keeping the staged file as is`)
-          return staging
+          // 绝不能返回 staging：那是个 `.part-*` 临时名 —— 调用方会把它当缓存产物用
+          // （Web 静态目录 / NapCat 侧按路径读都读不到），而且这个键永远不命中，
+          // 每发布一次再多漏一个文件（正反馈）。清理后按失败处理。
+          await discardStaging(staging)
+          logger?.warn?.(err, `[media-cache] rename failed for ${target}, discarded the staged file`)
+          return undefined
         }
         return target
       })()
@@ -162,6 +234,7 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
         return await job
       }
       finally {
+        // 无论成功、失败还是超时：这个键必须能被后续请求重新拿到（超时也不锁键）。
         inFlightWrites.delete(target)
       }
     },

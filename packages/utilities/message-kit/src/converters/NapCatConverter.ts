@@ -17,6 +17,42 @@ export type CardKind = keyof typeof CARD_LABELS
 
 /** 卡片标题上限：40 字。红包/转账的标题多半是祝贺语或金额，前 40 字足够分辨。 */
 const CARD_TITLE_LIMIT = 40
+
+/**
+ * CQ 码标签：`[CQ:image,file=a.jpg]`。
+ *
+ * 参数里的 `]` `,` `[` 在 CQ 里是**转义好的**（`&#93;` `&#44;` `&#91;`），所以这里按裸
+ * 方括号切分是安全的，不会把一个 tag 切成两半。
+ */
+const CQ_TAG = /\[CQ:([\w.-]+)((?:,[^\]]*)?)\]/g
+
+/** CQ 段类型 → 可读标签。**只用于渲染占位**，不会造出真实媒体段。 */
+const CQ_TYPE_LABELS: Record<string, string> = {
+  text: '文本',
+  image: '图片',
+  face: '表情',
+  mface: '动画表情',
+  sticker: '动画表情',
+  record: '语音',
+  video: '视频',
+  flash: '闪照',
+  file: '文件',
+  reply: '回复',
+  json: '卡片消息',
+  xml: '卡片消息',
+  share: '链接',
+  forward: '转发消息',
+  node: '合并转发',
+  redbag: '红包',
+  red_packet: '红包',
+  hongbao: '红包',
+  dice: '骰子',
+  rps: '猜拳',
+  poke: '戳一戳',
+  location: '位置',
+  contact: '推荐联系人',
+  music: '音乐',
+}
 /** 认不出卡片时退回原文的上限（和旧行为一致，别把整段 xml/json 灌进 TG）。 */
 const CARD_RAW_LIMIT = 500
 
@@ -55,17 +91,17 @@ export class NapCatConverter extends BaseConverter {
     const content: MessageContent[] = []
 
     // 解析消息内容
-    if (napCatMsg.message) {
-      for (const segment of napCatMsg.message) {
-        const converted = this.convertNapCatSegment(segment, napCatMsg)
-        if (!converted)
-          continue
-        if (Array.isArray(converted)) {
-          content.push(...converted)
-        }
-        else {
-          content.push(converted)
-        }
+    // 注意：**先归一成段数组**再迭代。`message` 可能是 CQ 码**字符串**，直接
+    // `for...of` 会逐字符迭代（见 `normalizeMessageSegments` 的注释）。
+    for (const segment of this.normalizeMessageSegments(napCatMsg.message)) {
+      const converted = this.convertNapCatSegment(segment, napCatMsg)
+      if (!converted)
+        continue
+      if (Array.isArray(converted)) {
+        content.push(...converted)
+      }
+      else {
+        content.push(converted)
       }
     }
 
@@ -110,6 +146,86 @@ export class NapCatConverter extends BaseConverter {
         subType: napCatMsg.sub_type,
       },
     }
+  }
+
+  /**
+   * `message` 的形态归一 —— **绝不把字符串交给 `for...of`**。
+   *
+   * NapCat 正常给的是段数组，但有的桥接 / 老 OneBot 实现会把 `message` 直接给成
+   * CQ 码字符串（`你好[CQ:image,file=a.jpg]`）。以前这里直接 `for (const segment of message)`，
+   * 字符串会被**逐字符**迭代：每个字都落进 `convertNapCatSegment` 的 default 分支，
+   * 各产出一条 `[不支持的消息类型: 未知]` —— 一条消息炸成几十条垃圾消息。
+   *
+   * 归一规则：
+   *   - 数组 → 原样（行为完全不变）；
+   *   - 字符串 → 整条渲染成**一条**可读文本段（不逐字符、也不硬造媒体段：
+   *     这里没有下载上下文，造出来的 `image` 段只会是个取不到的 file）；
+   *   - 单个段对象 → 包成一段（老实现会因不可迭代直接抛错）；
+   *   - 其余（`undefined` / `null` / 数字）→ 空数组。
+   */
+  private normalizeMessageSegments(message: unknown): any[] {
+    if (Array.isArray(message)) {
+      return message
+    }
+    if (typeof message === 'string') {
+      if (!message.trim()) {
+        return []
+      }
+      this.logger.warn(
+        { length: message.length },
+        'NapCat message is a CQ-code string instead of a segment array; rendering it as one text segment',
+      )
+      return [{ type: 'text', data: { text: this.renderCqString(message) } }]
+    }
+    if (message && typeof message === 'object') {
+      return [message]
+    }
+    return []
+  }
+
+  /**
+   * CQ 码字符串 → 一行可读文本：`你好[CQ:image,file=a.jpg]` → `你好[图片]`，
+   * `[CQ:at,qq=all]` → `@全体成员`，认不出的段 → `[不支持的消息类型: X]`。
+   *
+   * 返回值**永不为空**：空正文到发送侧等于整条消息被丢掉，用户连「有这么条消息」都不知道。
+   */
+  private renderCqString(raw: string): string {
+    const rendered = raw
+      .replace(CQ_TAG, (_match: string, type: string, params: string) => {
+        const kind = String(type).toLowerCase()
+        const fields = this.parseCqParams(params || '')
+        if (kind === 'at') {
+          const qq = fields.qq
+          if (qq === 'all' || qq === '-1') {
+            return '@全体成员'
+          }
+          return `@${fields.name || qq || ''}`.trim()
+        }
+        const label = CQ_TYPE_LABELS[kind]
+        return label ? `[${label}]` : `[不支持的消息类型: ${type}]`
+      })
+
+    const text = this.decodeXmlEntities(rendered)
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim()
+    return text || `[消息] ${this.truncateText(raw.trim(), CARD_RAW_LIMIT)}`
+  }
+
+  /** `,file=a.jpg,url=https://x?a=1` → `{ file: 'a.jpg', url: 'https://x?a=1' }`。 */
+  private parseCqParams(params: string): Record<string, string> {
+    const fields: Record<string, string> = {}
+    for (const pair of params.split(',')) {
+      const trimmed = pair.trim()
+      if (!trimmed) {
+        continue
+      }
+      const index = trimmed.indexOf('=')
+      if (index <= 0) {
+        continue
+      }
+      fields[trimmed.slice(0, index)] = trimmed.slice(index + 1)
+    }
+    return fields
   }
 
   private convertNapCatSegment(segment: any, rawMsg?: any): MessageContent | MessageContent[] | null {
@@ -493,13 +609,17 @@ export class NapCatConverter extends BaseConverter {
     return ''
   }
 
-  /** 只处理标题里常见的几个实体，够用且不引依赖。`&amp;` 必须最后还原。 */
+  /**
+   * 只处理标题里常见的几个实体，够用且不引依赖。`&amp;` 必须最后还原。
+   * 数字实体一并解（CQ 码用它转义 `[` `]` `,`：`&#91;` `&#93;` `&#44;`）。
+   */
   private decodeXmlEntities(text: string): string {
     return text
       .replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>')
       .replace(/&quot;/g, '"')
       .replace(/&#39;|&apos;/g, '\'')
+      .replace(/&#(\d+);/g, (_match, code: string) => String.fromCharCode(Number(code)))
       .replace(/&amp;/g, '&')
   }
 

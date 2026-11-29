@@ -459,4 +459,73 @@ describe('napCatConverter', () => {
       expect(text.endsWith('...')).toBe(true)
     })
   })
+
+  // 有的桥接 / 老 OneBot 实现把 `message` 直接给成 CQ 码**字符串**。
+  // 旧实现 `for (const segment of napCatMsg.message)` 会逐字符迭代：每个字都进
+  // default 分支产出一条 `[不支持的消息类型: 未知]` —— 一条消息炸成几十条垃圾。
+  describe('CQ-code string message', () => {
+    const convert = (message: unknown) => {
+      const converter = new NapCatConverter()
+      return converter.fromNapCat({
+        message_id: 21,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message,
+      } as any).content
+    }
+
+    it('renders a CQ string as exactly one readable text segment', () => {
+      const content = convert('你好[CQ:image,file=a.jpg,url=https://x/a.jpg]世界[CQ:at,qq=all][CQ:face,id=14]')
+
+      expect(content).toHaveLength(1)
+      expect(content[0].type).toBe('text')
+      expect(content[0].data.text).toBe('你好[图片]世界@全体成员[表情]')
+    })
+
+    it('never iterates the string per character (no placeholder explosion)', () => {
+      const content = convert('早上好[CQ:image,file=b.jpg]')
+
+      expect(content).toHaveLength(1)
+      expect(content.filter(item => String(item.data?.text ?? '').includes('不支持的消息类型'))).toHaveLength(0)
+    })
+
+    it('keeps an unknown CQ segment readable without exploding', () => {
+      const content = convert('看这个[CQ:new_thing,id=1]')
+
+      expect(content).toHaveLength(1)
+      expect(content[0].data.text).toBe('看这个[不支持的消息类型: new_thing]')
+    })
+
+    it('decodes CQ escapes and @mentions inside the string', () => {
+      const content = convert('[CQ:at,qq=12345][CQ:face,id=14]a&#44;b')
+
+      expect(content).toHaveLength(1)
+      expect(content[0].data.text).toBe('@12345[表情]a,b')
+    })
+
+    it('an all-CQ string still yields one non-empty text', () => {
+      const content = convert('[CQ:image,file=c.jpg][CQ:file,file=d.zip]')
+
+      expect(content).toHaveLength(1)
+      expect(String(content[0].data.text)).toBe('[图片][文件]')
+    })
+
+    it('array messages keep the old behaviour (regression guard)', () => {
+      const content = convert([
+        { type: 'text', data: { text: 'hi' } },
+        { type: 'text', data: { text: 'there' } },
+      ])
+
+      expect(content).toHaveLength(2)
+      expect(content.map(item => item.data.text)).toEqual(['hi', 'there'])
+    })
+
+    it('an empty array produces no content at all (no garbage line)', () => {
+      expect(convert([])).toHaveLength(0)
+      expect(convert('   ')).toHaveLength(0)
+      expect(convert(undefined)).toHaveLength(0)
+    })
+  })
 })

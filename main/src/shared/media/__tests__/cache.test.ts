@@ -42,6 +42,7 @@ function memoryFileIO() {
   const io = {
     files,
     writes: [] as string[],
+    removed: [] as string[],
     write: async (path: string, data: any) => {
       io.writes.push(path)
       files.set(path, new Uint8Array(data))
@@ -62,7 +63,10 @@ function memoryFileIO() {
     },
     readBytes: async (path: string) => files.get(path)!,
     stat: async (path: string) => ({ size: files.get(path)!.length }),
-    remove: async (path: string) => { files.delete(path) },
+    remove: async (path: string) => {
+      io.removed.push(path)
+      files.delete(path)
+    },
     unlink: async (path: string) => { files.delete(path) },
     readText: async () => '',
     readdir: async () => [],
@@ -174,6 +178,100 @@ describe('createMediaCache（命中 / 落盘 / in-flight）', () => {
     }) as any
     const cache = createMediaCache({ dir: '/cache', fileIO, logger })
     expect(await cache.lookup('tg-gif-4', '.gif')).toBeUndefined()
+  })
+})
+
+/**
+ * staging 文件的两条失败路径 + `produce()` 挂住。
+ *
+ * 旧实现在这里有两个正反馈环：
+ *   - `write` 没有 try/catch：失败留下半个 `.part-*`，每次发布多漏一个文件；
+ *   - `rename` 失败时 `return staging`：调用方拿到一个 `.part-*` 临时名当缓存产物用，
+ *     而且这个键**永远不命中**，下次再发布再多漏一个文件。
+ *   - `produce()` 无超时：永不 resolve 就把 in-flight 表里这个键永久锁死。
+ */
+describe('createMediaCache（失败路径与超时）', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+  })
+
+  it('write 抛错 → 清掉半成品 staging，返回 undefined，键仍是未命中', async () => {
+    const fileIO = memoryFileIO()
+    // 模拟「写了一部分才失败」：文件已经落了一截，然后抛错
+    fileIO.write = (async (path: string, data: any) => {
+      fileIO.writes.push(path)
+      fileIO.files.set(path, new Uint8Array(data))
+      throw new Error('ENOSPC')
+    }) as any
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+
+    expect(await cache.store('tg-gif-w', '.gif', async () => new Uint8Array([1]))).toBeUndefined()
+
+    // 没有任何残留：既没有半成品，也没有最终文件
+    expect([...fileIO.files.keys()]).toEqual([])
+    expect(fileIO.writes[0]).toContain('.part-')
+    expect(fileIO.removed).toEqual([fileIO.writes[0]])
+    expect(await cache.lookup('tg-gif-w', '.gif')).toBeUndefined()
+    expect(logger.warn).toHaveBeenCalled()
+  })
+
+  it('rename 抛错 → 不返回 staging 路径，清理后按失败处理', async () => {
+    const fileIO = memoryFileIO()
+    fileIO.rename = (async () => {
+      throw new Error('EXDEV')
+    }) as any
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+
+    const path = await cache.store('tg-gif-r', '.gif', async () => new Uint8Array([2]))
+
+    expect(path).toBeUndefined()
+    // 绝不能把 `.part-*` 交出去：它会变成一个永远不命中的「缓存产物」
+    expect(String(path ?? '')).not.toContain('.part-')
+    expect([...fileIO.files.keys()]).toEqual([])
+    expect(fileIO.removed).toEqual([fileIO.writes[0]])
+    expect(await cache.lookup('tg-gif-r', '.gif')).toBeUndefined()
+  })
+
+  it('rename 失败后同键再落盘能成功（失败不把键钉死）', async () => {
+    const fileIO = memoryFileIO()
+    const realRename = fileIO.rename
+    fileIO.rename = (async () => {
+      throw new Error('EBUSY')
+    }) as any
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger })
+
+    expect(await cache.store('tg-gif-r2', '.gif', async () => new Uint8Array([3]))).toBeUndefined()
+
+    fileIO.rename = realRename
+    expect(await cache.store('tg-gif-r2', '.gif', async () => new Uint8Array([3]))).toBe('/cache/tg-gif-r2.gif')
+    expect([...fileIO.files.keys()]).toEqual(['/cache/tg-gif-r2.gif'])
+  })
+
+  it('produce() 永不 resolve → 超时释放键，后续同键请求能继续', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO, logger, produceTimeoutMs: 20 })
+    const hang = () => new Promise<Uint8Array>(() => {})
+
+    expect(await cache.store('tg-gif-hang', '.gif', hang)).toBeUndefined()
+    // 超时路径不写任何文件（连 staging 都没有）
+    expect(fileIO.writes).toEqual([])
+
+    // 锁已释放：同一个键的请求能真正再跑一遍
+    expect(await cache.store('tg-gif-hang', '.gif', async () => new Uint8Array([5]))).toBe('/cache/tg-gif-hang.gif')
+    expect(fileIO.files.has('/cache/tg-gif-hang.gif')).toBe(true)
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('timed out after 20ms'),
+    )
+  })
+
+  it('produce() 正常返回但在超时内落地时不受影响', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaCache({ dir: '/cache', fileIO, produceTimeoutMs: 200 })
+    const slow = async () => {
+      await new Promise(r => setTimeout(r, 10))
+      return new Uint8Array([6])
+    }
+    expect(await cache.store('tg-gif-slow', '.gif', slow)).toBe('/cache/tg-gif-slow.gif')
   })
 })
 
