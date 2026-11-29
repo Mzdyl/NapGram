@@ -526,6 +526,84 @@ export async function addForwardPairWithChatType(
   }
 }
 
+/** 一条配对被自动改指到新会话的现场记录（日志 / 回执直接用）。 */
+export interface TgChatMigrationUpdate {
+  pairId: number
+  instanceId: number
+  qqRoomId: string
+  oldChatId: string
+  newChatId: string
+}
+
+/** 迁移自愈的结果：改成功的逐条列出，改失败的留原因（调用方据此 warn + 让用户 /addgroup）。 */
+export interface TgChatMigrationOutcome {
+  updated: TgChatMigrationUpdate[]
+  failed: Array<{ pairId?: number, error: string }>
+}
+
+/** 只读 `tgChatId` 及其归属：老库没有个人模式那几列，这里不碰它们。 */
+async function selectPairsByTgChatId(tgChatId: bigint): Promise<any[]> {
+  return await executeRows(sql`
+    SELECT "id", "instanceId", "qqRoomId", "qqChatType"
+    FROM "ForwardPair"
+    WHERE "tgChatId" = ${tgChatId}
+  `)
+}
+
+/**
+ * TG 群升级成超级群之后的**自愈**：把指向旧群的配对改指新群。
+ *
+ * 为什么需要：TG 的「群 → 超级群」升级会给 `chat.id` 换一个新值（`-100…` 标记 id）。
+ * 配对里存的是字符串，换掉之后 `findByTG` 整键 miss，消息进来被当成「没有配对」丢掉，
+ * 用户看到的就是**静默断联**，只能人工 `/addgroup` 重绑（Q2TG 的做法见
+ * `ConfigController.ts:103-121` / `Pair.ts:92-100`，它同时会把 bot 补回管理员）。
+ *
+ * 这里复用 `addForwardPairWithChatType()` 的改绑路径，因此：
+ * - **apiKey / flags / 昵称模式等字段原样保留**（那条 UPDATE 只写目标与元数据列）；
+ * - 新群若已被别的实例/别的配对占着 → 抛 `ForwardPairTgConflictError`，落进 `failed`，
+ *   不会造成「两个实例同时往同一个群转发」；
+ * - `findPairByQQWithChatType` 的 60 秒反查缓存与内存表都会一起失效 / reload。
+ *
+ * `updatePair` 只为测试注入：真实调用一律走 `addForwardPairWithChatType`。
+ */
+export async function applyTgChatMigration(
+  forwardMap: ForwardMap,
+  oldTgChatId: string | number | bigint,
+  newTgChatId: string | number | bigint,
+  deps: { updatePair?: typeof addForwardPairWithChatType } = {},
+): Promise<TgChatMigrationOutcome> {
+  const newChat = BigInt(newTgChatId)
+  const oldChat = BigInt(oldTgChatId)
+  const outcome: TgChatMigrationOutcome = { updated: [], failed: [] }
+  if (newChat === oldChat)
+    return outcome
+
+  const rows = await selectPairsByTgChatId(oldChat)
+  if (rows.length === 0)
+    return outcome
+
+  const updatePair = deps.updatePair ?? addForwardPairWithChatType
+  for (const row of rows) {
+    const pairId = Number(row.id)
+    const instanceId = Number(row.instanceId)
+    const qqRoomId = String(row.qqRoomId)
+    // 私聊 / 频道不会发生「升级成超级群」；缺列（老库）时 normalize 也给 'group'。
+    const chatType = normalizeQqChatType(row.qqChatType)
+    try {
+      await updatePair(forwardMap, instanceId, row.qqRoomId, newChat, undefined, chatType)
+      outcome.updated.push({ pairId, instanceId, qqRoomId, oldChatId: String(oldChat), newChatId: String(newChat) })
+    }
+    catch (error) {
+      logger.warn(
+        { pairId, instanceId, qqRoomId, oldChatId: String(oldChat), newChatId: String(newChat), error },
+        '[Forward] TG 群迁移后自动更新配对失败，需要人工 /addgroup 重绑',
+      )
+      outcome.failed.push({ pairId, error: String((error as any)?.message ?? error) })
+    }
+  }
+  return outcome
+}
+
 export async function removeForwardPairById(forwardMap: ForwardMap, pairId: number): Promise<boolean> {
   // Use RETURNING instead of the driver's rowCount: bun-sql does not expose the
   // node-postgres { rowCount } shape, so the old check always reported false.

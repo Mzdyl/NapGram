@@ -797,3 +797,55 @@ describe('classifySendFailure / describeSendFailure', () => {
     expect(mod.classifySendFailure(new Error('429: FLOOD_WAIT_5'))).toBeNull()
   })
 })
+
+/**
+ * TG 群升级成超级群：`chat_migrate_to` 的服务消息是**唯一**能救回断联配对的信号。
+ * 这里只测识别（纯函数），配对更新在 `ForwardPairChatType.test.ts` 里测。
+ */
+describe('extractChatMigration', () => {
+  let mod: any
+
+  beforeAll(async () => {
+    mod = await import('../TelegramMessageHandler.js')
+  })
+
+  function serviceMessage(over: Record<string, any> = {}) {
+    return {
+      id: 42,
+      isService: true,
+      chat: { id: -123456 },
+      action: { type: 'chat_migrate_to', id: 999000111 },
+      ...over,
+    }
+  }
+
+  it('认 chat_migrate_to，并把原始 channel_id 补成 -100 标记 id', () => {
+    expect(mod.extractChatMigration(serviceMessage())).toEqual({
+      fromChatId: -123456n,
+      toChatId: -1000999000111n,
+    })
+  })
+
+  it('mtcute 已经给标记 id 时原样使用（不再补前缀）', () => {
+    expect(mod.extractChatMigration(serviceMessage({ action: { type: 'chat_migrate_to', id: -1001234567890 } })))
+      .toEqual({ fromChatId: -123456n, toChatId: -1001234567890n })
+  })
+
+  it('chat_migrate_from 不是迁移信号：它的 id 是旧群，拿它当新群会指错', () => {
+    expect(mod.extractChatMigration(serviceMessage({ action: { type: 'channel_migrate_from', id: -1001234567890, title: 'g' } })))
+      .toBeUndefined()
+  })
+
+  it('非服务消息 / 无 action / 新旧同一个 id 都不认', () => {
+    expect(mod.extractChatMigration({ id: 1, chat: { id: -123456 }, action: { type: 'chat_migrate_to', id: 5 } })).toBeUndefined()
+    expect(mod.extractChatMigration(serviceMessage({ action: undefined }))).toBeUndefined()
+    expect(mod.extractChatMigration(serviceMessage({ chat: { id: -1000999000111 }, action: { type: 'chat_migrate_to', id: 999000111 } }))).toBeUndefined()
+    expect(mod.extractChatMigration(null)).toBeUndefined()
+  })
+
+  it('normalizeMigratedChatId 对垃圾输入返回 undefined（不抛）', () => {
+    expect(mod.normalizeMigratedChatId(undefined)).toBeUndefined()
+    expect(mod.normalizeMigratedChatId('abc')).toBeUndefined()
+    expect(mod.normalizeMigratedChatId(-1001234567890)).toBe(-1001234567890n)
+  })
+})

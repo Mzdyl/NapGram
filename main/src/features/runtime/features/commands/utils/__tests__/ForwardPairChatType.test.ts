@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test'
 
 const loggerMocks = (() => ({
   debug: mock(),
@@ -369,5 +369,85 @@ describe('forwardPairChatType', () => {
     db.execute.mockResolvedValueOnce(queryResult([{ id: 11 }]))
     await expect(removeForwardPairById(forwardMap, 11)).resolves.toBe(true)
     expect(forwardMap.reload).toHaveBeenCalledTimes(2)
+  })
+})
+
+/**
+ * 超级群迁移自愈：`chat_migrate_to` 之后 pair 里的 `tgChatId` 是废值，
+ * 不自动改指就静默断联（全仓 0 命中过这个动作）。
+ */
+describe('applyTgChatMigration', () => {
+  let mod: any
+  let db: any
+
+  beforeAll(async () => {
+    mod = await import('../ForwardPairChatType.js')
+    ;({ db } = await import('@napgram/db-kit'))
+  })
+
+  beforeEach(() => {
+    db.execute.mockReset()
+    loggerMocks.warn.mockClear()
+  })
+
+  /** SELECT 出来的旧行（迁移前指向旧群）。 */
+  function oldRows(rows: Record<string, unknown>[] = [{ id: 10, instanceId: 7, qqRoomId: '20002', qqChatType: 'group' }]) {
+    db.execute.mockResolvedValueOnce({ rows })
+  }
+
+  it('把指向旧群的配对改指新群，apiKey 等字段交给 addForwardPairWithChatType 的 UPDATE 保留', async () => {
+    oldRows()
+    const forwardMap: any = {}
+    const updatePair = mock().mockResolvedValue({ id: 10 })
+
+    const outcome = await mod.applyTgChatMigration(forwardMap, '-123456', '-1001234567890', { updatePair })
+
+    expect(updatePair).toHaveBeenCalledWith(forwardMap, 7, '20002', -1001234567890n, undefined, 'group')
+    expect(outcome.failed).toHaveLength(0)
+    expect(outcome.updated).toEqual([{
+      pairId: 10,
+      instanceId: 7,
+      qqRoomId: '20002',
+      oldChatId: '-123456',
+      newChatId: '-1001234567890',
+    }])
+  })
+
+  it('没有配对指向旧群：什么都不做（不是错误）', async () => {
+    oldRows([])
+    const updatePair = mock()
+
+    const outcome = await mod.applyTgChatMigration({} as any, '-123456', '-1001234567890', { updatePair })
+
+    expect(updatePair).not.toHaveBeenCalled()
+    expect(outcome).toEqual({ updated: [], failed: [] })
+  })
+
+  it('新群已被别的配对占着：中标 failed + warn，不吞掉原因', async () => {
+    oldRows()
+    const conflict = new mod.ForwardPairTgConflictError({
+      tgChatId: -1001234567890,
+      instanceId: 9,
+      pairId: 99,
+      qqRoomId: '30003',
+    })
+    const updatePair = mock().mockRejectedValue(conflict)
+
+    const outcome = await mod.applyTgChatMigration({} as any, '-123456', '-1001234567890', { updatePair })
+
+    expect(outcome.updated).toHaveLength(0)
+    expect(outcome.failed).toHaveLength(1)
+    expect(outcome.failed[0].pairId).toBe(10)
+    expect(outcome.failed[0].error).toContain('已绑定')
+    expect(loggerMocks.warn).toHaveBeenCalledTimes(1)
+  })
+
+  it('新旧 chatId 相同：直接返回，不查库也不改（幂等）', async () => {
+    const updatePair = mock()
+
+    const outcome = await mod.applyTgChatMigration({} as any, '-1001234567890', '-1001234567890', { updatePair })
+
+    expect(db.execute).not.toHaveBeenCalled()
+    expect(outcome).toEqual({ updated: [], failed: [] })
   })
 })

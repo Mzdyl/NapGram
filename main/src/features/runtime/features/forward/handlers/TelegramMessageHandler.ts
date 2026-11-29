@@ -261,6 +261,73 @@ function describeConvertedContent(tgMsg: any, unified?: UnifiedMessage): string 
   return `media=${mediaType}, content=[${contentTypes.join(',') || 'empty'}]`
 }
 
+/**
+ * TG 群升级成超级群时，pair 指向的会话 id 会变 —— 不改就**静默断联**（只能人工重绑）。
+ *
+ * 识别对象是 mtcute 的服务消息 `message.action`（union 见
+ * `@mtcute/core/highlevel/types/messages/message-action.d.ts`）：
+ * 旧群（basic group）里落下的 `chat_migrate_to`，`action.id` 指向新的超级群。
+ * 注意 `chat_migrate_from` 是新超级群里那条反向服务消息 —— 它的 `id` 是**旧群**，
+ * 不能拿它当新会话 id，所以这里只认 `chat_migrate_to`。
+ */
+export interface TgChatMigration {
+  /** 迁移前的会话 id（pair 现在指向的旧群 / 旧 chat id）。 */
+  fromChatId: bigint
+  /** 迁移后的超级群 id，已归一化成 `-100…` 标记形式。 */
+  toChatId: bigint
+}
+
+/**
+ * 归一化 `ActionChatMigrateTo.id`。
+ *
+ * mtcute 的 d.ts 写的是「Marked ID」，但 TL 层字段是 `channel_id: int53`
+ * （`api-schema.json`：`messageActionChatMigrateTo.channel_id`），不同版本分别给过
+ * 原始 id 和标记 id。两种都收：已经带 `-100` 就原样用，正数就补成标记 id。
+ */
+export function normalizeMigratedChatId(raw: unknown): bigint | undefined {
+  if (raw === null || raw === undefined || raw === '')
+    return undefined
+  try {
+    const value = BigInt(String(raw))
+    if (value < 0n)
+      return value
+    return -(1_000_000_000_000n + value)
+  }
+  catch {
+    return undefined
+  }
+}
+
+/**
+ * 从一条 TG 消息里认出「群迁移到超级群」。不是服务消息 / 不是迁移动作返回 undefined。
+ * 纯函数，配对更新由调用方（`ForwardFeature` + `applyTgChatMigration`）负责。
+ */
+export function extractChatMigration(tgMsg: any): TgChatMigration | undefined {
+  if (!tgMsg || tgMsg.isService !== true)
+    return undefined
+  const action = (tgMsg as any).action
+  if (!action || action.type !== 'chat_migrate_to')
+    return undefined
+
+  const toChatId = normalizeMigratedChatId(action.id)
+  if (toChatId === undefined)
+    return undefined
+
+  let fromChatId: bigint | undefined
+  try {
+    fromChatId = tgMsg.chat?.id === undefined || tgMsg.chat?.id === null
+      ? undefined
+      : BigInt(String(tgMsg.chat.id))
+  }
+  catch {
+    fromChatId = undefined
+  }
+  if (fromChatId === undefined || fromChatId === toChatId)
+    return undefined
+
+  return { fromChatId, toChatId }
+}
+
 /** Handles Telegram->QQ message forwarding */
 export class TelegramMessageHandler {
   constructor(

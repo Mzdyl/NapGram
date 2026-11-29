@@ -40,12 +40,14 @@ export { publishMediaBytes, writeTempBytes } from './tempFile.js'
 export { detectMediaType, looksLikeStillImage } from './detect.js'
 export { readLocalMediaWithFallback, waitFileStable } from './localFile.js'
 export {
+  createMediaBytesCache,
   createMediaCache,
   mediaCacheKey,
+  qqMediaCacheKey,
   tgMediaCacheKey,
   tgMediaStableId,
 } from './cache.js'
-export type { MediaCache, MediaCacheOptions } from './cache.js'
+export type { MediaBytesCache, MediaCache, MediaCacheOptions } from './cache.js'
 /**
  * 语音（silk / ogg）**故意不从 barrel 转出**：`./audio.ts` 依赖 `@napgram/media-kit`
  * （ffmpeg / silk-wasm），而 barrel 的其它使用者 —— 例如只做取字节的 `MediaFeature` ——

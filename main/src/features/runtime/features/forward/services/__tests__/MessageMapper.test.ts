@@ -2,6 +2,7 @@ import type { UnifiedMessage } from '@napgram/message-kit'
 import { bunEnv } from '../../../../../../shared/utils/runtime.js'
 import { db } from '@napgram/db-kit'
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { clearReplyPreviewCache, lookupReplyPreview, renderContent } from '../../utils/render.js'
 import { ForwardMapper } from '../MessageMapper.js'
 
 const loggerMocks = { debug: mock(), info: mock(), warn: mock(), error: mock() }
@@ -67,6 +68,7 @@ describe('forwardMapper', () => {
     loggerMocks.info.mockClear()
     loggerMocks.warn.mockClear()
     loggerMocks.error.mockClear()
+    clearReplyPreviewCache()
   })
 
   afterEach(() => {
@@ -156,12 +158,67 @@ describe('forwardMapper', () => {
     expect(db.execute).toHaveBeenCalledTimes(1)
   })
 
-  it('falls back to sender lookup for numeric QQ ids', async () => {
-    (db.execute as any).mockResolvedValueOnce(queryResult()).mockResolvedValueOnce(queryResult([{ tgMsgId: BigInt(555) }]))
+  it('seq 未命中时不再把 msgId 当 senderId 查，改为取引用预览', async () => {
+    // 审计 cmp-message-semantics #1：`BigInt(stripPrefix(qqMsgId))` 当 qqSenderId 是幻觉代码，
+    // 永远不命中。第二次查询必须是「被引用消息的 nick/brief」，且绝不出现 qqSenderId。
+    ;(db.execute as any)
+      .mockResolvedValueOnce(queryResult())
+      .mockResolvedValueOnce(queryResult([{ nick: '张三', brief: '你好世界' }]))
+
     const tgMsgId = await mapper.findTgMsgId(7, BigInt(20002), '123', 'private')
-    expect(tgMsgId).toBe(BigInt(555))
+
+    expect(tgMsgId).toBeUndefined()
     expect(db.execute).toHaveBeenCalledTimes(2)
-    expect(loggerMocks.debug).toHaveBeenCalledWith('Finding TG Msg ID by sender: instanceId=7, qqRoomId=20002, sender=123')
+    const previewQuery = (db.execute as any).mock.calls[1][0] as any
+    expect(previewQuery.strings.join(' ')).toContain('"nick"')
+    expect(previewQuery.strings.join(' ')).not.toContain('qqSenderId')
+    expect(loggerMocks.debug).not.toHaveBeenCalledWith(expect.stringContaining('by sender'))
+  })
+
+  it('库里有被引用消息时：正文渲染成 `(回复 昵称：摘要…)`，不含数字 id', async () => {
+    ;(db.execute as any)
+      .mockResolvedValueOnce(queryResult())
+      .mockResolvedValueOnce(queryResult([{ nick: '张三', brief: '你好，在吗' }]))
+
+    await mapper.findTgMsgId(7, BigInt(20002), '728491635')
+
+    expect(lookupReplyPreview('728491635')).toEqual({ name: '张三', text: '你好，在吗' })
+    const rendered = renderContent({ type: 'reply', data: { messageId: '728491635' } } as any)
+    expect(rendered).toBe('(回复 张三：你好，在吗…)')
+    expect(rendered).not.toContain('728491635')
+  })
+
+  it('库里没有时走 get_msg 补预览，且同一条被引用消息只取一次', async () => {
+    const getMessage = mock(async (_id: string) => ({
+      sender: { id: '10001', name: '李四' },
+      content: [{ type: 'text', data: { text: '原始内容' } }],
+    }))
+    ;(mapper as any).resolveQqClient = async () => ({ getMessage })
+    ;(db.execute as any).mockResolvedValueOnce(queryResult()).mockResolvedValueOnce(queryResult())
+
+    await mapper.findTgMsgId(7, BigInt(20002), '555')
+    expect(getMessage).toHaveBeenCalledWith('555')
+    expect(lookupReplyPreview('555')).toEqual({ name: '李四', text: '原始内容' })
+    expect(renderContent({ type: 'reply', data: { messageId: '555' } } as any)).toBe('(回复 李四：原始内容…)')
+
+    // 第二次（同一条消息又被回复一次）：缓存命中，不再打 RPC
+    await mapper.resolveReplyPreview(7, BigInt(20002), '555')
+    expect(getMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('get_msg 抛错时降级成 `(回复了一条消息)`，不把异常抛给转发路径', async () => {
+    const getMessage = mock(async () => {
+      throw new Error('get_msg failed')
+    })
+    ;(mapper as any).resolveQqClient = async () => ({ getMessage })
+    ;(db.execute as any).mockResolvedValueOnce(queryResult()).mockResolvedValueOnce(queryResult())
+
+    const tgMsgId = await mapper.findTgMsgId(7, BigInt(20002), '666')
+
+    expect(tgMsgId).toBeUndefined()
+    expect(lookupReplyPreview('666')).toBeNull()
+    expect(renderContent({ type: 'reply', data: { messageId: '666' } } as any)).toBe('(回复了一条消息)')
+    expect(loggerMocks.warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('reply preview'))
   })
 
   it('returns undefined for non-numeric QQ ids without issuing queries', async () => {

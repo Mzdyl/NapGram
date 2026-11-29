@@ -14,6 +14,7 @@ import {
   MediaFetchError,
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegramStickerWebp } from '@napgram/media-kit'
+import { Transformer } from '@napi-rs/image'
 import { normalizeUserIdentity } from '@napgram/env-kit'
 import { db, schema } from '../../../capabilities/db.js'
 import { env, flags } from '../../../capabilities/env.js'
@@ -23,8 +24,10 @@ import { formatForwardBrief } from '../utils/forwardBrief.js'
 import { containsQqFaceLink, describeHeaderCardBody, isTextTooLongError, materializeSelfAtMention, normalizeQqFaceLinks, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
+import { HeaderCardSelfHealer } from './HeaderCardSelfHeal.js'
 import { MediaSender } from './MediaSender.js'
 import { RichHeaderBuilder } from './RichHeaderBuilder.js'
+import { createMediaBytesCache, qqMediaCacheKey } from '../../../../../shared/media/cache.js'
 
 const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳', '🎰'])
 
@@ -33,6 +36,45 @@ const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳',
  * 昵称 + 正文超出这个长度时不能硬塞：切一段留在 caption 上，剩下的另发一条文本。
  */
 const TG_CAPTION_MAX_LENGTH = 1024
+
+/**
+ * Telegram photo 档的入链前预检（与 Q2TG 同口径，ForwardService.ts:376 / forwardHelper.ts:52-61）：
+ *   - 体积 >10MB → photo 一定被拒；
+ *   - 宽高比 >20（任一边）或 `w+h > 10000` → photo 尺寸校验不过。
+ * 以前是「整图上传 photo → 被拒 → 再退 document」，白传一次；这里在 build 之前判掉。
+ * 读不到尺寸（非图片字节 / 损坏文件）时不做任何假设 —— 保持原逻辑，不阻断。
+ */
+const TG_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+const TG_PHOTO_MAX_EDGE_RATIO = 20
+const TG_PHOTO_MAX_WIDTH_HEIGHT_SUM = 10_000
+
+function readImageDimensions(source: Uint8Array): { width: number, height: number } | undefined {
+  try {
+    const meta = new Transformer(source).metadataSync()
+    if (!meta?.width || !meta?.height)
+      return undefined
+    return { width: meta.width, height: meta.height }
+  }
+  catch {
+    // 读不到尺寸（不是图片 / 截断 / 不支持的容器）就交回原逻辑
+    return undefined
+  }
+}
+
+/** 返回跳过 photo 档的原因；`undefined` = 照常发 photo。 */
+function describePhotoBudgetSkip(source: Uint8Array): string | undefined {
+  if (source.length > TG_PHOTO_MAX_BYTES)
+    return `体积 ${(source.length / 1024 / 1024).toFixed(1)}MB > ${TG_PHOTO_MAX_BYTES / 1024 / 1024}MB`
+  const dims = readImageDimensions(source)
+  if (!dims)
+    return undefined
+  const ratio = Math.max(dims.width, dims.height) / Math.min(dims.width, dims.height)
+  if (ratio > TG_PHOTO_MAX_EDGE_RATIO)
+    return `宽高比 ${dims.width}x${dims.height} (${ratio.toFixed(1)}:1) > ${TG_PHOTO_MAX_EDGE_RATIO}:1`
+  if (dims.width + dims.height > TG_PHOTO_MAX_WIDTH_HEIGHT_SUM)
+    return `宽+高 ${dims.width + dims.height} > ${TG_PHOTO_MAX_WIDTH_HEIGHT_SUM}`
+  return undefined
+}
 
 /**
  * 昵称卡片那条消息的正文：由 `describeHeaderCardBody(msg.content)` 给一句**可见**的话
@@ -378,6 +420,24 @@ export class TelegramSender {
   private readonly fileNormalizer: FileNormalizer
   private readonly richHeaderBuilder: RichHeaderBuilder
   private readonly mediaSender: MediaSender
+  /**
+   * 卡片**发出之后**的回读校验（「发送 ≠ 成功」，见 `HeaderCardSelfHeal.ts`）。
+   *
+   * 放在实例上而不是模块级单例：熔断状态跟着「一个实例一条 TG 通道」走，
+   * 一条通道挂了不该顺带把别的实例的自愈也关掉。
+   */
+  private readonly headerCardSelfHealer: HeaderCardSelfHealer
+  /**
+   * QQ 表情 → TG 原生贴纸的**字节**缓存（`CACHE_DIR/qq-sticker-<id>.webp`）。
+   *
+   * `toTelegramStickerWebp` 一次要跑 sharp 解码 + 最多 6 次 webp 重编码（512px / 512KB 约束），
+   * 而 QQ 表情在群里被连发 N 次是常态 —— 键拿的是 NapCat 的 `elem.file`（md5/uuid），
+   * 同一张表情的第二次发送就该是 0 次编码（Q2TG 的 `convert.webp(elem.file, …)` 同理）。
+   */
+  private readonly stickerCache = createMediaBytesCache({
+    dir: env.CACHE_DIR,
+    logger: getLogger('TelegramSender'),
+  })
 
   constructor(
     private readonly instance: Instance,
@@ -388,6 +448,7 @@ export class TelegramSender {
     this.fileNormalizer = new FileNormalizer(mediaSource)
     this.richHeaderBuilder = new RichHeaderBuilder()
     this.mediaSender = new MediaSender(this.fileNormalizer, this.richHeaderBuilder)
+    this.headerCardSelfHealer = new HeaderCardSelfHealer({ logger: this.logger })
   }
 
   async sendToTelegram(chat: any, msg: UnifiedMessage, pair: any, replyToMsgId: number | undefined, nicknameMode: string) {
@@ -512,16 +573,55 @@ export class TelegramSender {
       return { caption: keep.trimEnd(), overflow: text.slice(keep.length).trim() }
     }
 
-    const sendPlainText = async (text: string, richHeader?: string): Promise<void> => {
+    /**
+     * @param onFirstSent 第一段真正发出去的消息（自愈要用它的 id 回读；
+     *   `sendTextChunked` 返回的是**最后一段**，正文超长切段时那是续篇，不是挂卡片的那条）
+     */
+    const sendPlainText = async (
+      text: string,
+      richHeader?: string,
+      onFirstSent?: (sent: any) => void,
+    ): Promise<void> => {
       if (!text)
         return
       const { text: out, params } = this.richHeaderBuilder.applyRichHeader(text, richHeader)
       const body = typeof out === 'string' ? out : String((out as any)?.text ?? '')
       // 占位符 → `@owner` + entities 在 sendTextChunked 里做：**必须**等文本定型
       // （富头 unescape 过一遍、超长会切段）之后再算 offset，否则实体会指到半句话上。
-      const sent = await this.sendTextChunked(chat, body, params, replyTo, selfAtMention)
+      const sent = await this.sendTextChunked(chat, body, params, replyTo, selfAtMention, onFirstSent)
       if (sent)
         lastSent = sent
+    }
+
+    /**
+     * 卡片发出去 ≠ 卡片渲染成了卡片 —— 把「哪条消息、补什么文字头」交给自愈器。
+     *
+     * 线上事故（2026-11-29T13:30:44Z）：卡片正文是不可见字符时 Telegram 回
+     * `400 MESSAGE_EMPTY`，**整条被拒**，但发送侧认为已经落地；富头描述符又带
+     * `required: false`，服务端抓不到卡就静默降级成一条纯文本 —— 两种情况下用户都只有
+     * 「没有卡片、只剩一行昵称」可看，而代码里没有任何一处会去确认。
+     *
+     * 所以卡片落地之后 3 秒把那条消息读回来，确认 `media` 是 webpage；
+     * 不是就 edit 成 `🔴昵称:` 文字头（身份不丢），读不回来就只 warn（不重试、不补发）。
+     * 判定 / 熔断 / 定时器全在 `HeaderCardSelfHeal.ts`，这里只负责交出「哪条消息、什么文字头」。
+     */
+    const scheduleHeaderCardVerify = (sent: any, caption: string, label: string): void => {
+      try {
+        const chatId = (sent as any)?.chat?.id ?? (chat as any)?.chat?.id ?? (chat as any)?.id
+        this.headerCardSelfHealer.scheduleVerify({
+          client: (chat as any)?.client,
+          chatId,
+          messageId: (sent as any)?.id,
+          // 文字头 = 昵称 + 卡片那条原来的正文：身份回来了，
+          // 原来的内容（`[发送了图片]` / 用户自己的话）也一个字不丢
+          fallbackText: [label, caption].filter(Boolean).join('\n'),
+          context: `qqMsgId=${msg.id || '-'}, nicknameMode=${nicknameMode}`,
+        })
+      }
+      catch (e) {
+        // 自愈排队失败绝不影响发送：卡片这时候已经发出去了
+        this.logger.warn(e, '[Forward] 卡片校验排队失败（不影响已发出的消息）')
+      }
     }
 
     /**
@@ -556,9 +656,17 @@ export class TelegramSender {
       richHeaderUrl = undefined
       /** 卡片落地后昵称就归卡片所有：清掉 `pendingLabel`，后面任何正文都不许再写一遍 */
       const deliver = async (caption: string): Promise<boolean> => {
-        await sendPlainText(caption, card)
+        // 清空前先留一份：真没渲染成卡片时，它就是补上去的那行文字头
+        const cardLabel = pendingLabel
+        // 挂预览的是**第一段**（`sendTextChunked` 只给第一段带 media），所以只认它
+        let cardMessage: any
+        await sendPlainText(caption, card, (sent) => {
+          cardMessage = sent
+        })
         headerCardDelivered = true
         pendingLabel = ''
+        // 「发送 ≠ 成功」：3 秒后回读这条消息，没渲染成网页预览就 edit 成文字头
+        scheduleHeaderCardVerify(cardMessage, caption, cardLabel)
         return true
       }
       try {
@@ -808,7 +916,7 @@ export class TelegramSender {
         this.logger.warn('[Forward] QQ sticker is animated (gif/webp): Telegram 动图贴纸只认 TGS，改走 animation（gif→mp4）')
         return undefined
       }
-      const webp = await toTelegramStickerWebp(normalized.data)
+      const webp = await this.stickerWebpCached(normalized, data)
       const base = parsePath(normalized.fileName).name || 'sticker'
       const sticker: any = {
         type: 'sticker',
@@ -826,6 +934,30 @@ export class TelegramSender {
       this.logger.warn(e, '[Forward] QQ sticker → webp failed, fall back to animation/photo')
       return undefined
     }
+  }
+
+  /**
+   * 静态贴纸的 webp 字节：先查 `CACHE_DIR/qq-sticker-<id>.webp`，命中就**一次编码都不跑**。
+   *
+   * 键来自 NapCat 的 `elem.file`（md5/uuid：同一条表情重复转发是同一串）。取不到稳定键
+   * （源是内存字节 / 没有 file 字段）就走原逻辑不缓存 —— 缓存永远不是失败点。
+   */
+  private async stickerWebpCached(normalized: NormalizedFile, data: any): Promise<Uint8Array> {
+    const cacheKey = qqMediaCacheKey('qq-sticker', data?.file ?? data?.url)
+    if (!cacheKey)
+      return await toTelegramStickerWebp(normalized.data)
+
+    const cached = await this.stickerCache.get(cacheKey, '.webp')
+    if (cached) {
+      this.logger.debug(`[Forward] QQ sticker → cached TG sticker (${cached.length}B webp, 0 encode): ${cacheKey}`)
+      return cached
+    }
+
+    const webp = await toTelegramStickerWebp(normalized.data)
+    const stored = await this.stickerCache.put(cacheKey, '.webp', webp)
+    if (!stored)
+      this.logger.debug(`[Forward] QQ sticker webp cache write skipped: ${cacheKey}`)
+    return webp
   }
 
   /** sticker 的 alt 必须是一个 emoji；拿不到就不传，交给 mtcute 用空串 */
@@ -849,9 +981,15 @@ export class TelegramSender {
    *   （同目录 factories.js:1 `animation()` 只做 `ret.type='video'; ret.isAnimated=true`），
    *   normalize 时补 `documentAttributeAnimated`（normalize-input-media.js:402-404）。
    * 所以动图必须先转成 MP4（H.264/yuv420p，无音轨）再这么发。
+   *
+   * 缓存：转码是全链路最重的一段（libx264 全量重编码），而 QQ 动图在群里被连发是常态。
+   * 键用 `qq-gif-<NapCat file 名>`（`mediaPrepare/animation.ts` 的 T→Q 方向同理），
+   * 产物落 `CACHE_DIR/<key>.mp4`，命中直接复用、且**不删缓存产物**（`encoding/animation.ts`）。
    */
-  private async toAnimationMedia(normalized: NormalizedFile) {
-    return await toTelegramAnimationMp4(normalized.data)
+  private async toAnimationMedia(normalized: NormalizedFile, content?: MessageContent) {
+    const data: any = (content as any)?.data ?? {}
+    const cacheKey = qqMediaCacheKey('qq-gif', data.file ?? data.url)
+    return await toTelegramAnimationMp4(normalized.data, cacheKey ? { cacheKey } : undefined)
   }
 
   /** 动图转不出 MP4 时取第一帧当静态图（photo 兜底），比直接掉 document 对用户友好 */
@@ -867,6 +1005,9 @@ export class TelegramSender {
    *   同时盯 UTF-16 码元数（TG 真正数的是它：4096 个 emoji = 8192 码元）；
    * - `replyTo` / 富头卡片只挂**第一段**：续篇每段再挂一遍就是 N 个回复头 + N 张预览卡；
    * - `await` 串行：Telegram 不保证并发请求的落地顺序，切段一旦并发就会乱序。
+   *
+   * @param onFirstSent 第一段真正落地的消息（挂卡片的那条）—— 返回值是**最后一段**，
+   *   卡片自愈要回读的却是第一段，所以单独把这个回调交出去
    */
   private async sendTextChunked(
     chat: any,
@@ -874,6 +1015,7 @@ export class TelegramSender {
     baseParams: any = {},
     replyTo?: number,
     atMention?: SelfAtMentionTarget,
+    onFirstSent?: (sent: any) => void,
   ): Promise<any> {
     // QQ 表情转发的形态：正文里**必须有一条可见的** `t.me/qq_face/<贴纸帖>`。
     // 四版线上实测（别再走回头路）：v1 可见链接 → 出卡；v2 顺手 `disableWebPreview`
@@ -923,6 +1065,22 @@ export class TelegramSender {
       )
     }
     let last: any = null
+    /**
+     * 第一段落地的消息只报一次（被判超长重切后第一段可能落成好几条）。
+     * 回调失败只 warn：消息这时候已经在 Telegram 上了，不能因为旁路报错就把它算成失败。
+     */
+    let firstReported = false
+    const reportFirst = (index: number, sent: any): void => {
+      if (index !== 0 || firstReported || !sent)
+        return
+      firstReported = true
+      try {
+        onFirstSent?.(sent)
+      }
+      catch (e) {
+        this.logger.warn(e, '[Forward] 首段消息回调失败（消息已发出）')
+      }
+    }
     // 表情链接所在的那一段：预览必须开着（TG 从可见 URL 自己抓卡）。
     // 第 2 段以后默认关预览 —— 否则每段都可能抓出第二张卡。
     const faceChunk = faceLink ? chunks.findIndex(chunk => chunk.includes(faceLink!)) : -1
@@ -937,6 +1095,7 @@ export class TelegramSender {
         const sent = await chat.sendMessage(payload, params)
         if (sent)
           last = sent
+        reportFirst(i, sent)
       }
       catch (e) {
         // 我们算的长度和 TG 的真实上限（UTF-16 + 实体）可能差一点：仍被判超长就砍半重切一次，
@@ -955,6 +1114,7 @@ export class TelegramSender {
           const sent = await chat.sendMessage(smaller[j], retryParams)
           if (sent)
             last = sent
+          reportFirst(i, sent)
         }
       }
     }
@@ -1026,9 +1186,14 @@ export class TelegramSender {
         const spoiler = !animated && (content as any).data.isSpoiler === true
         const base = parsePath(normalized.fileName).name || 'image'
 
+        // photo 档预检：超 10MB / 极端比例时 TG 必拒，别再白传一次整图，直接进 document 档。
+        const photoSkipReason = describePhotoBudgetSkip(normalized.data)
+        if (photoSkipReason)
+          this.logger.warn(`[Forward] 跳过 photo 档，直接按 document 发送：${photoSkipReason}（QQ msg ${qqMsgId || ''}）`)
+
         // ① 动图：GIF / 动图 webp → MP4，再按 mtcute 的 video + isAnimated 发（= Telegram 的 animation）
         const buildAnimationMedia = async () => {
-          const anim = await this.toAnimationMedia(normalized)
+          const anim = await this.toAnimationMedia(normalized, content)
           return {
             type: 'video',
             isAnimated: true,
@@ -1074,7 +1239,8 @@ export class TelegramSender {
         }
         if (animated)
           chain.push({ label: 'animation', build: buildAnimationMedia })
-        chain.push({ label: 'photo', build: buildPhotoMedia })
+        if (!photoSkipReason)
+          chain.push({ label: 'photo', build: buildPhotoMedia })
         chain.push({ label: 'document', build: buildDocumentMedia })
         if (spoiler)
           this.logger.debug(`[Forward] sending spoiler media to TG for QQ msg ${qqMsgId || ''}`)

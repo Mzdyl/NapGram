@@ -29,8 +29,10 @@ mock.module('@napgram/runtime-kit', () => ({ runtimeFileIO: fileIOMocks }))
 
 const {
   createMediaCache,
+  createMediaBytesCache,
   mediaCacheKey,
   publishMediaBytes,
+  qqMediaCacheKey,
   tgMediaCacheKey,
   tgMediaStableId,
 } = await import('../index.js')
@@ -315,5 +317,92 @@ describe('publishMediaBytes 的缓存键（TG 临时文件 URL 的收敛点）',
     expect(await publishMediaBytes('/x/y.mp4', { dataDir: '/data', fileIO, cacheKey: 'tg-video-1' })).toBe('/x/y.mp4')
     expect(await publishMediaBytes(undefined, { dataDir: '/data', fileIO, cacheKey: 'tg-video-1' })).toBeUndefined()
     expect(fileIO.writes).toEqual([])
+  })
+})
+
+describe('qqMediaCacheKey（QQ 侧稳定键：文件名 / 路径 / URL）', () => {
+  it('NapCat 的文件名与本地路径都取 basename（md5/uuid 本身就是身份）', () => {
+    expect(qqMediaCacheKey('qq-sticker', 'ABCDEF012345.png')).toBe('qq-sticker-ABCDEF012345.png')
+    expect(qqMediaCacheKey('qq-sticker', '/app/.config/QQ/NapCat/temp/ABCDEF012345.gif')).toBe('qq-sticker-ABCDEF012345.gif')
+    expect(qqMediaCacheKey('qq-gif', '  https://x/y.gif?term=2  ')).toBe('qq-gif-x_y.gif')
+  })
+
+  it('gchat 图片 URL 不能取 basename（所有图都是 `/0`）—— 用 pathname 里的内容哈希', () => {
+    const a = qqMediaCacheKey('qq-sticker', 'https://gchat.qpic.cn/gchatpic_new/0/0-0-AAAA1111/0?term=2')
+    const b = qqMediaCacheKey('qq-sticker', 'https://gchat.qpic.cn/gchatpic_new/0/0-0-BBBB2222/0?term=2')
+
+    expect(a).toBe('qq-sticker-gchat.qpic.cn_gchatpic_new_0_0-0-AAAA1111_0')
+    expect(a).not.toBe(b)
+    // 同一个 URL 反复取键必须一致（这是缓存能命中的前提）
+    expect(qqMediaCacheKey('qq-sticker', 'https://gchat.qpic.cn/gchatpic_new/0/0-0-AAAA1111/0?term=2')).toBe(a)
+  })
+
+  it('下载链路 URL 的身份是 fileid：rkey / 其它访问参数不参与', () => {
+    const first = qqMediaCacheKey('qq-gif', 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=FILEID1&spec=0&rkey=111')
+    const second = qqMediaCacheKey('qq-gif', 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=FILEID1&spec=0&rkey=222')
+
+    expect(first).toBe('qq-gif-multimedia.nt.qq.com.cn_download_FILEID1')
+    expect(second).toBe(first)
+    expect(qqMediaCacheKey('qq-gif', 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=FILEID2&rkey=111'))
+      .not.toBe(first)
+  })
+
+  it('超长身份截断后仍带尾巴哈希（不会因为截断撞键）', () => {
+    const base = 'https://cdn.example.com/'
+    const a = qqMediaCacheKey('qq-gif', `${base}${'a'.repeat(200)}1`)
+    const b = qqMediaCacheKey('qq-gif', `${base}${'a'.repeat(200)}2`)
+
+    expect(a).not.toBe(b)
+    expect(a!.length).toBeLessThanOrEqual('qq-gif-'.length + 120)
+  })
+
+  it('拿不到稳定 id 就不缓存（不抛错）', () => {
+    expect(qqMediaCacheKey('qq-gif', '')).toBeUndefined()
+    expect(qqMediaCacheKey('qq-gif', '   ')).toBeUndefined()
+    expect(qqMediaCacheKey('qq-gif', new Uint8Array([1, 2, 3]))).toBeUndefined()
+    expect(qqMediaCacheKey('qq-gif', null)).toBeUndefined()
+    // mtcute 对象走 fileId 规则（TG→QQ 方向）
+    expect(qqMediaCacheKey('qq-gif', { fileId: 42 })).toBe('qq-gif-42')
+  })
+})
+
+describe('createMediaBytesCache（字节级：命中即不再编码）', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+  })
+
+  it('第一次 put 落盘，之后 get 直接拿到字节且不再调 producer', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaBytesCache({ dir: '/cache', fileIO, logger })
+    const webp = new Uint8Array([1, 2, 3, 4])
+
+    expect(await cache.get('qq-sticker-a', '.webp')).toBeUndefined()
+    expect(await cache.put('qq-sticker-a', '.webp', webp)).toBe(true)
+    expect(fileIO.files.has('/cache/qq-sticker-a.webp')).toBe(true)
+
+    const hit = await cache.get('qq-sticker-a', '.webp')
+    expect(Array.from(hit!)).toEqual([1, 2, 3, 4])
+    // 只写了一次：先 staging（`.part-*`），再 rename 成正式名
+    expect(fileIO.writes.length).toBe(1)
+    expect(fileIO.writes[0].startsWith('/cache/qq-sticker-a.webp.part-')).toBe(true)
+  })
+
+  it('空文件当未命中（写一半的痕迹不是可用缓存）', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaBytesCache({ dir: '/cache', fileIO, logger })
+    fileIO.files.set('/cache/qq-sticker-empty.webp', new Uint8Array())
+
+    expect(await cache.get('qq-sticker-empty', '.webp')).toBeUndefined()
+  })
+
+  it('读失败不抛错（缓存永远不是失败点）', async () => {
+    const fileIO = memoryFileIO()
+    const cache = createMediaBytesCache({
+      dir: '/cache',
+      fileIO: { ...fileIO, readBytes: async () => { throw new Error('EIO') } },
+      logger,
+    })
+
+    expect(await cache.get('qq-sticker-x', '.webp')).toBeUndefined()
   })
 })

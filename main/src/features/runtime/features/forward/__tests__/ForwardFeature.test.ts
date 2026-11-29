@@ -132,6 +132,8 @@ mock.module('../../commands/utils/ForwardPairChatType.js', () => ({
   findPairByQQWithChatType: mock().mockResolvedValue(undefined),
   // PairLifecycleService（被 ForwardFeature 装上）会导入这个失效钩子，mock 必须镜像真实导出
   invalidateForwardPairByQQCache: mock(),
+  // ForwardFeature 现在会在 `chat_migrate_to` 服务消息上调用它（超级群迁移自愈）
+  applyTgChatMigration: mock().mockResolvedValue({ updated: [], failed: [] }),
 }))
 
 mock.module('../handlers/MediaGroupHandler.js', () => ({
@@ -185,6 +187,13 @@ mock.module('../handlers/TelegramMessageHandler.js', () => ({
         return 'failed'
       }
     }
+  },
+  // 迁移识别：mock 必须镜像真实导出（ForwardFeature 在 service message 分支上用它）。
+  // 这里保留真实判定逻辑（识别 `chat_migrate_to`），迁移分支才测得到。
+  extractChatMigration: (msg: any) => {
+    if (!msg || msg.isService !== true || msg.action?.type !== 'chat_migrate_to')
+      return undefined
+    return { fromChatId: BigInt(msg.chat.id), toChatId: BigInt(msg.action.id) }
   },
 }))
 
@@ -387,6 +396,7 @@ let schema: any
 let hasConfiguredWorkMode: any
 let findPairByQQWithChatType: any
 let findPairByTGWithChatType: any
+let applyTgChatMigration: any
 let ForwardFeature: any
 let MessageUtils: any
 let PAIR_INACTIVE_FLAG: number
@@ -396,7 +406,7 @@ let clearPairInactive: (pair: any) => Promise<boolean>
 beforeAll(async () => {
   ({ db, eq, schema } = await import('@napgram/db-kit'));
   ({ hasConfiguredWorkMode } = await import('../../../work-mode-gate.js'));
-  ({ findPairByQQWithChatType, findPairByTGWithChatType } = await import('../../commands/utils/ForwardPairChatType.js'));
+  ({ applyTgChatMigration, findPairByQQWithChatType, findPairByTGWithChatType } = await import('../../commands/utils/ForwardPairChatType.js'));
   ({ ForwardFeature } = await import('../ForwardFeature.js'));
   ({ MessageUtils } = await import('../utils/MessageUtils.js'));
   ({ PAIR_INACTIVE_FLAG, isPairInactive, clearPairInactive } = await import('../services/PairLifecycleService.js'));
@@ -408,6 +418,7 @@ describe('forwardFeature', () => {
     hasConfiguredWorkMode.mockReturnValue(true)
     findPairByTGWithChatType.mockResolvedValue(undefined)
     findPairByQQWithChatType.mockResolvedValue(undefined)
+    applyTgChatMigration.mockResolvedValue({ updated: [], failed: [] })
     MessageUtils.isAdmin.mockReturnValue(true)
     MessageUtils.replyTG.mockResolvedValue(undefined)
     MessageUtils.populateAtDisplayNames.mockResolvedValue(undefined)
@@ -1286,6 +1297,49 @@ describe('forwardFeature', () => {
       })
     })
 
+    it('uses the QQ-supplied action word instead of a hard-coded 戳了戳', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { qqClient } = buildFeature()
+      qqClient.emit('poke', '20002', '10001', '10002', { subType: 'poke', action: '拍了拍' })
+      await waitFor(() => {
+        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
+          expect.anything(),
+          BigInt('-100400'),
+          expect.stringContaining('拍了拍'),
+          undefined,
+        )
+      })
+      const sent = (MessageUtils.replyTG as any).mock.calls.at(-1)[2] as string
+      expect(sent).not.toContain('戳了戳')
+    })
+
+    it('falls back to the raw action text when the word is unknown', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { qqClient } = buildFeature()
+      qqClient.emit('poke', '20002', '10001', '10002', { action: '咚咚咚' })
+      await waitFor(() => {
+        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
+          expect.anything(),
+          BigInt('-100400'),
+          expect.stringContaining('咚咚咚'),
+          undefined,
+        )
+      })
+    })
+
+    it('maps 抱了抱 / 摸了摸头 and defaults to 戳了戳 without any meta', () => {
+      const { feature } = buildFeature()
+      const word = (meta?: any) => (feature as any).resolvePokeActionWord(meta)
+
+      expect(word({ action: '抱了抱' })).toBe('抱了抱')
+      expect(word({ action: '摸了摸头' })).toBe('摸了摸头')
+      expect(word({ subType: 'poked' })).toBe('戳了戳')
+      expect(word(undefined)).toBe('戳了戳')
+      expect(word({ action: '' })).toBe('戳了戳')
+    })
+
     it('shows self-poke text when operator equals target', async () => {
       const pair = createPair()
       findPairByQQWithChatType.mockResolvedValue(pair)
@@ -2100,6 +2154,54 @@ describe('forwardFeature', () => {
       expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('Ignored TG service message'))
       // 也不能触发「未绑定 QQ 群」提示（否则改个群名就在 TG 里刷一条）
       expect(tgBot.getChat).not.toHaveBeenCalled()
+    })
+
+    it('TG 群升级成超级群：自动把配对改指新群，且不往 QQ 发任何东西', async () => {
+      const { tgBot, qqClient } = buildFeature()
+      const handler = getTgHandler(tgBot)
+      applyTgChatMigration.mockResolvedValue({
+        updated: [{ pairId: 3, instanceId: 1, qqRoomId: '20002', oldChatId: '-123456', newChatId: '-1001234567890' }],
+        failed: [],
+      })
+
+      // 老群里的 `chat_migrate_to`：chat.id 还是旧群，action.id 指向新超级群
+      await handler(createTgMessage({
+        isService: true,
+        text: undefined,
+        chat: { id: -123456 },
+        action: { type: 'chat_migrate_to', id: -1001234567890 },
+        sender: { id: 7, displayName: 'YG' },
+      }))
+
+      expect(applyTgChatMigration).toHaveBeenCalledWith(expect.anything(), -123456n, -1001234567890n)
+      expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('已迁移到超级群'))
+      // 服务消息本身没有正文：一条 QQ 消息都不该发出，也不该进普通转发链路
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
+      expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+    })
+
+    it('迁移后自动更新失败：warn 一次，并回一条「请 /addgroup 重绑」的提示', async () => {
+      const { tgBot, qqClient } = buildFeature()
+      const handler = getTgHandler(tgBot)
+      applyTgChatMigration.mockResolvedValue({
+        updated: [],
+        failed: [{ pairId: 3, error: '该 TG 会话已被实例 #9 绑定' }],
+      })
+
+      await handler(createTgMessage({
+        isService: true,
+        text: undefined,
+        chat: { id: -123456 },
+        action: { type: 'chat_migrate_to', id: -1001234567890 },
+        sender: { id: 7, displayName: 'YG' },
+      }))
+
+      // 回执发到**新群**（旧群马上就要变成只读的历史），并点明人工怎么救。
+      // 这个 tgBot 替身没有 sendMessage，出口会退回 `getChat(id).sendMessage()`。
+      expect(tgBot.getChat).toHaveBeenCalledWith(-1001234567890)
+      const chat = await tgBot.getChat.mock.results[0].value
+      expect(String(chat.sendMessage.mock.calls[0][0])).toContain('/addgroup')
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
     })
 
     it('edited /rm with no QQ mapping only deletes the command message', async () => {

@@ -2,7 +2,10 @@ import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
 import { bunEnv } from '../../../../../shared/utils/runtime.js'
 import { db, sql } from '../../../capabilities/db.js'
 import { getLogger } from '../../../capabilities/logging.js'
-import { renderContent } from '../utils/render.js'
+import { buildReplyPreviewFromMessage, lookupReplyPreview, rememberReplyPreview, renderContent, summarizeReplyText } from '../utils/render.js'
+
+/** 取被引用消息的超时：引用预览是锦上添花，绝不拖住转发本身 */
+const REPLY_PREVIEW_TIMEOUT_MS = 3000
 
 type QqChatType = 'private' | 'group' | 'channel'
 
@@ -237,27 +240,121 @@ export class ForwardMapper {
       return undefined
     }
 
-    if (!Number.isNaN(numericId)) {
-      const senderId = BigInt(numericId)
-      this.logger.debug(`Finding TG Msg ID by sender: instanceId=${instanceId}, qqRoomId=${qqRoomId}, sender=${senderId}`)
-      const bySender = (await this.executeRows<{ tgMsgId: string | number | bigint }>(sql`
-        SELECT "tgMsgId"
+    // 没命中 seq = 被引用的那条消息不在我们的映射里（订阅前的旧消息、或对方自己删了）。
+    // 以前这里拿 `msgId` 当 `qqSenderId` 再查一次 —— 纯幻觉代码，永不命中，等于没有兜底。
+    // 现在改成**真的有用**的事：把被引用消息的「昵称 + 摘要」取回来喂给 render 的引用预览，
+    // 让正文至少长得像 `(回复 张三：你好…)` 而不是一个内部 message_id。
+    await this.resolveReplyPreview(instanceId, qqRoomId, qqMsgId, qqChatType)
+
+    this.logger.debug('TG Msg ID not found for reply')
+    return undefined
+  }
+
+  /**
+   * 取回「被引用的那条消息」，缓存成 `(回复 昵称：摘要…)` 需要的预览。
+   *
+   * 两条路，先便宜后贵：
+   *  ① 我们自己落过库：`Message.nick` + `Message.brief` 就是「昵称 + 前 50 字」，零 RPC；
+   *  ② 库里没有：走 QQ 客户端的 `get_msg`（Q2TG `NapCatClient/client.ts:105-112` 同款做法）。
+   * 取不到（超时 / 被撤 / 客户端不在）就缓存 `null`，正文降级成 `(回复了一条消息)`。
+   *
+   * 缓存按 message_id 命中，同一条被引用消息在整个进程里只取一次 —— 一条消息被回复 N 次时
+   * 也只有第一次真的打 RPC。
+   */
+  async resolveReplyPreview(
+    instanceId: number,
+    qqRoomId: bigint,
+    qqMsgId: string,
+    qqChatType: QqChatType = 'group',
+  ): Promise<void> {
+    const messageId = String(qqMsgId ?? '').trim()
+    const numericId = Number(messageId)
+    if (!messageId || Number.isNaN(numericId))
+      return
+
+    // undefined = 没查过；null = 查过但没有 —— 两种都不该再打一次 RPC
+    if (lookupReplyPreview(messageId) !== undefined)
+      return
+
+    if (this.shouldSkipPersistence()) {
+      return
+    }
+
+    try {
+      const row = (await this.executeRows<{ nick?: string | null, brief?: string | null }>(sql`
+        SELECT "nick", "brief"
         FROM "Message"
         WHERE "instanceId" = ${instanceId}
           AND "qqChatType" = ${qqChatType}
           AND "qqRoomId" = ${qqRoomId}
-          AND "qqSenderId" = ${senderId}
-        ORDER BY "time" DESC
+          AND "seq" = ${numericId}
         LIMIT 1
       `))[0]
-      if (bySender) {
-        this.logger.debug(`Found TG Msg ID by sender: ${bySender.tgMsgId}`)
-        return BigInt(bySender.tgMsgId)
+
+      const localName = typeof row?.nick === 'string' ? row.nick.trim() : ''
+      const localText = summarizeReplyText(row?.brief)
+      if (localName || localText) {
+        rememberReplyPreview(messageId, { name: localName, text: localText })
+        this.logger.debug(`Reply preview resolved from db: ${messageId}`)
+        return
       }
     }
+    catch (e) {
+      this.logger.warn(e, 'Failed to read reply preview from db:')
+    }
 
-    this.logger.debug('TG Msg ID not found for reply')
-    return undefined
+    const client = await this.resolveQqClient(instanceId)
+    if (!client) {
+      rememberReplyPreview(messageId, null)
+      return
+    }
+
+    try {
+      const referenced = await this.withTimeout(client.getMessage(messageId), REPLY_PREVIEW_TIMEOUT_MS)
+      rememberReplyPreview(messageId, buildReplyPreviewFromMessage(referenced))
+      this.logger.debug(`Reply preview resolved from get_msg: ${messageId}`)
+    }
+    catch (e) {
+      rememberReplyPreview(messageId, null)
+      this.logger.warn(e, `Failed to fetch referenced message ${messageId} for reply preview:`)
+    }
+  }
+
+  /**
+   * 从实例注册表拿 QQ 客户端（只为了 `get_msg`）。
+   *
+   * 不注入构造函数：`ForwardMapper` 被三个 handler 各自 `new` 出来，其中两个（TG→QQ 方向）
+   * 根本不需要这一步；按实例 id 惰性解析既不改构造签名，也不会在无实例的测试里炸。
+   */
+  private async resolveQqClient(instanceId: number): Promise<{ getMessage: (id: string) => Promise<any> } | undefined> {
+    try {
+      const { instanceRegistry } = await import('../../../instance-registry.js')
+      const instance = instanceRegistry.getById(instanceId) as any
+      const client = instance?.qqClient
+      if (!client || typeof client.getMessage !== 'function')
+        return undefined
+      return client
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  /** 取引用是**锦上添花**：超时就当取不到，绝不拖住这条消息的转发 */
+  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs)
+        }),
+      ])
+    }
+    finally {
+      if (timer)
+        clearTimeout(timer)
+    }
   }
 
   async findQqSource(instanceId: number, tgChatId: bigint, tgMsgId: bigint) {

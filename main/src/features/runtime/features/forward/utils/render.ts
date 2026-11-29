@@ -342,6 +342,129 @@ export function materializeSelfAtMention(
 }
 
 /**
+ * 「被回复的那条消息」的预览：**发送者昵称 + 前 N 字正文**。
+ *
+ * 背景（审计 cmp-message-semantics）：QQ 的 reply 段只带一个内部 `message_id`，以前正文里直接
+ * 印成 `(回复 728491635)` —— 用户看不懂的数字 id。Q2TG 的做法（`NapCatClient/client.ts:105-112`）
+ * 是收到 reply 段就用 `get_msg` 把被引用消息取回来，拿昵称 + 摘要。这里把「取」和「渲染」拆开：
+ * 取是异步的（`MessageMapper.resolveReplyPreview`），渲染是同步纯函数，中间用这张进程内缓存接上。
+ *
+ * 缓存 key 是 QQ 的 `message_id`（全局唯一，不是按会话自增的 seq），value 为 `null` 表示
+ * **取过了但没取到** —— 同样要缓存，否则一条取不回来的引用会被这次转发里每个渲染点重复请求。
+ */
+export interface ReplyPreview {
+  /** 发送者昵称（群名片优先） */
+  name: string
+  /** 正文摘要，已按 {@link REPLY_PREVIEW_TEXT_LIMIT} 截断 */
+  text: string
+}
+
+/** 引用摘要的字符上限：够认出「在回哪句」，又不至于把整条消息再贴一遍 */
+export const REPLY_PREVIEW_TEXT_LIMIT = 20
+const REPLY_PREVIEW_CACHE_LIMIT = 500
+
+const replyPreviewCache = new Map<string, ReplyPreview | null>()
+
+/** 测试用：清空引用预览缓存 */
+export function clearReplyPreviewCache(): void {
+  replyPreviewCache.clear()
+}
+
+function replyPreviewKey(messageId: unknown): string {
+  return String(messageId ?? '').trim()
+}
+
+/**
+ * 记一条引用预览。传 `null` = 「这条取不到」，同样会挡住后续重复请求。
+ */
+export function rememberReplyPreview(messageId: unknown, preview: ReplyPreview | null): void {
+  const key = replyPreviewKey(messageId)
+  if (!key)
+    return
+  // Map 保持插入顺序：超限就丢最早的那条，够用且无需 setInterval
+  if (replyPreviewCache.size >= REPLY_PREVIEW_CACHE_LIMIT && !replyPreviewCache.has(key)) {
+    const oldest = replyPreviewCache.keys().next()
+    if (!oldest.done)
+      replyPreviewCache.delete(oldest.value)
+  }
+  replyPreviewCache.set(key, preview)
+}
+
+/** 查引用预览：`undefined` = 没查过，`null` = 查过但没有 */
+export function lookupReplyPreview(messageId: unknown): ReplyPreview | null | undefined {
+  const key = replyPreviewKey(messageId)
+  if (!key)
+    return undefined
+  return replyPreviewCache.get(key)
+}
+
+/**
+ * 摘要化：换行 / 连续空白压成一个空格，按**码点**截断到 N 字（emoji 不会被拦腰切断）。
+ */
+export function summarizeReplyText(raw: unknown, limit: number = REPLY_PREVIEW_TEXT_LIMIT): string {
+  const text = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : ''
+  if (!text)
+    return ''
+  const chars = Array.from(text)
+  return chars.length > limit ? chars.slice(0, limit).join('') : text
+}
+
+/**
+ * 把一条取回来的消息（`get_msg` 的结果 / UnifiedMessage）压成引用预览。
+ * 只要昵称和正文，reply / forward 段跳过 —— reply 段会再触发一次预览渲染，没意义还可能套娃。
+ */
+export function buildReplyPreviewFromMessage(message: any): ReplyPreview | null {
+  if (!message || typeof message !== 'object')
+    return null
+
+  const rawSender = message.metadata?.raw?.sender ?? {}
+  const name = String(message.sender?.name ?? '').trim()
+    || String(rawSender.card ?? '').trim()
+    || String(rawSender.nickname ?? '').trim()
+    || String(rawSender.name ?? '').trim()
+
+  const parts: string[] = []
+  for (const segment of (Array.isArray(message.content) ? message.content : [])) {
+    if (!segment || segment.type === 'reply' || segment.type === 'forward')
+      continue
+    const piece = renderContent(segment as MessageContent).trim()
+    if (piece)
+      parts.push(piece)
+    if (parts.join(' ').length > REPLY_PREVIEW_TEXT_LIMIT + 10)
+      break
+  }
+
+  const text = summarizeReplyText(parts.join(' '))
+  if (!name && !text)
+    return null
+  return { name, text }
+}
+
+/**
+ * 引用回复的正文文案 —— **绝不出现数字 id**：
+ * - 有昵称 + 内容：`(回复 张三：你好…)`
+ * - 只有昵称：`(回复 张三 的消息)`
+ * - 只有内容：`(回复：你好…)`
+ * - 都没有（`get_msg` 失败 / 库里也没记录）：`(回复了一条消息)`
+ */
+export function renderReplyPreview(data: { messageId?: unknown, senderName?: string, text?: string } | undefined | null): string {
+  const inlineName = String(data?.senderName ?? '').trim()
+  const inlineText = summarizeReplyText(data?.text)
+  const cached = lookupReplyPreview(data?.messageId)
+
+  const name = inlineName || cached?.name || ''
+  const text = inlineText || cached?.text || ''
+
+  if (name && text)
+    return `(回复 ${name}：${text}…)`
+  if (name)
+    return `(回复 ${name} 的消息)`
+  if (text)
+    return `(回复：${text}…)`
+  return '(回复了一条消息)'
+}
+
+/**
  * 「@全体成员」判定：NapCat 的 at 段 `qq` 是 `all`（部分实现 `-1`），转换后统一落成
  * `userId: 'all'` + `isAll: true`。插件手搓的段可能只有裸 `userId`，这里一并认。
  */
@@ -384,7 +507,9 @@ export function renderContent(content: MessageContent): string {
     case 'face':
       return renderQQFace(content.data)
     case 'reply':
-      return `(回复 ${content.data.messageId}${content.data.text ? `:${content.data.text}` : ''})`
+      // 被引用消息由 MessageMapper.resolveReplyPreview 预取进缓存；取不到也只会是
+      // 「(回复了一条消息)」，**不印 QQ 内部 message_id**
+      return renderReplyPreview(content.data)
     case 'forward': {
       // 正文可能没取到（ResID 拉取失败/超时）——那时说「有 0 条」纯属添乱，给个中性占位
       const count = content.data.messages?.length ?? 0

@@ -18,10 +18,10 @@ import { performanceMonitor } from '../../capabilities/observability.js'
 import { hasQ2tgSkipMarker } from '../../utils/QqLoopbackMarker.js'
 import { hasConfiguredWorkMode } from '../../work-mode-gate.js'
 import { ThreadIdExtractor } from '../commands/services/ThreadIdExtractor.js'
-import { findPairByQQWithChatType, findPairByTGWithChatType } from '../commands/utils/ForwardPairChatType.js'
+import { applyTgChatMigration, findPairByQQWithChatType, findPairByTGWithChatType } from '../commands/utils/ForwardPairChatType.js'
 import { MediaGroupHandler } from './handlers/MediaGroupHandler.js'
-import type { ForwardFailureNotice } from './handlers/TelegramMessageHandler.js'
-import { classifySendFailure, createTgFailureNotice, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
+import type { ForwardFailureNotice, TgChatMigration } from './handlers/TelegramMessageHandler.js'
+import { classifySendFailure, createTgFailureNotice, extractChatMigration, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
 import { ForwardMediaPreparer } from './senders/MediaPreparer.js'
 import { TelegramSender, withFloodWaitRetry } from './senders/TelegramSender.js'
 import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
@@ -38,6 +38,30 @@ import { MessageUtils } from './utils/MessageUtils.js'
 const logger = getLogger('ForwardFeature')
 const DEFAULT_TG_SEND_INTERVAL_MS = 350
 const FLOOD_WAIT_BUFFER_MS = 2000
+
+/**
+ * 戳一戳动作词表（审计 cmp-message-semantics #4）：QQ 的 `raw_info` 会给出真实动作，
+ * 以前一律写死「戳了戳」，自定义的「拍了拍 / 抱了抱 / 摸了摸头」全丢。
+ * 顺序有讲究：先具体后泛化（`摸头` 必须排在 `摸` 前面）。
+ */
+const POKE_ACTION_WORDS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/戳/i, '戳了戳'],
+  [/拍/i, '拍了拍'],
+  [/摸头/i, '摸了摸头'],
+  [/摸/i, '摸了摸'],
+  [/抱/i, '抱了抱'],
+  [/亲/i, '亲了亲'],
+  [/踩/i, '踩了踩'],
+  [/锤/i, '锤了锤'],
+  [/敲/i, '敲了敲'],
+  [/摇/i, '摇了摇'],
+  [/踢/i, '踢了踢'],
+  [/捏/i, '捏了捏'],
+  [/举/i, '举了举'],
+  [/扔|丢/i, '扔了扔'],
+  [/揉/i, '揉了揉'],
+  [/蹭/i, '蹭了蹭'],
+]
 
 /** 找不到配对时回给发送者的提示（TG 侧，一句就够；/bind 要管理员，所以写明）。 */
 const NO_PAIR_HINT_TEXT = '❌ 该会话未绑定 QQ 群，这条消息没有转发出去（管理员可用 /bind 绑定）'
@@ -192,6 +216,44 @@ export class ForwardFeature {
     }
   }
 
+  /**
+   * TG 群升级成超级群的自愈。
+   *
+   * 老群里的 `chat_migrate_to` 一到，配对里存的 `tgChatId` 就已经是废值：
+   * `findByTG` 整键 miss → 之后每条消息都被当成「没有配对」丢掉，**一条日志都不响**。
+   * 所以这里把配对改指新群（apiKey / flags / 昵称模式全部保留，见 `applyTgChatMigration`），
+   * 失败才回一条提示让用户 `/addgroup` —— 静默断联是最坏的结果，宁可贵一条消息。
+   */
+  private async handleTgChatMigration(migration: TgChatMigration): Promise<void> {
+    const { fromChatId, toChatId } = migration
+    try {
+      const outcome = await applyTgChatMigration(this.forwardMap, fromChatId, toChatId)
+      for (const item of outcome.updated)
+        logger.info(`[Forward] TG 群已迁移到超级群，pair ${item.pairId} 自动更新 ${item.oldChatId} → ${item.newChatId}`)
+      if (outcome.updated.length === 0 && outcome.failed.length === 0) {
+        logger.debug(`[Forward] TG 群 ${fromChatId} → ${toChatId} 迁移：没有配对指向旧群，无需更新`)
+        return
+      }
+      if (outcome.failed.length > 0) {
+        await this.failureNotice({
+          direction: 'tg2qq',
+          text: `⚠️ TG 群已升级为超级群（${toChatId}），但配对自动更新失败：${outcome.failed.map(f => f.error).join('；')}。请在**新群**里发送 /addgroup 重新绑定。`,
+          chatId: toChatId,
+          throttleKey: `migrate-failed:${toChatId}`,
+        })
+      }
+    }
+    catch (e) {
+      logger.warn({ error: e, fromChatId: String(fromChatId), toChatId: String(toChatId) }, '[Forward] TG 群迁移后更新配对失败')
+      await this.failureNotice({
+        direction: 'tg2qq',
+        text: `⚠️ TG 群已升级为超级群（${toChatId}），但配对自动更新失败。请在新群里发送 /addgroup 重新绑定。`,
+        chatId: toChatId,
+        throttleKey: `migrate-failed:${toChatId}`,
+      })
+    }
+  }
+
   private async processTelegramMessage(tgMsg: Message, isEdit: boolean) {
     if (!hasConfiguredWorkMode(this.instance)) {
       // 以前这里是裸 return：工作模式还没配好（冷启动 / 迁移中）时，TG 用户发了消息
@@ -213,6 +275,13 @@ export class ForwardFeature {
     // @mtcute/core highlevel/types/messages/message.js:70）；`!text && !media` 这种启发式
     // 会把「空 caption 的纯图片」一起误杀，所以不用。
     if ((tgMsg as any)?.isService === true) {
+      // 唯一必须处理的服务消息：群升级成超级群（`action.type === 'chat_migrate_to'`）。
+      // 它本身没有正文、不该转发，但 `chat.id` 在这之后会变 —— 不接就静默断联。
+      const migration = extractChatMigration(tgMsg as any)
+      if (migration) {
+        await this.handleTgChatMigration(migration)
+        return
+      }
       logger.debug(`[Forward][TG->QQ] Ignored TG service message: ${tgMsg.id} (chat ${(tgMsg as any)?.chat?.id})`)
       return
     }
@@ -1561,7 +1630,27 @@ export class ForwardFeature {
     return !!senderId && !!selfId && senderId === selfId
   }
 
-  private handlePokeEvent = async (groupId: string, operatorId: string, targetId: string) => {
+  /**
+   * QQ 自定义戳一戳的动作词表：先认动作原文（`raw_info` 里的「拍了拍」），
+   * 认不出来**原样用它**（QQ 允许各种花式动作，统一写死「戳了戳」等于丢信息）。
+   * 彻底拿不到原文时才回退默认的「戳了戳」。
+   */
+  private resolvePokeActionWord(meta?: { subType?: string, action?: string }): string {
+    const raw = String(meta?.action ?? '').trim()
+    if (raw) {
+      const hit = POKE_ACTION_WORDS.find(([pattern]) => pattern.test(raw))
+      return hit ? hit[1] : raw
+    }
+    const subType = String(meta?.subType ?? '').trim()
+    if (subType) {
+      const hit = POKE_ACTION_WORDS.find(([pattern]) => pattern.test(subType))
+      if (hit)
+        return hit[1]
+    }
+    return '戳了戳'
+  }
+
+  private handlePokeEvent = async (groupId: string, operatorId: string, targetId: string, meta?: { subType?: string, action?: string }) => {
     try {
       if (!hasConfiguredWorkMode(this.instance))
         return
@@ -1591,7 +1680,7 @@ export class ForwardFeature {
           const targetInfo = await this.qqClient.getGroupMemberInfo(groupId, targetId)
           const opName = opInfo?.card || opInfo?.nickname || operatorId
           const targetName = targetInfo?.card || targetInfo?.nickname || targetId
-          msgText = `👉 ${opName} 戳了戳 ${targetName}`
+          msgText = `👉 ${opName} ${this.resolvePokeActionWord(meta)} ${targetName}`
         }
         catch {
           // ignore errors fetching names

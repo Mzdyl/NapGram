@@ -150,6 +150,139 @@ export interface HeaderImageRenderInput {
   unified: UnifiedMessage
   headerImage: QQHeaderImage
   instance?: Instance
+  /**
+   * 头部所属配对。只用于查「发消息这个人在群里是什么身份」（群主 / 管理员）——
+   * 有了 `tgChatId` 才能问 TG 要成员角色；缺省时不出头衔，其余行为不变。
+   */
+  pair?: any
+}
+
+/** 头衔缓存 1 小时（对齐 Q2TG 的 `memberRoleCache`，`memberRoleCache.ts:10-17`）。 */
+export const SENDER_TITLE_TTL_MS = 60 * 60 * 1000
+/**
+ * 取角色**失败**只压 60 秒。失败不缓存等于每条消息都打一次 `getChatMember`：
+ * bot 被踢 / 没权限时那是一次稳定的失败调用，按条重试只会换来 FLOOD_WAIT。
+ */
+export const SENDER_TITLE_FAILURE_TTL_MS = 60 * 1000
+/** 单次查询最多等 3 秒：取不到角色只是少一个头衔，绝不能拖住消息本身。 */
+export const SENDER_TITLE_TIMEOUT_MS = 3 * 1000
+const SENDER_TITLE_CACHE_LIMIT = 512
+
+/** 头衔缓存：键 `groupId:userId`，值里连「没有头衔」一起缓存（普通成员不该每条都回源）。 */
+const senderTitleCache = new Map<string, { title: string, expiresAt: number }>()
+
+/** 测试用：清空头衔缓存（它是模块级的，跨用例会互相污染）。 */
+export function clearSenderTitleCache(): void {
+  senderTitleCache.clear()
+}
+
+/**
+ * 头衔缓存键：`groupId:userId`。
+ *
+ * `groupId` 取 **TG 群 id**（`pair.tgChatId`），不是 QQ 群 id：头衔画的是
+ * 「发消息这个人在群里的身份」，而 TG→QQ 的发送者是 TG 账号，全仓没有
+ * TG user id → QQ 号的映射。拿 TG user id 去 `get_group_member_info` 查 QQ 群，
+ * 命中的是**另一个人的 QQ 群身份**（多数情况直接查无此人），所以角色只能问 TG。
+ */
+export function senderTitleCacheKey(groupId: string | number | bigint, userId: string | number | bigint): string {
+  return `${groupId}:${userId}`
+}
+
+/**
+ * 成员状态 → 头衔文案：`creator → 群主`、`admin → 管理员`、其余（普通成员）不显示。
+ * 自定义头衔（mtcute `ChatMember.title`，即 TG 的 rank）优先，与 Q2TG 的 `title = rank || 群主/管理员` 一致。
+ */
+export function mapMemberStatusToTitle(status: unknown, rank?: string | null): string | undefined {
+  const custom = String(rank ?? '').trim()
+  const value = String(status ?? '').trim().toLowerCase()
+  // mtcute 是 `admin`；Bot API / 别的客户端会写 `administrator`，两个都收。
+  if (value === 'creator' || value === 'owner')
+    return custom || '群主'
+  if (value === 'admin' || value === 'administrator')
+    return custom || '管理员'
+  return undefined
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+function putSenderTitle(key: string, title: string, ttlMs: number) {
+  if (senderTitleCache.size >= SENDER_TITLE_CACHE_LIMIT) {
+    const oldest = senderTitleCache.keys().next().value
+    if (oldest !== undefined)
+      senderTitleCache.delete(oldest)
+  }
+  senderTitleCache.set(key, { title, expiresAt: Date.now() + ttlMs })
+}
+
+/**
+ * 取发送者在群里的头衔（`群主` / `管理员`，普通成员返回 undefined）。
+ *
+ * 走 TG 侧 `chat.getMember()`（mtcute `getChatMember`）—— 与 Q2TG 的
+ * `pair.tg.getMember(sender)` 同源。任何失败（没有 TG 客户端 / bot 没权限 / 超时）
+ * 都只是「没有头衔」，**绝不抛出**：图头是锦上添花，不能让它挡住消息。
+ */
+export async function resolveSenderTitle(input: { unified: UnifiedMessage, pair?: any, instance?: Instance }): Promise<string | undefined> {
+  const { unified, pair, instance } = input
+  const tgChatId = String(pair?.tgChatId ?? '').trim()
+  const userId = String(unified?.sender?.id ?? '').trim()
+  if (!tgChatId || !userId)
+    return undefined
+
+  const key = senderTitleCacheKey(tgChatId, userId)
+  const cached = senderTitleCache.get(key)
+  if (cached && cached.expiresAt > Date.now())
+    return cached.title || undefined
+
+  const telegram = instance?.tgBot as any
+  if (!telegram || typeof telegram.getChat !== 'function') {
+    putSenderTitle(key, '', SENDER_TITLE_FAILURE_TTL_MS)
+    return undefined
+  }
+
+  let title: string | undefined
+  let ttl = SENDER_TITLE_TTL_MS
+  try {
+    // tgChatId 是 bigint 序列化来的字符串：能转 bigint 就转，别用 Number 丢精度。
+    const chatId = (() => {
+      try {
+        return BigInt(tgChatId)
+      }
+      catch {
+        return tgChatId
+      }
+    })()
+    const chat: any = await withTimeout(telegram.getChat(chatId), SENDER_TITLE_TIMEOUT_MS)
+    if (typeof chat?.getMember !== 'function')
+      throw new Error('chat 没有 getMember（TG 客户端不是 mtcute 包装）')
+    const memberId = Number(userId)
+    const member: any = await withTimeout(
+      chat.getMember(Number.isFinite(memberId) ? memberId : userId),
+      SENDER_TITLE_TIMEOUT_MS,
+    )
+    title = mapMemberStatusToTitle(member?.status, member?.title)
+  }
+  catch (e) {
+    ttl = SENDER_TITLE_FAILURE_TTL_MS
+    // debug 不是 warn：图头默认关闭，为一条查不到的角色刷 warn 会淹掉真正的问题。
+    logger.debug(`[Forward][TG->QQ] header title lookup failed (chat=${tgChatId} sender=${userId}): ${describeError(e)}`)
+  }
+
+  putSenderTitle(key, title ?? '', ttl)
+  return title
 }
 
 /**
@@ -183,7 +316,7 @@ export function stripEmojiForHeader(text: string): string {
  * （这里是「为什么线上还是文字头」的唯一入口，别降级成 debug）。
  */
 export async function renderHeaderImageSegment(input: HeaderImageRenderInput): Promise<SenderHeaderSegment | undefined> {
-  const { unified, headerImage, instance } = input
+  const { unified, headerImage, instance, pair } = input
   const sender = String(unified.sender?.id ?? '').trim() || '(空)'
   // 容器没有 emoji 字体：画之前先剔掉 emoji，否则 canvas 会把它画成豆腐块且不报错。
   // 剔完是空的（昵称只有 emoji）就没法画名字，直接退回文字头。
@@ -197,9 +330,13 @@ export async function renderHeaderImageSegment(input: HeaderImageRenderInput): P
   }
   let avatarReason: string | undefined
   try {
+    // 头衔（群主 / 管理员）：以前 `QQHeaderImageInput.title` 和绘制代码都在，但**从没传过值**，
+    // QQ 端看不出谁是管理员。这里补上唯一的数据来源；取不到就是没有头衔，不影响渲染。
+    const title = stripEmojiForHeader(await resolveSenderTitle({ unified, pair, instance }) ?? '')
     const png = await headerImage.render({
       name: drawnName,
       uin: String(unified.sender?.id ?? ''),
+      ...(title ? { title } : {}),
       avatarProvider: async () => {
         const avatar = await downloadSenderAvatar(unified, instance)
         if (!avatar.bytes)
@@ -275,7 +412,7 @@ export async function buildPairSenderHeader(input: PairSenderHeaderInput): Promi
     showHeader: getNicknameMode(pair)?.[1] === '1',
     actionText,
     renderHeaderImage: headerImage && shouldUseHeaderImage(pair, instance)
-      ? u => renderHeaderImageSegment({ unified: u, headerImage, instance })
+      ? u => renderHeaderImageSegment({ unified: u, headerImage, instance, pair })
       : undefined,
   })
 }

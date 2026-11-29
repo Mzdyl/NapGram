@@ -2,11 +2,9 @@ import type { AudioContent, ImageContent, VideoContent } from '@napgram/message-
 import type { IQQClient } from '@napgram/qq-client'
 import type { MediaFeatureHost } from '../../../shared/media/types.js'
 import type Telegram from '@napgram/telegram-client'
-import { Transformer } from '@napi-rs/image'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import { getLogger } from '../capabilities/logging.js'
 import {
-  detectMediaType,
   downloadMediaBytes,
   fetchNapCatFileById,
   resolveQqMedia,
@@ -20,13 +18,13 @@ const logger = getLogger('MediaFeature')
  * Phase 1（结构收敛）后的职责只剩三件：
  *   ① 把实例依赖（`qqClient` / `fileIO`）组装成底包要的形状；
  *   ② 把 `processImage|Video|Audio` 转给唯一入口 `resolveQqMedia`；
- *   ③ 保留历史公共方法签名（`downloadMedia` / `fetchFileById` / `compressImage` …），
+ *   ③ 保留历史公共方法签名（`downloadMedia` / `fetchFileById` / `getMediaSize` …），
  *      行为逐字不变 —— 旧调用点与测试都不用改。
  *
- * Phase 2 删掉了一个与 senders/base 重复的对外方法：`createTempFileFromUint8Array`
- * （底包 `writeTempBytes` 是同一实现的唯一入口，且全仓无调用方 —— 只删这一个，
- * `compressImage` / `getMediaSize` / `isMediaTooLarge` 在 senders 侧没有等价实现，
- * 删掉等于删能力，保留）。
+ * Phase 3 删掉了 `compressImage`（5MB/1920/q80）：全仓 0 处调用，只有测试在跑。
+ * TG 服务端已对 photo 做过重压缩（最长边 2560、体积上限 10MB），QQ→TG 方向再解码
+ * 重编码只会增加延迟；超 10MB 的图由 `TelegramSender` 的 photo 预检直接走 document。
+ * `getMediaSize` / `isMediaTooLarge` 是纯本地判断，保留。
  *
  * 取字节的实现已经全部搬到 `shared/media/**`（HTTP 直连 / 临时文件 / NapCat 取字节 /
  * 格式探测）。这里**不再**出现 `get_file` / `get_record` / `fetch(` / 超时预算，
@@ -123,76 +121,6 @@ export class MediaFeature {
    */
   isMediaTooLarge(buffer: Uint8Array, maxSize: number = 20 * 1024 * 1024): boolean {
     return buffer.length > maxSize
-  }
-
-  /**
-   * 压缩图片（如果需要）
-   */
-  async compressImage(buffer: Uint8Array, maxSize: number = 5 * 1024 * 1024): Promise<Uint8Array> {
-    try {
-      // 如果文件已经小于限制，直接返回
-      if (buffer.length <= maxSize) {
-        return buffer
-      }
-
-      logger.info(`Compressing image: ${buffer.length} bytes > ${maxSize} bytes`)
-
-      // 使用 file-type 检测类型
-      const type = await detectMediaType(buffer)
-      const mime = type?.mime || 'image/jpeg'
-
-      // Native Transformer supports the formats that can be compressed here.
-      if (!['image/jpeg', 'image/png', 'image/bmp', 'image/tiff', 'image/webp'].includes(mime)) {
-        logger.warn(`Unsupported/Unnecessary image format for compression: ${mime}`)
-        return buffer
-      }
-
-      const image = new Transformer(buffer)
-      const metadata = image.metadataSync()
-
-      // Limit the longest edge to 1920 while preserving the source ratio.
-      let width = metadata.width
-      let height = metadata.height
-      const MAX_DIMENSION = 1920
-      if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
-        if (width > height) {
-          height = Math.round(height * (MAX_DIMENSION / width))
-          width = MAX_DIMENSION
-        }
-        else {
-          width = Math.round(width * (MAX_DIMENSION / height))
-          height = MAX_DIMENSION
-        }
-        logger.info(`Resizing image to ${width}x${height}`)
-        image.resize(width, height)
-      }
-
-      const format: 'jpeg' | 'png' = mime === 'image/png' ? 'png' : 'jpeg'
-      let quality = 80
-      const encode = async () => format === 'jpeg' ? image.jpeg(quality) : image.png()
-      let compressedUint8Array = await encode()
-
-      // PNG has no lossy quality loop; JPEG quality is reduced until the target is met.
-      if (format === 'jpeg') {
-        while (compressedUint8Array.length > maxSize && quality > 20) {
-          quality -= 20
-          logger.debug(`Image still too large (${compressedUint8Array.length}), trying quality ${quality}`)
-          compressedUint8Array = await encode()
-        }
-      }
-
-      if (compressedUint8Array.length > maxSize) {
-        logger.warn(`Failed to compress image below ${maxSize} bytes even at quality ${quality}. Current: ${compressedUint8Array.length}`)
-      }
-
-      logger.info(`Compression result: ${buffer.length} -> ${compressedUint8Array.length} bytes (Quality: ${quality}, Format: ${format})`)
-      return compressedUint8Array
-    }
-    catch (error) {
-      logger.error('Image compression failed:', error)
-      // 压缩失败返回原图
-      return buffer
-    }
   }
 
   /**

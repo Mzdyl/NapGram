@@ -14,6 +14,8 @@ import { closeDatabasePool, createGracefulShutdown, SHUTDOWN_DRAIN_TIMEOUT_MS } 
 import type { ShutdownStep } from './shutdown'
 import { inFlightTracker } from './shared/utils/inFlight'
 import random from './shared/utils/random'
+import { joinPath } from './shared/utils/path.js'
+import { startTempSweeper } from './shared/media/tempSweeper.js'
 
 export function maskProxyUrl(rawUrl: string) {
   try {
@@ -112,11 +114,40 @@ export interface BootstrapOptions {
   startWeb?: boolean
 }
 
+/**
+ * 媒体临时目录（`research/reports/cmp-media-detail.md` #19）。
+ *
+ * 这几个目录里的文件名都带时间戳/随机串（`saveUint8ArrayToTemp` 的 `${type}-${Date.now()}-${random}`、
+ * `publishMediaBytes` 的 `<时间戳>-<随机><ext>`、media-kit 的 `temp-<uuid>`），写完就没人认领，
+ * 只能按 mtime 兜底回收；`CACHE_DIR` 里的 gif / 贴纸 png / 动图 mp4 也只有写入没有淘汰。
+ *
+ * NapCat 的两个目录是容器内路径：没挂载时 `readdir` 直接 ENOENT，sweeper 只记 debug 跳过。
+ */
+export function mediaTempSweepDirs(): string[] {
+  const dataTemp = env.DATA_DIR ? joinPath(env.DATA_DIR, 'temp') : undefined
+  return [
+    env.CACHE_DIR,
+    dataTemp,
+    '/app/.config/QQ/NapCat/temp',
+    '/app/.config/QQ/temp_napgram_share',
+  ].filter((dir): dir is string => typeof dir === 'string' && dir.length > 0)
+}
+
+/**
+ * 起一个按 mtime 的媒体临时文件清理器：**启动时先跑一次**，之后每小时一次
+ * （timer 已 `unref()`，不阻碍退出）。幂等：重复调用返回同一个 handle。
+ */
+export function startMediaTempSweeper(log: ReturnType<typeof getLogger>) {
+  return startTempSweeper({ dirs: mediaTempSweepDirs(), logger: log })
+}
+
 export async function initInfra(log: ReturnType<typeof getLogger>) {
   telemetry.init()
   telemetry.setExceptionFilter(error => !isTransientConnectionError(getTelemetryErrorMessage(error)))
   telemetry.event('app.boot', { stage: 'infrastructure' })
   startWindowedPerformanceLog(log)
+  // 临时文件只增不删会一直吃磁盘到容器写满：启动时收一次，之后每小时收一次
+  startMediaTempSweeper(log)
 
   globalThis.addEventListener('unhandledrejection', (event) => {
     const reason = (event as Event & { reason?: unknown }).reason

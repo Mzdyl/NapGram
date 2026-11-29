@@ -1,7 +1,7 @@
 import type { BunFileIO } from '@napgram/runtime-kit'
 import type { MediaLogger } from './types.js'
 import { runtimeFileIO } from '@napgram/runtime-kit'
-import { joinPath } from '../utils/path.js'
+import { basename, joinPath } from '../utils/path.js'
 
 /**
  * 媒体缓存 —— 两条流水线共用的**唯一一份**实现（键规则 + 命中判断 + in-flight 合并）。
@@ -87,6 +87,64 @@ export function tgMediaCacheKey(
     return undefined
   const id = tgMediaStableId(raw, logger, label)
   return id ? mediaCacheKey(kind, id) : undefined
+}
+
+/**
+ * **QQ 方向**的稳定键。
+ *
+ * QQ→TG 的源不是 mtcute 媒体对象，而是 NapCat 给的一串，形状有三种：
+ *   1. 纯文件名（表情包 / 本地缓存命中）：`elem.file` 就是 md5/uuid，本身就是内容身份 ——
+ *      直接 `basename`（Q2TG 的 `convert.webp(elem.file, …)` 就是这么取键的）；
+ *   2. 本地路径：`/app/.config/QQ/NapCat/temp/<name>` → 取 basename；
+ *   3. URL：**不能取 basename**。QQ 的图片 URL 长这样
+ *      `https://gchat.qpic.cn/gchatpic_new/0/0-0-<MD5>/0?term=2`
+ *      （basename 恒为 `0`，所有图片会撞到同一个键 → 发错图）或者
+ *      `https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=<id>&spec=0&rkey=<会过期>`
+ *      （身份在 query 的 `fileid`，`rkey` 每次都不一样）。所以 URL 的身份取
+ *      「host + pathname + fileid」，把 `term` / `rkey` 这类访问参数**摘掉**：
+ *      同一张图重复转发拿到同一个键，不同图不会撞键。
+ *
+ * 传进来的如果是 mtcute 对象（TG→QQ 方向），退回 `tgMediaCacheKey` 的 fileId 规则；
+ * 两边都拿不到稳定 id 就返回 undefined —— 调用方按「不缓存」处理，绝不让取键变成失败点。
+ */
+export function qqMediaCacheKey(
+  kind: string,
+  raw: unknown,
+  logger?: MediaLogger,
+  label?: string,
+): string | undefined {
+  if (typeof raw !== 'string')
+    return tgMediaCacheKey(kind, raw, logger, label)
+
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return undefined
+
+  if (!/^https?:\/\//i.test(trimmed)) {
+    const name = basename(trimmed.split(/[?#]/, 1)[0] ?? '')
+    return name ? mediaCacheKey(kind, name) : undefined
+  }
+
+  try {
+    const url = new URL(trimmed)
+    // `fileid` 是 QQ 下载链路的真实身份；`rkey` / `term` 是会过期或纯噪声的访问参数
+    const fileId = url.searchParams.get('fileid') ?? url.searchParams.get('file_id') ?? ''
+    const identity = `${url.host}${url.pathname}${fileId ? `_${fileId}` : ''}`
+    const stable = identity.length > MAX_ID_LENGTH ? `${identity.slice(0, MAX_ID_LENGTH - 10)}_${shortHash(identity)}` : identity
+    return mediaCacheKey(kind, stable)
+  }
+  catch (err) {
+    logger?.debug?.(err, `[media-cache] cannot parse url as a cache id, not caching: ${trimmed}`)
+    return undefined
+  }
+}
+
+/** 超长身份的尾巴哈希（djb2，稳定性够用：只用来避免截断撞键，不做安全用途）。 */
+function shortHash(value: string): string {
+  let hash = 5381
+  for (let i = 0; i < value.length; i++)
+    hash = ((hash * 33) ^ value.charCodeAt(i)) >>> 0
+  return hash.toString(36)
 }
 
 export interface MediaCache {
@@ -237,6 +295,57 @@ export function createMediaCache(options: MediaCacheOptions): MediaCache {
         // 无论成功、失败还是超时：这个键必须能被后续请求重新拿到（超时也不锁键）。
         inFlightWrites.delete(target)
       }
+    },
+  }
+}
+
+/**
+ * **字节级**缓存：与 `MediaCache` 同一个键规则、同一个目录、同一套 in-flight 合并，
+ * 区别只在于调用方要的是字节而不是路径。
+ *
+ * 为什么需要它：有些产物最终是「写进对端消息体」的字节（TG 原生贴纸的 webp、
+ * 动图转出来的 mp4），调用方拿到路径还得再读一遍；而 QQ→TG 这条链上真正贵的是
+ * **编码**（`toTelegramStickerWebp` 的 sharp 解码 + 最多 6 次 webp 重编码、
+ * `toTelegramAnimationMp4` 的 libx264），所以命中就该直接拿到字节、一次编码都不跑。
+ */
+export interface MediaBytesCache {
+  readonly dir: string
+  /** 命中就返回字节；不存在 / 读到空 / 读失败都当未命中（缓存永远不是失败点）。 */
+  get: (key: string, ext?: string) => Promise<Uint8Array | undefined>
+  /** 已经有字节时按键落盘（并发只写一路）。返回是否落盘成功。 */
+  put: (key: string, ext: string | undefined, bytes: Uint8Array) => Promise<boolean>
+}
+
+export function createMediaBytesCache(options: MediaCacheOptions): MediaBytesCache {
+  const cache = createMediaCache(options)
+  const fileIO: BunFileIO = options.fileIO ?? runtimeFileIO
+  const { logger } = options
+
+  /** 路径 → 字节。空文件当作未命中：那是一个写了一半的痕迹，不是可用的缓存。 */
+  const readBytesOf = async (target: string): Promise<Uint8Array | undefined> => {
+    try {
+      const bytes = new Uint8Array(await fileIO.readBytes(target))
+      return bytes.length > 0 ? bytes : undefined
+    }
+    catch (err) {
+      logger?.debug?.(err, `[media-cache] failed to read ${target}, treating as a miss`)
+      return undefined
+    }
+  }
+
+  return {
+    dir: cache.dir,
+
+    async get(key, ext) {
+      const target = await cache.lookup(key, ext)
+      if (!target)
+        return undefined
+      return await readBytesOf(target)
+    },
+
+    async put(key, ext, bytes) {
+      const target = await cache.store(key, ext, async () => bytes)
+      return Boolean(target)
     },
   }
 }

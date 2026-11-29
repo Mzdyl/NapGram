@@ -41,6 +41,74 @@ function imageExtFromMime(mime?: string): string {
   return MEDIA_EXT_BY_MIME[mime.toLowerCase()] || '.jpg'
 }
 
+/**
+ * 「决定不做」的下载闸门（对齐 Q2TG）。
+ *
+ * Q2TG 在 TG→QQ 方向对超限媒体**直接不下载**：视频 >200MB、文件 >50MB 只发占位，
+ * 而不是把整段拉下来再让 QQ 侧失败。体积来自 `converter.fromTelegram` 写进
+ * `content.data.size` 的 `fileSize`（视频 / 文件都有）；拿不到体积时保持原逻辑。
+ *
+ * 阈值可配置（单位 MB，非法值回落默认）：
+ *   - `TG2QQ_MAX_VIDEO_MB` 默认 200
+ *   - `TG2QQ_MAX_FILE_MB`  默认 50
+ */
+export interface MediaDownloadLimits {
+  videoBytes: number
+  fileBytes: number
+}
+
+const MB = 1024 * 1024
+
+/** 默认值就是 Q2TG 的硬阈值（ForwardService.ts:802 / :887）。 */
+export const DEFAULT_MEDIA_DOWNLOAD_LIMITS: MediaDownloadLimits = {
+  videoBytes: 200 * MB,
+  fileBytes: 50 * MB,
+}
+
+function readMbLimit(raw: string | undefined, fallbackBytes: number): number {
+  if (raw === undefined || raw.trim() === '')
+    return fallbackBytes
+  const mb = Number(raw)
+  if (!Number.isFinite(mb) || mb <= 0)
+    return fallbackBytes
+  return Math.floor(mb * MB)
+}
+
+/** 每次调用都重新读 env：测试改 `process.env` 后无需重载模块。 */
+export function resolveMediaDownloadLimits(source: Record<string, string | undefined> = process.env): MediaDownloadLimits {
+  return {
+    videoBytes: readMbLimit(source.TG2QQ_MAX_VIDEO_MB, DEFAULT_MEDIA_DOWNLOAD_LIMITS.videoBytes),
+    fileBytes: readMbLimit(source.TG2QQ_MAX_FILE_MB, DEFAULT_MEDIA_DOWNLOAD_LIMITS.fileBytes),
+  }
+}
+
+/** 体积候选：converter 写的 `size`，以及历史路径可能带的 `fileSize`。 */
+function readContentSizeBytes(data: Record<string, any> | undefined): number | undefined {
+  for (const candidate of [data?.size, data?.fileSize, data?.file?.fileSize]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0)
+      return candidate
+    if (typeof candidate === 'string' && /^\d+$/.test(candidate))
+      return Number(candidate)
+  }
+  return undefined
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / MB).toFixed(1)}MB`
+}
+
+/**
+ * 超限时抛错：外层 catch 会用 `contentRenderer` 生成占位（`[视频]` / `[文件:name]`），
+ * 与「下载失败」走的是同一条降级路径。
+ */
+function assertDownloadAllowed(content: { data?: any }, kind: 'video' | 'file', limitBytes: number, logger: MediaLogger): void {
+  const size = readContentSizeBytes(content.data)
+  if (size === undefined || size <= limitBytes)
+    return
+  logger.warn?.(`[media-gate] skip ${kind} download: ${formatMb(size)} (${size}B) > ${formatMb(limitBytes)} (${limitBytes}B)`)
+  throw new Error(`${kind} exceeds download limit: ${size}B > ${limitBytes}B`)
+}
+
 /** 有字节时按 magic 纠正图片扩展名（mimeType 在 TG 侧常常缺失，靠这个兜底）。 */
 async function detectImageExt(buffer: Uint8Array, declaredMime: string, logger: MediaLogger): Promise<string> {
   try {
@@ -62,6 +130,7 @@ async function detectImageExt(buffer: Uint8Array, declaredMime: string, logger: 
  */
 export async function prepareMediaForQQ(msg: UnifiedMessage, deps: MediaPrepareDeps): Promise<void> {
   const { io, logger } = deps
+  const limits = resolveMediaDownloadLimits()
 
   // MediaFeature 在调用时解析：core-media / core-forward 的 attach 是并发跑的，
   // 构造期快照可能还是 undefined。缺失时也要继续（下载走 instance.tgBot），
@@ -107,6 +176,7 @@ export async function prepareMediaForQQ(msg: UnifiedMessage, deps: MediaPrepareD
         )
       }
       else if (content.type === 'video') {
+        assertDownloadAllowed(content, 'video', limits.videoBytes, logger)
         content.data.file = await io.ensureFilePath(
           await io.ensureBufferOrPath(content as VideoContent, { prefer: 'url', ext: '.mp4', prefix: 'tg-video' }),
           '.mp4',
@@ -148,6 +218,7 @@ export async function prepareMediaForQQ(msg: UnifiedMessage, deps: MediaPrepareD
       }
       else if (content.type === 'file') {
         const file = content as FileContent
+        assertDownloadAllowed(content, 'file', limits.fileBytes, logger)
         const raw = file.data.file
         content.data.file = await io.ensureFilePath(
           await io.ensureBufferOrPath(file, { prefer: 'url', filename: file.data.filename, prefix: 'tg-file' }),
@@ -159,8 +230,12 @@ export async function prepareMediaForQQ(msg: UnifiedMessage, deps: MediaPrepareD
     }
     catch (err) {
       logger.warn?.(err, 'Prepare media for QQ failed, skip media content:')
+      // 先按原 type 渲染占位，再改成 text：`contentRenderer`（render.ts）是按
+      // `content.type` 分支的，先改 type 会读到已丢失的 `data.text`，占位变成空串
+      // —— 用户那条消息就什么都不剩了。
+      const placeholder = deps.contentRenderer(content)
       content.type = 'text';
-      (content as any).data = { text: deps.contentRenderer(content) }
+      (content as any).data = { text: placeholder }
     }
   }))
 }

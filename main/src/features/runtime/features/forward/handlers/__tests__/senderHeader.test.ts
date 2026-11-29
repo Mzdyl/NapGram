@@ -243,3 +243,133 @@ describe('emoji（容器没有 emoji 字体）', () => {
     expect(warnText()).toContain('剔除 emoji 后为空')
   })
 })
+
+/**
+ * 头衔（群主 / 管理员）。
+ *
+ * 背景：`QQHeaderImageInput.title` 和绘制代码一直都在，但**从没传过值**，
+ * QQ 端看不出谁是管理员。角色只能问 TG（发送者是 TG 账号，全仓没有
+ * TG user id → QQ 号的映射），1 小时缓存，取不到就只是没有头衔。
+ */
+describe('头衔：群主 / 管理员', () => {
+  /** 冒充 TelegramChat：`getChat(id).getMember(user)` → mtcute ChatMember 形状。 */
+  function tgInstance(member: any, opts: { throws?: Error } = {}) {
+    const getMember = mock(async () => {
+      if (opts.throws)
+        throw opts.throws
+      return member
+    })
+    const getChat = mock(async () => ({ getMember }))
+    return { instance: { tgBot: { getChat } } as any, getChat, getMember }
+  }
+
+  beforeEach(() => {
+    senderHeader.clearSenderTitleCache()
+  })
+
+  it('creator → 群主、admin → 管理员、普通成员 → 不显示', () => {
+    const map = senderHeader.mapMemberStatusToTitle
+    expect(map('creator')).toBe('群主')
+    expect(map('admin')).toBe('管理员')
+    // Bot API / 别的客户端写 administrator，也收
+    expect(map('administrator')).toBe('管理员')
+    expect(map('member')).toBeUndefined()
+    expect(map('left')).toBeUndefined()
+    expect(map(undefined)).toBeUndefined()
+  })
+
+  it('自定义头衔（TG 的 rank）优先于默认文案', () => {
+    expect(senderHeader.mapMemberStatusToTitle('admin', ' 巡查 ')).toBe('巡查')
+    expect(senderHeader.mapMemberStatusToTitle('creator', '')).toBe('群主')
+  })
+
+  it('② 群主发消息：render 收到 title=群主', async () => {
+    const { instance } = tgInstance({ status: 'creator', title: null })
+    const headerImage = imageStub(async () => new Uint8Array([1]))
+
+    await senderHeader.buildPairSenderHeader({
+      pair: { qqChatType: 'group', flags: QQ_HEADER_IMAGE, tgChatId: '-1001234' },
+      unified: unified({ sender: { id: '55', name: 'Alice' } }),
+      getNicknameMode: nickname('01'),
+      instance,
+      headerImage,
+    })
+
+    expect(headerImage.render).toHaveBeenCalledTimes(1)
+    expect(headerImage.render.mock.calls[0][0].title).toBe('群主')
+  })
+
+  it('③ 普通成员：同一个人的头衔是空，render 不收到 title', async () => {
+    const { instance } = tgInstance({ status: 'member', title: null })
+    const headerImage = imageStub(async () => new Uint8Array([1]))
+
+    await senderHeader.buildPairSenderHeader({
+      pair: { qqChatType: 'group', flags: QQ_HEADER_IMAGE, tgChatId: '-1001234' },
+      unified: unified({ sender: { id: '56', name: 'Bob' } }),
+      getNicknameMode: nickname('01'),
+      instance,
+      headerImage,
+    })
+
+    expect(headerImage.render).toHaveBeenCalledTimes(1)
+    expect('title' in headerImage.render.mock.calls[0][0]).toBe(false)
+  })
+
+  it('④ 取角色抛错：图头照出（不阻断发送），只是没有头衔', async () => {
+    const { instance } = tgInstance(null, { throws: new Error('CHAT_ADMIN_REQUIRED') })
+    const headerImage = imageStub(async () => new Uint8Array([1]))
+
+    const header = await senderHeader.buildPairSenderHeader({
+      pair: { qqChatType: 'group', flags: QQ_HEADER_IMAGE, tgChatId: '-1001234' },
+      unified: unified({ sender: { id: '57', name: 'Carol' } }),
+      getNicknameMode: nickname('01'),
+      instance,
+      headerImage,
+    })
+
+    expect(header.imageSegment).toBeDefined()
+    expect(headerImage.render).toHaveBeenCalledTimes(1)
+    expect('title' in headerImage.render.mock.calls[0][0]).toBe(false)
+  })
+
+  it('⑤ 缓存 1 小时：同一个人连发两条只查一次角色', async () => {
+    const { instance, getMember } = tgInstance({ status: 'admin', title: null })
+    const headerImage = imageStub(async () => new Uint8Array([1]))
+    const pair = { qqChatType: 'group', flags: QQ_HEADER_IMAGE, tgChatId: '-1001234' }
+    const msg = unified({ sender: { id: '58', name: 'Dave' } })
+
+    for (let i = 0; i < 3; i++) {
+      await senderHeader.buildPairSenderHeader({ pair, unified: msg, getNicknameMode: nickname('01'), instance, headerImage })
+    }
+
+    expect(getMember).toHaveBeenCalledTimes(1)
+    expect(headerImage.render.mock.calls[0][0].title).toBe('管理员')
+  })
+
+  it('⑥ 失败也缓存（60s）：查不到角色时不会每条消息都打一次 API', async () => {
+    const { instance, getMember } = tgInstance(null, { throws: new Error('boom') })
+    const headerImage = imageStub(async () => new Uint8Array([1]))
+    const pair = { qqChatType: 'group', flags: QQ_HEADER_IMAGE, tgChatId: '-1001234' }
+    const msg = unified({ sender: { id: '59', name: 'Eve' } })
+
+    for (let i = 0; i < 3; i++) {
+      await senderHeader.buildPairSenderHeader({ pair, unified: msg, getNicknameMode: nickname('01'), instance, headerImage })
+    }
+
+    expect(getMember).toHaveBeenCalledTimes(1)
+  })
+
+  it('⑦ 没有 tgChatId / 没有 TG 客户端：直接不出头衔，也不报错', async () => {
+    const headerImage = imageStub(async () => new Uint8Array([1]))
+
+    await senderHeader.buildPairSenderHeader({
+      pair: { qqChatType: 'group', flags: QQ_HEADER_IMAGE },
+      unified: unified({ sender: { id: '60', name: 'Frank' } }),
+      getNicknameMode: nickname('01'),
+      headerImage,
+    })
+
+    expect(headerImage.render).toHaveBeenCalledTimes(1)
+    expect('title' in headerImage.render.mock.calls[0][0]).toBe(false)
+  })
+})

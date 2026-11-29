@@ -288,11 +288,13 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
     expectNoLabelAnywhere()
   })
 
-  it('只有 reply 段（正文是渲染出来的 `(回复 9)`）：昵称照样只在卡片上', async () => {
+  it('只有 reply 段（正文是渲染出来的中性文案）：昵称照样只在卡片上', async () => {
     await send([{ type: 'reply', data: { id: '9' } }, { type: 'text', data: { text: '' } }])
 
-    // reply 段没有配对的 TG 消息可挂 → 渲染成一行文字，和卡片同一条气泡
-    expect(cardBody()).toContain('(回复 9)')
+    // reply 段没有配对的 TG 消息可挂 → 渲染成一行文字，和卡片同一条气泡。
+    // 取不到被引用消息时是 `(回复了一条消息)`，**绝不**把内部 message_id 印出来。
+    expect(cardBody()).toContain('(回复了一条消息)')
+    expect(cardBody()).not.toContain('(回复 9)')
     expectNoLabelAnywhere()
   })
 

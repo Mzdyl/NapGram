@@ -2,7 +2,7 @@ import { bytesFromUtf8 } from '../../../../../../shared/utils/binary.js'
 import { basename, joinPath } from '../../../../../../shared/utils/path.js'
 import { env } from '@napgram/env-kit'
 import { silk } from '@napgram/media-kit'
-import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { ForwardMediaPreparer } from '../MediaPreparer.js'
 
 const fileIOMocks = {
@@ -155,7 +155,8 @@ describe('forwardMediaPreparer', () => {
 
     await preparer.prepareMediaForQQ(msg)
     expect(msg.content[0].type).toBe('text')
-    expect(msg.content[0].data.text).toBe('')
+    // 占位由 contentRenderer 按**原类型**渲染（先改 type 会退化成空串）
+    expect(msg.content[0].data.text).toBe('[图片]')
   })
 
   it('ensureBufferOrPath downloads when local file missing', async () => {
@@ -231,5 +232,91 @@ describe('forwardMediaPreparer', () => {
 
     expect(result).toBe('/tmp/file.png')
     expect(mockInstance.tgBot.downloadMediaToTempFile).toHaveBeenCalled()
+  })
+  describe('下载闸门（超限不下载）', () => {
+    const MB = 1024 * 1024
+
+    afterEach(() => {
+      delete process.env.TG2QQ_MAX_VIDEO_MB
+      delete process.env.TG2QQ_MAX_FILE_MB
+    })
+
+    it('video > 200MB 不调用下载，走 contentRenderer 占位', async () => {
+      const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
+      const msg: any = {
+        content: [{ type: 'video', data: { file: 'vid.mp4', size: 201 * MB } }],
+      }
+      const bufferSpy = spyOn(preparer, 'ensureBufferOrPath')
+      const pathSpy = spyOn(preparer, 'ensureFilePath')
+      const warnSpy = spyOn((preparer as any).logger, 'warn')
+
+      await preparer.prepareMediaForQQ(msg)
+
+      expect(bufferSpy).not.toHaveBeenCalled()
+      expect(pathSpy).not.toHaveBeenCalled()
+      expect(msg.content[0].type).toBe('text')
+      expect(msg.content[0].data).toEqual({ text: '[视频]' })
+      // 日志必须带实际体积与阈值，否则线上无法判断是「超限」还是「下载失败」
+      expect(warnSpy.mock.calls.some(call => String(call[0]).includes('[media-gate]')
+        && String(call[0]).includes('201.0MB')
+        && String(call[0]).includes('200.0MB'))).toBe(true)
+    })
+
+    it('video 未超限仍照常下载并落盘', async () => {
+      const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
+      const msg: any = {
+        content: [{ type: 'video', data: { file: 'vid.mp4', size: 199 * MB } }],
+      }
+      const bufferSpy = spyOn(preparer, 'ensureBufferOrPath').mockResolvedValue('vid.mp4')
+      const pathSpy = spyOn(preparer, 'ensureFilePath').mockResolvedValue('http://example.com/vid.mp4')
+
+      await preparer.prepareMediaForQQ(msg)
+
+      expect(bufferSpy).toHaveBeenCalledTimes(1)
+      expect(pathSpy).toHaveBeenCalledTimes(1)
+      expect(msg.content[0]).toEqual({ type: 'video', data: { file: 'http://example.com/vid.mp4', size: 199 * MB } })
+    })
+
+    it('file > 50MB 不下载，占位保留文件名', async () => {
+      const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
+      const msg: any = {
+        content: [{ type: 'file', data: { file: 'big.bin', filename: 'big.bin', size: 51 * MB } }],
+      }
+      const bufferSpy = spyOn(preparer, 'ensureBufferOrPath')
+
+      await preparer.prepareMediaForQQ(msg)
+
+      expect(bufferSpy).not.toHaveBeenCalled()
+      expect(msg.content[0].type).toBe('text')
+      expect(msg.content[0].data).toEqual({ text: '[文件:big.bin]' })
+    })
+
+    it('阈值可由 env 覆盖（TG2QQ_MAX_VIDEO_MB）', async () => {
+      process.env.TG2QQ_MAX_VIDEO_MB = '1'
+      const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
+      const msg: any = {
+        content: [{ type: 'video', data: { file: 'vid.mp4', size: 2 * MB } }],
+      }
+      const bufferSpy = spyOn(preparer, 'ensureBufferOrPath')
+
+      await preparer.prepareMediaForQQ(msg)
+
+      expect(bufferSpy).not.toHaveBeenCalled()
+      expect(msg.content[0].type).toBe('text')
+    })
+
+    it('体积未知时不阻断（保持原逻辑）', async () => {
+      const preparer = new ForwardMediaPreparer(mockInstance, mockMediaFeature)
+      const msg: any = {
+        content: [{ type: 'video', data: { file: 'vid.mp4' } }],
+      }
+      const bufferSpy = spyOn(preparer, 'ensureBufferOrPath').mockResolvedValue('vid.mp4')
+      spyOn(preparer, 'ensureFilePath').mockResolvedValue('http://example.com/vid.mp4')
+
+      await preparer.prepareMediaForQQ(msg)
+
+      expect(bufferSpy).toHaveBeenCalledTimes(1)
+      expect(msg.content[0].type).toBe('video')
+    })
   })
 })

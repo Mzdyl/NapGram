@@ -3,6 +3,7 @@ import { db } from '@napgram/db-kit'
 import { env } from '@napgram/env-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { forwardColorEmoji } from '../../utils/emoji.js'
+import { Transformer } from '@napi-rs/image'
 import { TelegramSender, withFloodWaitRetry } from '../TelegramSender.js'
 
 mock.module('@napgram/db-kit', () => ({
@@ -716,6 +717,65 @@ describe('telegramSender', () => {
     expect(convertSpy).not.toHaveBeenCalled()
     expect(mockChat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'photo' }))
     expect(mockChat.client.sendMedia.mock.calls[0][1].isAnimated).toBeUndefined()
+  })
+
+  it('skips the photo tier for images over 10MB and sends document directly', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+    const huge = new Uint8Array(10 * 1024 * 1024 + 1)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: 'huge.png' } }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('huge.png')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: huge, fileName: 'huge.png', fileMime: 'image/png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+    const photoCompatibleSpy = spyOn((sender as any).fileNormalizer, 'ensureTelegramPhotoCompatible')
+
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    // 一次 sendMedia：document；photo 档连 build 都没跑
+    expect(mockChat.client.sendMedia.mock.calls.map(call => call[1].type)).toEqual(['document'])
+    expect(photoCompatibleSpy).not.toHaveBeenCalled()
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('体积') && String(call[0]).includes('10MB'))).toBe(true)
+  })
+
+  it('skips the photo tier when width/height ratio exceeds 20:1', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+    const onePixel = Uint8Array.from(atob(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    ), char => char.charCodeAt(0))
+    const wide = new Transformer(onePixel)
+    wide.resize(2100, 100)
+    const widePng = new Uint8Array(await wide.png())
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: 'wide.png' } }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('wide.png')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: widePng, fileName: 'wide.png', fileMime: 'image/png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    expect(mockChat.client.sendMedia.mock.calls.map(call => call[1].type)).toEqual(['document'])
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('宽高比'))).toBe(true)
+  })
+
+  it('keeps the photo tier when dimensions cannot be read', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: 'unknown.bin' } }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('unknown.bin')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: bytesFromUtf8('not-an-image'), fileName: 'unknown.bin', fileMime: 'application/octet-stream' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    expect(mockChat.client.sendMedia.mock.calls.map(call => call[1].type)).toEqual(['photo'])
   })
 
   it('falls back to document and warns only when animation and photo both fail', async () => {

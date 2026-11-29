@@ -156,6 +156,8 @@ mock.module('../../commands/utils/ForwardPairChatType.js', () => ({
   findPairByTGWithChatType: mock().mockResolvedValue(undefined),
   findPairByQQWithChatType: mock(async () => state.pair),
   invalidateForwardPairByQQCache: mock(),
+  // ForwardFeature 现在会在 `chat_migrate_to` 服务消息上调用它（超级群迁移自愈）
+  applyTgChatMigration: mock().mockResolvedValue({ updated: [], failed: [] }),
 }))
 
 mock.module('../handlers/MediaGroupHandler.js', () => ({
@@ -177,6 +179,8 @@ mock.module('../handlers/TelegramMessageHandler.js', () => ({
   NON_RETRYABLE_SEND_ERRORS: ['CHANNEL_PRIVATE', 'CHAT_WRITE_FORBIDDEN', 'USER_BANNED', 'PEER_ID_INVALID'],
   classifySendFailure,
   createTgFailureNotice: () => async () => 'failed',
+  // 迁移识别：mock 必须镜像真实导出，否则模块链接阶段就报 Export not found
+  extractChatMigration: () => undefined,
 }))
 
 mock.module('../senders/MediaPreparer.js', () => ({
