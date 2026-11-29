@@ -466,6 +466,38 @@ describe('PairLifecycleService — passive wiring', () => {
     expect(dbMocks.executed).toHaveLength(0)
   })
 
+  it('never marks a pair when a stranger leaves and selfUin is still unknown', async () => {
+    // 启动早期 `qqClient.uin` 还没填：以前的守卫 `selfUin && left !== selfUin` 直接短路，
+    // 任何陌生人退群都会把整群打进 PAIR_INACTIVE_FLAG 的永久静音（只能重绑恢复）。
+    const qqClient = createQQClient('')
+    dbMocks.rows = [pairRow()]
+    PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, createTgBot())
+
+    qqClient.emit('group.decrease', '30003', '88888')
+    await flush()
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(0)
+    expect(loggerMocks.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: '30003', leftUin: '88888', cause: 'self-uin-unknown' }),
+      expect.stringContaining('qqClient.uin 未知'),
+    )
+  })
+
+  it('marks the pair when the bot itself is kicked, using the subType hint', async () => {
+    const qqClient = createQQClient(10001)
+    dbMocks.rows = [pairRow()]
+    PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, createTgBot())
+
+    // NapCat 带 sub_type/operator_id 时通过第三参数传进来（`kick_me` = 自己被踢）
+    qqClient.emit('group.decrease', '30003', '10001', { subType: 'kick_me', operatorId: '99999' })
+    await flush()
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(1)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+  })
+
   it('treats a group.decrease without uin as a dissolved group', async () => {
     const qqClient = createQQClient(10001)
     dbMocks.rows = [pairRow()]

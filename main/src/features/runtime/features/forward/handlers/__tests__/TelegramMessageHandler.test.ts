@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test'
 
 let TelegramMessageHandler: any
+let createTgFailureNotice: any
 
 mock.module('@napgram/message-kit', () => ({
   messageConverter: {
@@ -90,7 +91,7 @@ describe('telegramMessageHandler', () => {
   let handler: any
 
   beforeAll(async () => {
-    ;({ TelegramMessageHandler } = await import('../TelegramMessageHandler.js'))
+    ;({ TelegramMessageHandler, createTgFailureNotice } = await import('../TelegramMessageHandler.js'))
   })
 
   beforeEach(() => {
@@ -681,6 +682,95 @@ describe('telegramMessageHandler', () => {
     expect(deps.qqClient.sendMessage.mock.calls[0][1].content).toEqual([
       { type: 'image', data: { file: 'photo.jpg' } },
     ])
+  })
+  // ── 回执按方向选出口：TG→QQ 失败要回到 TG，不能发进他没看的 QQ 群 ────────────
+
+  function makeHandlerWithOutlet(outlet: any) {
+    return new TelegramMessageHandler(
+      deps.qqClient,
+      deps.mediaGroupHandler as any,
+      deps.replyResolver as any,
+      deps.prepareMediaForQQ,
+      deps.renderContent,
+      deps.getNicknameMode,
+      undefined,
+      undefined,
+      undefined,
+      outlet,
+    )
+  }
+
+  /** 真实的 TG 出口 + 一个记录调用的假 tgBot。 */
+  function makeOutlet(options: { windowMs?: number } = {}) {
+    const tgBot = { sendMessage: mock().mockResolvedValue({ id: 7001 }) }
+    return { tgBot, outlet: createTgFailureNotice(tgBot as any, options) }
+  }
+
+  it('replies the TG message when the QQ send fails, and posts no QQ receipt', async () => {
+    const { tgBot, outlet } = makeOutlet()
+    const owned = makeHandlerWithOutlet(outlet)
+    deps.qqClient.sendMessage.mockResolvedValue({ success: false, messageId: '', error: 'CHANNEL_PRIVATE: the channel is private' })
+
+    await owned.handleTGMessage(makeTgMsg({ id: 1001 }), makePair())
+
+    // 出口在 TG：reply 那条原消息
+    expect(tgBot.sendMessage).toHaveBeenCalledTimes(1)
+    const [chatId, text, params] = tgBot.sendMessage.mock.calls[0]
+    expect(String(chatId)).toBe('-100400')
+    expect(String(text)).toContain('发送到 QQ 失败')
+    expect(String(text)).toContain('CHANNEL_PRIVATE')
+    expect(params).toMatchObject({ replyTo: 1001 })
+    // 正文那一次失败之外，QQ 侧**没有**第二条回执
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    expect(hintTexts()).toHaveLength(0)
+  })
+
+  it('keeps the QQ receipt for the QQ→TG direction', async () => {
+    const { tgBot, outlet } = makeOutlet()
+    const owned = makeHandlerWithOutlet(outlet)
+    deps.qqClient.sendMessage.mockResolvedValue({ success: true, messageId: 'hint-ok' })
+
+    await (owned as any).notifyFailure(
+      makePair(),
+      'text',
+      { unified: unifiedWith([{ type: 'text', data: { text: 'hi' } }]), error: 'CHANNEL_PRIVATE', tgId: 1001 },
+      'qq2tg',
+    )
+
+    // QQ→TG 失败仍然回执 QQ，而且绝不往 TG 发
+    expect(tgBot.sendMessage).not.toHaveBeenCalled()
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    const receipt = deps.qqClient.sendMessage.mock.calls[0][1]
+    expect(String(receipt.content[0].data.text)).toContain('文本发送失败')
+    expect(String(receipt.content[0].data.text)).toContain('CHANNEL_PRIVATE')
+  })
+
+  it('hints at most once per TG chat inside the 5-minute window', async () => {
+    const { tgBot, outlet } = makeOutlet()
+    const owned = makeHandlerWithOutlet(outlet)
+    // 可重试错误：每次失败都会走到回执，靠出口的会话窗口去重
+    deps.qqClient.sendMessage.mockResolvedValue({ success: false, messageId: '', error: 'FLOOD_WAIT_30' })
+
+    await owned.handleTGMessage(makeTgMsg({ id: 1 }), makePair())
+    await owned.handleTGMessage(makeTgMsg({ id: 2 }), makePair())
+
+    expect(tgBot.sendMessage).toHaveBeenCalledTimes(1)
+    // 被节流的第二次也不该甩到 QQ 去
+    expect(deps.qqClient.sendMessage).toHaveBeenCalledTimes(2)
+    expect(hintTexts()).toHaveLength(0)
+  })
+
+  it('falls back to the QQ receipt when the TG outlet cannot deliver', async () => {
+    const tgBot = { sendMessage: mock().mockRejectedValue(new Error('CHAT_WRITE_FORBIDDEN')) }
+    const owned = makeHandlerWithOutlet(createTgFailureNotice(tgBot as any))
+    failThenSucceed('CHANNEL_PRIVATE: the channel is private')
+
+    await owned.handleTGMessage(makeTgMsg({ id: 1001 }), makePair())
+
+    expect(tgBot.sendMessage).toHaveBeenCalledTimes(1)
+    // TG 发不出去时退回 QQ 回执：宁可提示错人，也不能静默
+    expect(hintTexts().length).toBeGreaterThan(0)
+    expect(hintTexts()[0]).toContain('文本发送失败')
   })
 })
 

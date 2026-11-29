@@ -62,7 +62,8 @@ const CARD_RAW_LIMIT = 500
  * 弱特征：`146` = QQ 钱包卡片（红包与转账共用）。
  *
  * 它排在**所有强特征之后**，只在「文案、域名、app 全都认不出」时才落到 `[红包]`。
- * 红包与转账在到达这里之前已经被 `TRANSFER_COPY` / `REDPACKET_COPY` 分走。
+ * 注意 `data.serviceID` 是**裸数字**（`146`），不带 `serviceID=` 前缀，命中不了
+ * `REDPACKET_STRUCT` 里那条结构正则，所以这条弱特征仍有存在意义。
  */
 const SERVICE_ID_KINDS: Record<string, CardKind> = {
   146: 'redpacket',
@@ -74,28 +75,58 @@ const SERVICE_ID_KINDS: Record<string, CardKind> = {
 const TRANSFER_COPY = /转账|收款|付款|点击收取|com\.tencent\.pay\.transfer|\btransfer\b/i
 
 /**
- * 红包（硬证据）：`brief` / 标题里直接写了「红包」，或者 app 就是 QQ 钱包红包。
+ * 红包的**结构证据**（能单独定性的四样，全部来自报文结构，不来自自由文本）：
+ *   - `serviceID=146` —— QQ 钱包卡片（红包与转账共用，转账已在上面分走）；
+ *   - `qianbao.qq.com/redpacket` —— 钱包红包 h5 落地页；
+ *   - `com.tencent.pay.redpacket|hongbao` —— 钱包红包 app 包名；
+ *   - `mqqapi://redbag` —— 红包 json 卡片唯一的跳转 scheme
+ *     （`redpacket-json.json` 就只有这一条结构线索，漏了它会掉成 `[卡片消息]`）。
  *
- * 只靠 `serviceID` / `appid` 不算数 —— 真实事故就是这么来的：
- * B 站视频/音乐分享卡片 `appid=1109937557`（`title=哔哩哔哩`）曾被硬编码成红包，
+ * `appid` 不在其中：真实事故里 B 站分享卡的 `appid=1109937557` 曾被硬编码成红包，
  * 用户看到「[红包] 《绝区零》挽昼EP | Triple Threat」。appid 不是稳定标识。
  */
-const REDPACKET_COPY = /红包|redpacket|red_packet|redbag|hongbao|com\.tencent\.pay\.(?:redpacket|hongbao)/i
+const REDPACKET_STRUCT = /com\.tencent\.pay\.(?:redpacket|hongbao)|mqqapi:\/\/redbag|qianbao\.qq\.com\/redpacket|serviceID\s*=\s*["']?146\b/i
 
-/** 红包文案的软证据：「恭喜发财，大吉大利」这类贺词本身也出现在别的场景，得配钱包特征。 */
+/**
+ * 红包（软证据）：文案里出现「红包」二字只说明**可能**是红包，单靠它不许升档 ——
+ * 一条腾讯文档卡 `[红包] 春节红包统计` 就是这样被标错的。
+ * 软证据必须与 `WALLET_CARD_HINT` 同时命中才成立。
+ */
+const REDPACKET_COPY = /红包|redpacket|red_packet|redbag|hongbao/i
+
+/** 红包文案的软证据之二：「恭喜发财，大吉大利」这类贺词本身也出现在别的场景，同样得配钱包特征。 */
 const REDPACKET_COPY_HINT = /恭喜发财|大吉大利|拆红包|手气最佳|手气王|领取红包/
 
-/** 钱包卡片特征：`serviceID=146` 或 h5 钱包域名。软证据 + 它才等于「红包」。 */
-const WALLET_CARD_HINT = /serviceID\s*=\s*["']?146\b|qianbao\.qq\.com|com\.tencent\.pay\./i
+/**
+ * 钱包卡片特征（比 `REDPACKET_STRUCT` 宽一档）：软证据 + 它才等于「红包」。
+ * 例：`h5.qianbao.qq.com/index?…` 这种不是 `/redpacket` 的钱包页、`com.tencent.pay.` 下的其它钱包子卡。
+ */
+const WALLET_CARD_HINT = /serviceID\s*=\s*["']?146\b|qianbao\.qq\.com|com\.tencent\.pay\.|mqqapi:\/\/redbag/i
 
 /** 音乐分享：QQ音乐 / 网易云 / 酷狗 / 酷我 的落地域名或品牌名。 */
 const MUSIC_SHARE_HINT = /qqmusic|y\.qq\.com|music\.163\.com|kugou|kuwo|QQ音乐|网易云音乐|酷狗音乐|酷我音乐/i
 
 /**
- * 内容分享（视频 / 音乐 / 图文）：落地域名属于内容平台，而不是小程序本体。
+ * 内容分享（视频 / 文章 / 图文）：落地域名属于内容平台，而不是小程序本体。
  * B 站分享卡片落 `bili2233.cn`，`share_medium=` 之类的分享参数也算一个通用信号。
+ * 公众号文章（`mp.weixin.qq.com`）与视频号（`channels.weixin.qq.com`）同样只是「内容」，不是小程序。
  */
-const CONTENT_SHARE_HINT = /bili2233\.cn|bilibili\.com|b23\.tv|acg\.tv|douyin|iesdouyin|kuaishou|xhslink|xiaohongshu|weibo\.|youtu\.be|youtube\.com|v\.qq\.com|iqiyi|zhihu\.com|share_medium=/i
+const CONTENT_SHARE_HINT = /bili2233\.cn|bilibili\.com|b23\.tv|acg\.tv|douyin|iesdouyin|kuaishou|xhslink|xiaohongshu|weibo\.|youtu\.be|youtube\.com|v\.qq\.com|iqiyi|zhihu\.com|mp\.weixin\.qq\.com|channels\.weixin\.qq\.com|share_medium=/i
+
+/**
+ * 内容分享的**结构证据**：`com.tencent.structmsg` 只是「结构化消息的壳」——
+ * 公众号文章 / 视频号 / 资讯卡都套它，它**不是小程序**。
+ * 把它归进 `miniapp` 会让这三类全变成 `[QQ小程序]`，所以这里单独认，落到 `share`。
+ */
+const STRUCT_SHARE_APP = /com\.tencent\.(?:structmsg|news)\b/i
+
+/**
+ * 三个 `app` 专档（Q2TG `forwardHelper.processJson:89-130` 同款判据：`app` 等值，命中即终结）。
+ * 它们各自有结构可解，走通用分类只会被压成 `[卡片消息] com.tencent.xxx`。
+ */
+const ANNOUNCE_APP = 'com.tencent.mannounce'
+const MULTIMSG_APP = 'com.tencent.multimsg'
+const MAP_APP = 'com.tencent.map'
 
 /**
  * 卡片链接：只有这几档的 url 是能在 TG 里点开的 http(s) 落地页。
@@ -107,6 +138,33 @@ const CARD_LINK_KINDS: ReadonlySet<CardKind> = new Set<CardKind>(['miniapp', 'sh
 
 /** 链接超过这个长度时只留 `scheme://host/path`（撑爆它的基本都是追踪参数）。 */
 const CARD_URL_LIMIT = 200
+
+// ── 群接龙 ────────────────────────────────────────────────────────────────
+//
+// QQ 的「群接龙」到桥上只剩两样东西：一条 `com.tencent.multimsg` 之类的 json 卡片，
+// 和一句腾讯的客户端占位提示 `[该接龙表情不支持查看，请使用QQ最新版本]`。
+// 原样转发等于把**腾讯对 QQ 客户端的抱怨**甩给 TG 用户，接龙的人一个都不显示。
+// Q2TG 认这句原文后走 `useCrhTrain()` 火车榜（research/q2tg/main/src/services/ForwardService.ts:281）。
+// 这里做「内容不丢」的最小版：认出接龙 → 换成一整段可读文本，参与人只要有就列出来。
+
+/** 腾讯的接龙占位提示（等值判据来自 Q2TG；这里放宽到「包含」，提示词前后可能带空白）。 */
+const CHAIN_HINT = /该接龙表情不支持查看/
+
+/** 结构化接龙特征：`com.tencent.chained` / `multimsg` + 文案里有「接龙」。 */
+const CHAIN_APP_HINT = /chained|chain_msg|multimsg|group_chain|群接龙/i
+
+/** 接龙参与人行的编号前缀：`1. 张三` / `1、张三` / `1）张三` / `1: 张三`。 */
+const CHAIN_ENTRY_LINE = /^(\d{1,3})\s*[.、．)）:：]\s*(.+)$/
+
+/** 参与人清单最多列几行（超出只给总数，别把 TG 气泡撑成一面墙）。 */
+const CHAIN_MAX_LINES = 10
+
+/** 接龙主题最多几个字（和卡片标题同一档）。 */
+const CHAIN_TITLE_LIMIT = 40
+
+/** json 里可能装参与人清单的键名。只在「已经确认是接龙」之后才去翻。 */
+const CHAIN_LIST_KEYS = /^(users?|members?|players?|participants?|entries|items?|list|chained|chain_?list|childs?|children|content|contents|text|msg_?list)$/i
+
 
 export class NapCatConverter extends BaseConverter {
   private textConverter = new TextSegmentConverter()
@@ -126,7 +184,8 @@ export class NapCatConverter extends BaseConverter {
     // 解析消息内容
     // 注意：**先归一成段数组**再迭代。`message` 可能是 CQ 码**字符串**，直接
     // `for...of` 会逐字符迭代（见 `normalizeMessageSegments` 的注释）。
-    for (const segment of this.normalizeMessageSegments(napCatMsg.message)) {
+    const segments = this.normalizeMessageSegments(napCatMsg.message)
+    for (const segment of segments) {
       const converted = this.convertNapCatSegment(segment, napCatMsg)
       if (!converted)
         continue
@@ -142,8 +201,8 @@ export class NapCatConverter extends BaseConverter {
     // 某个解析器返回空数组……）。空 content 在发送侧等于「什么都没发」，
     // 用户那边就是一条没有任何内容的消息，连「有这么条消息」都不知道。
     // 这里给一行 `[消息] 未识别的消息类型: xml` 兜住，绝不返回空正文。
-    if (content.length === 0 && Array.isArray(napCatMsg.message) && napCatMsg.message.length > 0) {
-      const types = napCatMsg.message
+    if (content.length === 0 && segments.length > 0) {
+      const types = segments
         .map((segment: any) => String(segment?.type || '未知'))
       const uniqueTypes = [...new Set(types)]
       this.logger.warn(
@@ -151,6 +210,15 @@ export class NapCatConverter extends BaseConverter {
         'NapCat message produced no content segments; using fallback text',
       )
       content.push(this.textSegment(`[消息] 未识别的消息类型: ${uniqueTypes.join(',')}`))
+    }
+
+    // 接龙：整条消息换成 `[接龙] 主题 / 1. 张三 … / 共 N 人`。
+    // 必须在所有段都转完之后做 —— 判据要看整条消息的文本 + json/xml 卡片原文，
+    // 单看某一个段都判断不了（提示词和卡片常常是两个段）。
+    const chainText = this.renderChainMessage(segments, content, napCatMsg.raw_message)
+    if (chainText) {
+      content.length = 0
+      content.push(this.textSegment(chainText))
     }
 
     // 提取发送者名称：优先使用群名片，如果为空则使用昵称
@@ -400,13 +468,26 @@ export class NapCatConverter extends BaseConverter {
   /**
    * json 卡片 → 内容段。
    *
-   * 红包 / 转账 / 音乐 / 内容分享自己出文案：`JsonCardConverter` 会把它们统统叫
+   * 三个 `app` 专档先判（群公告 / 合并转发 / 定位），命中即终结 —— 它们各有结构可解，
+   * 走通用分类只会被压成一行 `[卡片消息] com.tencent.xxx`（包名对用户零信息）。
+   *
+   * 剩下的：红包 / 转账 / 音乐 / 内容分享自己出文案：`JsonCardConverter` 会把它们统统叫
    * `[QQ小程序]`，红包还带上打不开的 `mqqapi://` 链接。
    * 只有 `[QQ小程序]` 这一档仍交给 `JsonCardConverter` —— 它给的标题 + 来源 + 描述 +
    * 链接 + 预览图更全；它也给不出内容时才落到 `[卡片消息]`。
    */
   private convertJsonCard(data: any): MessageContent | MessageContent[] {
     const payload = this.cardPayload(data)
+
+    switch (this.cardApp(payload, data)) {
+      case ANNOUNCE_APP:
+        return this.convertAnnounceCard(payload)
+      case MULTIMSG_APP:
+        return this.convertMultiMsgCard(payload)
+      case MAP_APP:
+        return this.convertMapCard(payload)
+    }
+
     const kind = this.detectCardKind(payload, data)
 
     // 只有两档值得交给 `JsonCardConverter`：
@@ -425,6 +506,116 @@ export class NapCatConverter extends BaseConverter {
     }
 
     return this.textSegment(this.buildCardText(payload, data, kind))
+  }
+
+  /** 卡片 json 顶层的 `app` 包名（段字段 `app` / `appid` 兜底），取不到返回空串。 */
+  private cardApp(payload: string, data?: any): string {
+    const parsed = this.tryParseJson(payload) as any
+    const app = parsed?.app ?? data?.app ?? data?.appid
+    return typeof app === 'string' ? app.trim() : ''
+  }
+
+  /**
+   * 群公告（`com.tencent.mannounce`）：标题与正文都是 **base64 编码的 UTF-8**，
+   * 藏在 `meta.mannounce.title` / `meta.mannounce.text` 里。
+   *
+   * 输出 `标题\n\n正文`（中间**空一行**，与 Q2TG `forwardHelper.ts:94` 一致）——
+   * 压成一行时正文会被整段吃掉，用户只看到 `[卡片消息] 群公告`。
+   */
+  private convertAnnounceCard(payload: string): MessageContent {
+    const parsed = this.tryParseJson(payload) as any
+    const announce = parsed?.meta?.mannounce ?? parsed?.meta?.announce ?? {}
+    const title = this.decodeBase64Text(this.asText(announce?.title))
+    const body = this.decodeBase64Text(this.asText(announce?.text))
+    const text = [title, body].filter(Boolean).join('\n\n')
+    if (text) {
+      return this.textSegment(text)
+    }
+    this.logger.warn({ app: ANNOUNCE_APP }, 'Announce card carried no decodable title/text')
+    return this.textSegment('[卡片消息] 群公告')
+  }
+
+  /**
+   * 合并转发（`com.tencent.multimsg`）：`meta.detail.resid` 就是 QQ 的合并转发 ID。
+   *
+   * 出**真转发**段（正文由 `TelegramSender.ensureForwardMessages()` 现取，`data.id` 即 `get_forward_msg` 的 ResID），
+   * 而不是把包名写进正文（`[卡片消息] com.tencent.multimsg`）。
+   */
+  private convertMultiMsgCard(payload: string): MessageContent {
+    const parsed = this.tryParseJson(payload) as any
+    const resid = this.asText(
+      parsed?.meta?.detail?.resid
+      ?? parsed?.meta?.detail?.resId
+      ?? parsed?.meta?.resid
+      ?? parsed?.resid,
+    )
+    if (resid) {
+      return { type: 'forward', data: { id: resid, messages: [] } }
+    }
+    this.logger.warn({ app: MULTIMSG_APP }, 'Merge-forward card carried no resid, degrade to placeholder')
+    return this.textSegment('[转发消息]')
+  }
+
+  /**
+   * 定位（`com.tencent.map`）：`meta["Location.Search"]` 给 `address` / `lat` / `lng`。
+   *
+   * 有坐标就出 `location` 段（TG 侧是真地图气泡），只有地址时退成一行 `[位置] 地址`。
+   */
+  private convertMapCard(payload: string): MessageContent {
+    const parsed = this.tryParseJson(payload) as any
+    const meta = parsed?.meta ?? {}
+    const location = meta['Location.Search']
+      ?? meta.Location?.Search
+      ?? meta.location?.search
+      ?? meta.location
+      ?? parsed?.location
+      ?? {}
+    const latitude = Number(location?.lat ?? location?.latitude)
+    const longitude = Number(location?.lng ?? location?.longitude ?? location?.lon)
+    const title = this.asText(location?.name ?? location?.title)
+    const address = this.asText(location?.address ?? location?.desc)
+
+    if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+      return {
+        type: 'location',
+        data: {
+          latitude,
+          longitude,
+          title: title || undefined,
+          address: address || undefined,
+        },
+      }
+    }
+    this.logger.warn({ app: MAP_APP }, 'Location card carried no usable lat/lng, degrade to text')
+    const label = address || title
+    return this.textSegment(label ? `[位置] ${this.truncateText(label, CARD_TITLE_LIMIT)}` : '[位置]')
+  }
+
+  /**
+   * base64（UTF-8）→ 文本。
+   *
+   * 只解「像 base64」的串：个别客户端把群公告的 title/text 直接给成明文，
+   * 硬解会得到一堆乱码；解出替换字符/控制字符时也退回原文。
+   */
+  private decodeBase64Text(raw: string): string {
+    const text = raw.trim()
+    if (!text || text.length < 4 || !/^[\w+/=\s-]+$/.test(text)) {
+      return text
+    }
+    try {
+      const binary = atob(text.replace(/\s+/g, ''))
+      const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
+      const decoded = new TextDecoder().decode(bytes).trim()
+      // 解出替换字符或裸控制字符 → 这串本来就不是 base64，别把乱码写进正文
+      const broken = [...decoded].some((char) => {
+        const code = char.codePointAt(0) ?? 0
+        return code === 0xFFFD || (code < 0x20 && code !== 0x09 && code !== 0x0A && code !== 0x0D)
+      })
+      return decoded && !broken ? decoded : text
+    }
+    catch {
+      return text
+    }
   }
 
   /**
@@ -458,23 +649,26 @@ export class NapCatConverter extends BaseConverter {
     const kind = forcedKind ?? this.detectCardKind(payload, data)
     const label = `[${CARD_LABELS[kind]}]`
     const title = this.extractCardTitle(payload, data)
+    // 一个字的标题都提不出来时，别把整段 xml/json 灌进 TG：留个标签就够。
+    // 原文只对**解析不出来的**卡片兜底（截断 500 字，至少能判断是不是重要卡片）；
+    // 结构解析成功、只是没有标题的卡片一律只留标签 —— 否则正文里会出现
+    // `[卡片消息] {"app":"com.tencent.multimsg",…}`，包名和协议字段对用户零信息。
+    const quoteRaw = !title && kind === 'card' && Boolean(payload.trim()) && !this.tryParseJson(payload)
     const head = title
       ? `${label} ${this.truncateText(title, CARD_TITLE_LIMIT)}`
-      // 一个字的标题都提不出来时，别把整段 xml/json 灌进 TG：留个标签就够，
-      // 认不出类别的场合再附上原文（截断），至少能判断是不是重要卡片。
-      : (kind === 'card' && payload.trim() ? `${label} ${this.truncateText(payload.trim(), CARD_RAW_LIMIT)}` : label)
+      : (quoteRaw ? `${label} ${this.truncateText(payload.trim(), CARD_RAW_LIMIT)}` : label)
 
     const url = CARD_LINK_KINDS.has(kind) ? this.extractCardUrl(payload, data) : undefined
     return url ? `${head}\n${url}` : head
   }
 
   /**
-   * 卡片类别的判据 —— 顺序就是优先级，**强特征先判，弱特征后退**：
+   * 卡片类别的判据 —— 顺序就是优先级，**结构证据先判，自由文本只能做软证据**：
    *
    *   1. 转账（brief 也是 `[QQ红包]` 开头，必须先分走）
-   *   2. 红包（文案 / 域名本身像红包）
-   *   3. 音乐 / 内容分享（落地域名属于 QQ音乐 / B站 …）
-   *   4. 小程序 / 公众号（`com.tencent.miniapp_01`、`[QQ小程序]`）
+   *   2. 红包：`REDPACKET_STRUCT` 单独成立；裸「红包」二字必须配 `WALLET_CARD_HINT` 才成立
+   *   3. 音乐 / 内容分享（落地域名属于 QQ音乐 / B站 / 公众号 / 视频号…）
+   *   4. 小程序（**只**认 `com.tencent.miniapp*`；`structmsg` 在第 3 步已归分享）
    *   5. serviceID（弱特征：146 = QQ 钱包）
    *   6. `[卡片消息]` 兜底
    *
@@ -506,23 +700,25 @@ export class NapCatConverter extends BaseConverter {
       return 'transfer'
     }
 
-    // 2) 红包：文案得像红包（转账已在上面分走）。
-    //    贺词（恭喜发财…）单看不算，得配上钱包卡片特征 —— 否则一条「恭喜发财」标题的
-    //    普通卡片就会被打成红包，又是一次错强标签。
-    if (REDPACKET_COPY.test(haystack) || (REDPACKET_COPY_HINT.test(haystack) && WALLET_CARD_HINT.test(haystack))) {
+    // 2) 红包：结构证据单独成立；文案（「红包」二字 / 贺词）只能当软证据，
+    //    必须配钱包特征 —— 否则一条标题里带「红包」的腾讯文档卡就会被打成红包。
+    const softRedpacket = REDPACKET_COPY.test(haystack) || REDPACKET_COPY_HINT.test(haystack)
+    if (REDPACKET_STRUCT.test(haystack) || (softRedpacket && WALLET_CARD_HINT.test(haystack))) {
       return 'redpacket'
     }
 
-    // 3) 音乐 / 内容分享：落地域名比 appid 可信
+    // 3) 音乐 / 内容分享：落地域名比 appid 可信；`structmsg` 这个壳一律算分享
     if (MUSIC_SHARE_HINT.test(haystack) || this.hasMusicMeta(payload)) {
       return 'music'
     }
-    if (CONTENT_SHARE_HINT.test(haystack)) {
+    if (CONTENT_SHARE_HINT.test(haystack) || STRUCT_SHARE_APP.test(haystack)) {
       return 'share'
     }
 
-    // 4) 小程序 / 公众号文章
-    if (/com\.tencent\.miniapp|QQ小程序|mini_?app|com\.tencent\.news|com\.tencent\.structmsg/i.test(haystack)) {
+    // 4) 小程序：**只**认 `com.tencent.miniapp*`。
+    //    `com.tencent.structmsg` 不是小程序（公众号文章 / 视频号 / 资讯卡都套这个壳），
+    //    它已经在第 3 步落到 `share`，这里再收一次就会把三类内容全叫成 `[QQ小程序]`。
+    if (/com\.tencent\.miniapp|QQ小程序|mini_?app/i.test(haystack)) {
       return 'miniapp'
     }
 
@@ -640,10 +836,13 @@ export class NapCatConverter extends BaseConverter {
   /**
    * 卡片标题。候选顺序（先命中先用）：
    *   `data.title` → xml `<title>` → xml `brief` → json `prompt` → json `meta.*.title/desc`
-   *   → `<summary>` → `data.desc` → `app`（最后的保底，仍然是可读字符串）
+   *   → `<summary>` → `data.desc`
    *
    * `brief` 是 QQ 会话列表里显示的那句话（`brief="[QQ红包]恭喜发财，大吉大利"`），
    * `<title>` 被清空时它是唯一还有信息量的字段。
+   *
+   * **绝不把包名当标题**：退到 `app` / `appid` 会让用户看到 `[卡片消息] com.tencent.multimsg`，
+   * 一个字都读不懂。包名只进日志（原始 `data` 已由 `logger.debug` 落盘），不进正文。
    */
   private extractCardTitle(payload: string, data?: any): string | undefined {
     const candidates: string[] = []
@@ -684,8 +883,6 @@ export class NapCatConverter extends BaseConverter {
     if (typeof data?.desc === 'string') {
       candidates.push(data.desc)
     }
-
-    candidates.push(this.asText((parsed as any)?.app), this.asText(data?.appid))
 
     for (const candidate of candidates) {
       const title = this.normalizeCardTitle(candidate)
@@ -779,6 +976,224 @@ export class NapCatConverter extends BaseConverter {
       .replace(/&#39;|&apos;/g, '\'')
       .replace(/&#(\d+);/g, (_match, code: string) => String.fromCharCode(Number(code)))
       .replace(/&amp;/g, '&')
+  }
+
+  // ── 群接龙 ────────────────────────────────────────────────────────────────
+  //
+  // 判据（任一命中）：
+  //   1. 文本里出现腾讯的占位提示 `[该接龙表情不支持查看，请使用QQ最新版本]`（Q2TG 的等值判据）；
+  //   2. json/xml 原文里同时有「接龙」和 `chained` / `multimsg` 这类结构化标记。
+  //
+  // 参与人按「先结构化、后文本」取：
+  //   - json 里 `users` / `members` / `list` / `content` 之类的数组 → `nick` / `name` / `uin`；
+  //   - 文本里 `1. 张三` 这种带编号的行。
+  //
+  // 输出**永不含腾讯那句提示词**，也永不为空；一个参与人都提不出来时至少是 `[接龙] 主题`。
+
+  /** 接龙消息 → 一整段可读文本；不是接龙返回 `null`（调用方据此不动 content）。 */
+  private renderChainMessage(segments: any[], content: MessageContent[], rawMessage?: string): string | null {
+    if (!this.isChainMessage(segments, content, rawMessage)) {
+      return null
+    }
+
+    const payloads = segments
+      .map((segment: any) => segment?.data?.data)
+      .filter((payload: any): payload is string => typeof payload === 'string' && payload.trim().length > 0)
+
+    // 正文文本 + raw_message：接龙的行有时只在 raw_message 里（CQ 串那种形态）
+    const text = [
+      ...this.chainTexts(content),
+      typeof rawMessage === 'string' ? rawMessage : '',
+    ].filter(Boolean).join('\n')
+
+    const title = this.extractChainTitle(payloads, text)
+    const participants = this.extractChainParticipants(payloads, text, title)
+
+    const head = title ? `[接龙] ${this.truncateText(title, CHAIN_TITLE_LIMIT)}` : '[接龙]'
+    const lines = participants
+      .slice(0, CHAIN_MAX_LINES)
+      .map((name, index) => `${index + 1}. ${name}`)
+
+    if (participants.length === 0) {
+      return head
+    }
+    return [head, ...lines, `共 ${participants.length} 人`].join('\n')
+  }
+
+  /** 是不是接龙：文本（或卡片原文）里的腾讯提示词，或卡片原文里的结构化接龙标记。 */
+  private isChainMessage(segments: any[], content: MessageContent[], rawMessage?: string): boolean {
+    const text = [...this.chainTexts(content), typeof rawMessage === 'string' ? rawMessage : ''].join('\n')
+    if (CHAIN_HINT.test(text)) {
+      return true
+    }
+    // 只有「带接龙字样 + 结构化标记」才算：群里随手打一句「明天接龙」不该被改写成卡片
+    return segments.some((segment: any) => {
+      const payload = segment?.data?.data
+      if (typeof payload !== 'string') {
+        return false
+      }
+      if (CHAIN_HINT.test(payload)) {
+        return true
+      }
+      return /接龙/.test(payload) && CHAIN_APP_HINT.test(payload)
+    })
+  }
+
+  /** 已转换内容里的全部文本（卡片已渲染成 `[卡片消息] …`，也能当主题来源）。 */
+  private chainTexts(content: MessageContent[]): string[] {
+    return content
+      .filter(item => item.type === 'text')
+      .map(item => String((item.data as any)?.text ?? ''))
+      .filter(text => text.trim().length > 0)
+  }
+
+  /** 接龙主题：卡片标题（json `prompt` / `meta.*.title`、xml `<title>`）→ 文本首行 → undefined。 */
+  private extractChainTitle(payloads: string[], text: string): string | undefined {
+    for (const payload of payloads) {
+      const title = this.extractCardTitle(payload)
+      if (title) {
+        return this.cleanChainTitle(title)
+      }
+    }
+    for (const line of text.split(/\r?\n/)) {
+      if (CHAIN_HINT.test(line) || CHAIN_ENTRY_LINE.test(line.trim())) {
+        continue
+      }
+      const title = this.cleanChainTitle(line)
+      if (title) {
+        return title
+      }
+    }
+    return undefined
+  }
+
+  /** 主题清洗：去掉 `#接龙` / `[群接龙]` / `接龙：` 前缀、卡片标签与那半句腾讯提示词。 */
+  private cleanChainTitle(raw: string): string {
+    const text = this.decodeXmlEntities(String(raw ?? ''))
+      .replace(/\[?该接龙表情不支持查看[^\]]*\]?/g, ' ')
+      .replace(/^\s*\[卡片消息\]\s*/, '')
+      .replace(/^\s*\[QQ小程序\]\s*/, '')
+      .replace(/^\s*[#＃]?\s*[【[［]?\s*群?接龙\s*[】\]］]?\s*[:：]?\s*/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    // 主题只剩包名（`com.tencent.multimsg`）时不算主题：那不是给人看的
+    if (!text || /^com\.tencent\./i.test(text)) {
+      return ''
+    }
+    return text
+  }
+
+  /** 参与人清单：结构化字段优先，其次文本里的编号行。去重、去提示词、去主题行。 */
+  private extractChainParticipants(payloads: string[], text: string, title?: string): string[] {
+    const names: string[] = []
+    for (const payload of payloads) {
+      const parsed = this.tryParseJson(payload)
+      if (parsed && typeof parsed === 'object') {
+        this.collectChainEntries(parsed, names)
+      }
+    }
+    names.push(...this.chainEntriesFromText(text))
+
+    const unique: string[] = []
+    const seen = new Set<string>()
+    for (const name of names) {
+      const cleaned = this.cleanChainEntry(name)
+      if (!cleaned || CHAIN_HINT.test(cleaned) || seen.has(cleaned)) {
+        continue
+      }
+      // 主题行（`#接龙 春游` / 和标题一模一样的那行）不是参与人
+      if (title && cleaned === title) {
+        continue
+      }
+      if (/^[#＃]?\s*[【[［]?\s*群?接龙/.test(cleaned)) {
+        continue
+      }
+      seen.add(cleaned)
+      unique.push(cleaned)
+    }
+    return unique
+  }
+
+  /**
+   * 深挖 json 里的参与人数组。
+   *
+   * 只在键名像「名单」（`users` / `members` / `list` / `content` …）时才展开 ——
+   * 接龙报文里还有一堆 `config` / `ver` / 表情字段，乱翻会把整个 json 当参与人。
+   */
+  private collectChainEntries(node: any, out: string[], depth = 0): void {
+    if (!node || typeof node !== 'object' || depth > 6) {
+      return
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (Array.isArray(value) && CHAIN_LIST_KEYS.test(key)) {
+        for (const entry of value) {
+          this.pushChainEntry(entry, out)
+        }
+        continue
+      }
+      if (value && typeof value === 'object') {
+        this.collectChainEntries(value, out, depth + 1)
+      }
+    }
+  }
+
+  /** 单个数组项 → 参与人名（字符串按行拆；对象取昵称类字段）。 */
+  private pushChainEntry(entry: any, out: string[]): void {
+    if (typeof entry === 'string') {
+      if (entry.includes('\n')) {
+        out.push(...this.chainEntriesFromText(entry))
+        return
+      }
+      out.push(entry)
+      return
+    }
+    if (Array.isArray(entry)) {
+      for (const item of entry) {
+        this.pushChainEntry(item, out)
+      }
+      return
+    }
+    if (entry && typeof entry === 'object') {
+      for (const key of ['nick', 'nickname', 'name', 'card', 'text', 'title', 'uin', 'user_id', 'userId', 'qq', 'uid']) {
+        const value = (entry as any)[key]
+        if (typeof value === 'string' && value.trim()) {
+          out.push(value)
+          return
+        }
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          out.push(String(value))
+          return
+        }
+      }
+    }
+  }
+
+  /** 文本里的参与人：`1. 张三` 这类编号行（顺手去掉行尾的「接龙」标记）。 */
+  private chainEntriesFromText(text: string): string[] {
+    const out: string[] = []
+    for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || CHAIN_HINT.test(line)) {
+        continue
+      }
+      const matched = line.match(CHAIN_ENTRY_LINE)
+      if (matched) {
+        out.push(matched[2])
+      }
+    }
+    return out
+  }
+
+  /** 单个参与人清洗：去 `[图片]` 之类的占位、压空白、掐长度。 */
+  private cleanChainEntry(raw: string): string {
+    const text = this.decodeXmlEntities(String(raw ?? ''))
+      .replace(/\[该接龙表情不支持查看[^\]]*\]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!text || /^\[(图片|视频|语音|文件|表情|卡片消息)\]$/.test(text)) {
+      return ''
+    }
+    return this.truncateText(text, CHAIN_TITLE_LIMIT)
   }
 
   private truncateText(text: string, maxLength = 500): string {

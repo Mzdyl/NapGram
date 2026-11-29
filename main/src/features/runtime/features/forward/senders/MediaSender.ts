@@ -12,6 +12,7 @@ import {
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { appendAmapLink, gcj02ToWgs84 } from '../utils/geo.js'
 
 const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳', '🎰'])
 
@@ -188,6 +189,10 @@ export class MediaSender {
   /**
    * Send location or venue to Telegram
    *
+   * **坐标系**：QQ 的位置是 GCJ-02（火星坐标），Telegram 按 WGS-84 解算。直接把 QQ 的
+   * 经纬度发出去，地图上会落在 300~600 米外；所以发给 TG 的一律是 `gcj02ToWgs84()`
+   * 之后的值。正文里的高德回链反过来用**原始 GCJ** —— `uri.amap.com` 吃的就是 GCJ。
+   *
    * `caption` 是**已经合成好的**正文（文字在上、地图在下）：昵称由调用方那张卡片承担，
    * 所以正常路径这里只拿到用户正文；只有卡片发不出去时才会以 `🔴昵称:` 开头。
    */
@@ -197,23 +202,30 @@ export class MediaSender {
       return null
     }
 
+    // 原始 GCJ 坐标：只用于高德回链，绝不直接发给 TG
+    const gcjLat = Number(loc.latitude)
+    const gcjLng = Number(loc.longitude)
+    const { latitude, longitude } = gcj02ToWgs84(gcjLat, gcjLng)
+
     const isVenue = Boolean((loc.title && loc.title.trim()) || (loc.address && loc.address.trim()))
     const mediaInput = isVenue
       ? {
           type: 'venue',
-          latitude: loc.latitude,
-          longitude: loc.longitude,
+          latitude,
+          longitude,
           title: loc.title || '位置',
           address: loc.address || '',
           source: { provider: 'qq', id: '', type: '' },
         }
       : {
           type: 'geo',
-          latitude: loc.latitude,
-          longitude: loc.longitude,
+          latitude,
+          longitude,
         }
 
-    const captionText = caption && caption.trim() ? caption : undefined
+    // 正文末尾补一行「在高德地图中查看」：境外坐标不追加（`.ts` 里的约定见 geo.ts）
+    const withLink = appendAmapLink(caption, gcjLat, gcjLng, loc.title || loc.address)
+    const captionText = withLink && withLink.trim() ? withLink : undefined
     const sendParams: any = telegramSend.applyTelegramReplyTo({
       caption: captionText,
       // 文字在上、地图在下（sendMedia 的翻转参数叫 invert，不是 invertMedia）

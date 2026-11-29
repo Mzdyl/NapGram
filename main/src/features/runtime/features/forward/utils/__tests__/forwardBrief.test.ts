@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   FORWARD_BRIEF_ELLIPSIS,
   FORWARD_BRIEF_EMPTY_PREVIEW,
@@ -14,6 +17,45 @@ function segmentMessage(name: string, text: string, extraSegments: any[] = []) {
   return {
     userName: name,
     segments: [...extraSegments, { type: 'text', data: { text } }],
+  }
+}
+
+/**
+ * 真实 NapCat 报文只在 message-kit 里有一份（别复制第二份）。
+ * 简报的判据必须和正文同源，所以测试也读**同一批 fixture**，而不是手写 `{"app":…}` ——
+ * 手写报文的首键是 `"app"`，真实报文的首键是 `"ver"`，这正是 §6-4 那个假绿。
+ */
+const FIXTURE_DIR = (() => {
+  const relative = ['packages', 'utilities', 'message-kit', 'src', 'converters', '__tests__', 'fixtures']
+  let dir = dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 12; depth++) {
+    if (existsSync(join(dir, ...relative))) {
+      return join(dir, ...relative)
+    }
+    dir = dirname(dir)
+  }
+  throw new Error(`card fixtures not found from ${fileURLToPath(import.meta.url)}`)
+})()
+
+/** 读一份真实 NapCat 报文 */
+function loadCard(name: string) {
+  return JSON.parse(readFileSync(join(FIXTURE_DIR, name), 'utf8'))
+}
+
+/**
+ * 真实报文 → 简报输入，映射与 `TelegramSender.forwardElemToContent` 一致：
+ * `json` 段会被**摊成纯文本**（`{ type:'text', data:{ text: <原文> } }`），
+ * 其余段原样带 `data` 过来。简报必须能从这两条来路里认出同一张卡。
+ */
+function forwardedEntry(name: string) {
+  const event = loadCard(name)
+  const segments = event.message.map((segment: any) => segment.type === 'json'
+    ? { type: 'text', data: { text: String(segment.data?.data ?? '') } }
+    : { type: segment.type, data: segment.data })
+  return {
+    id: String(event.message_id),
+    sender: { id: String(event.user_id), name: event.sender.nickname },
+    content: segments,
   }
 }
 
@@ -152,50 +194,57 @@ describe('formatForwardBrief', () => {
 })
 
 /**
- * 合并转发内部的卡片占位：正文那边已经会出 `[红包] …`，
- * 简报这边不能只剩 `[消息]`（否则同一条消息在正文和简报里两副面孔）。
+ * 合并转发内部的卡片：正文那边已经会出 `[红包] …` / `[分享] …`，
+ * 简报这边必须是**同一档标签**，而且必须认得出**真实 NapCat 报文**
+ * （`{"ver":…}` 开头，不是手写的 `{"app":…}`）。
  */
-describe('formatForwardBrief - 卡片（红包 / 转账 / 小程序）', () => {
-  const REDPACKET_XML = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
-    + '<msg serviceID="35" templateID="1" action="web" brief="[QQ红包]恭喜发财，大吉大利" '
-    + 'sourceMsgId="0" url="https://h5.qianbao.qq.com/redpacket/index.html" flag="0" adverSign="0" multiMsgFlag="0">'
-    + '<item layout="2"><picture cover="http://gchat.qpic.cn/a.png" w="0" h="0" />'
-    + '<title>恭喜发财，大吉大利</title><summary>群红包</summary></item>'
-    + '<source name="QQ钱包" icon="" action="app" appid="-1" /></msg>'
+describe('formatForwardBrief - 卡片（真实 NapCat 报文）', () => {
+  /** 简报预览（放大 previewLength，才能比到完整的「标签 + 标题」） */
+  const previewOf = (name: string) => normalizeForwardMessages([forwardedEntry(name)], 200)[0].preview
 
-  const REDPACKET_JSON = JSON.stringify({
-    app: 'com.tencent.miniapp_01',
-    prompt: '[QQ红包]恭喜发财，大吉大利',
-    meta: { detail_1: { appid: '1109937557', title: 'QQ红包', desc: '恭喜发财，大吉大利' } },
+  it('labels a real B站分享卡 as [分享]（首键是 "ver"，不许掉成 [卡片消息]）', () => {
+    // 真实报文：`{"ver":"1.0.0.19",…,"app":"com.tencent.miniapp_01","qqdocurl":"bili2233.cn/…"}`
+    expect(previewOf('share-bilibili-json.json')).toBe('[分享] 《绝区零》挽昼EP | Triple Threat')
   })
 
-  const TRANSFER_XML = '<msg serviceID="146" brief="[QQ红包] 转账 ￥90" url="https://h5.qianbao.qq.com/transfer">'
-    + '<item layout="2"><title>转账 ￥90</title><summary>点击收取</summary></item></msg>'
-
-  it('labels an xml red packet segment instead of dropping the line', () => {
-    const [line] = normalizeForwardMessages([
-      { userName: '张三', segments: [{ type: 'xml', data: { data: REDPACKET_XML } }] },
-    ])
-
-    expect(line.preview.startsWith('[红包] ')).toBe(true)
-    expect(line.preview).toContain('恭喜发财')
+  it('labels a real QQ音乐分享卡 as [QQ音乐]', () => {
+    expect(previewOf('music-qqmusic-json.json')).toBe('[QQ音乐] 周杰伦 - 晴天')
   })
 
-  it('labels a transfer xml as [转账], not as a red packet', () => {
-    const [line] = normalizeForwardMessages([
-      { userName: '张三', segments: [{ type: 'xml', data: { data: TRANSFER_XML } }] },
-    ])
-
-    expect(line.preview.startsWith('[转账] ')).toBe(true)
+  it('labels a real 红包 json 卡 as [红包]（结构线索只有 mqqapi://redbag）', () => {
+    expect(previewOf('redpacket-json.json')).toBe('[红包] 恭喜发财，大吉大利')
   })
 
-  it('labels a card that upstream already flattened into raw json text', () => {
-    const [line] = normalizeForwardMessages([
-      { id: '1', sender: { id: '2', name: '李四' }, content: [{ type: 'text', data: { text: REDPACKET_JSON } }] },
-    ])
+  it('labels a real 红包 xml 卡 as [红包]，转账 xml 卡 as [转账]', () => {
+    expect(previewOf('redpacket-xml.json')).toBe('[红包] 恭喜发财，大吉大利')
+    expect(previewOf('redpacket-xml-empty-title.json')).toBe('[红包] 恭喜发财')
+    expect(previewOf('transfer-xml.json')).toBe('[转账] 转账 ￥90')
+  })
 
-    expect(line.preview.startsWith('[红包] ')).toBe(true)
-    expect(line.preview).not.toContain('{')
+  it('labels a real miniapp card as [QQ小程序] and an unknown xml card as [卡片消息]', () => {
+    expect(previewOf('miniapp-json.json')).toBe('[QQ小程序] 哔哩哔哩')
+    expect(previewOf('unknown-card-xml.json')).toBe('[卡片消息] 周末团建去哪')
+  })
+
+  it('never calls a document card a red packet just because its title says 红包', () => {
+    // 真实报文：`brief="[文件] 春节红包统计.xlsx"`（腾讯文档），与红包无关
+    const preview = previewOf('card-doc-share-redpacket-word.json')
+
+    expect(preview).toBe('[卡片消息] 春节红包统计')
+    expect(preview).not.toContain('[红包]')
+  })
+
+  it('labels structmsg（公众号文章 / 视频号）as [分享], never [QQ小程序]', () => {
+    const lines = normalizeForwardMessages([
+      forwardedEntry('card-structmsg-article.json'),
+      forwardedEntry('card-structmsg-channels.json'),
+    ], 200)
+
+    expect(lines[0].preview).toBe('[分享] 一篇文章的标题')
+    expect(lines[1].preview).toBe('[分享] 一个视频号视频')
+    for (const line of lines) {
+      expect(line.preview).not.toContain('小程序')
+    }
   })
 
   it('labels miniapp and unknown card segments', () => {
@@ -216,31 +265,6 @@ describe('formatForwardBrief - 卡片（红包 / 转账 / 小程序）', () => {
     ])
 
     expect(line.preview).toBe('恭喜发财')
-  })
-
-  it('labels a B站 / QQ音乐 分享 card as [分享] / [QQ音乐], never [红包]', () => {
-    // 正文那边（message-kit `NapCatConverter`）已经按落地域名定性，简报必须同一档标签
-    const BILIBILI = JSON.stringify({
-      app: 'com.tencent.miniapp_01',
-      prompt: '[QQ小程序]《绝区零》挽昼EP | Triple Threat',
-      meta: { detail_1: { appid: '1109937557', title: '哔哩哔哩', qqdocurl: 'https://bili2233.cn/oeL9HMS?share_medium=android' } },
-    })
-    const QQ_MUSIC = JSON.stringify({
-      app: 'com.tencent.miniapp_01',
-      prompt: '[QQ小程序]周杰伦 - 晴天',
-      meta: { detail_1: { title: 'QQ音乐', qqdocurl: 'https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV' } },
-    })
-
-    const lines = normalizeForwardMessages([
-      { userName: '张三', segments: [{ type: 'json', data: { data: BILIBILI } }] },
-      { userName: '李四', segments: [{ type: 'json', data: { data: QQ_MUSIC } }] },
-    ])
-
-    expect(lines[0].preview.startsWith('[分享] ')).toBe(true)
-    expect(lines[1].preview.startsWith('[QQ音乐] ')).toBe(true)
-    for (const line of lines) {
-      expect(line.preview).not.toContain('红包')
-    }
   })
 
   it('labels an xml card that upstream flattened into an empty text segment', () => {

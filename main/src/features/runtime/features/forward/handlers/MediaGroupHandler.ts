@@ -1,6 +1,7 @@
 import type { Message } from '@mtcute/core'
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { Instance, IQQClient } from '../../../runtime-types.js'
+import type { ForwardFailureNotice } from './TelegramMessageHandler.js'
 import type { SenderHeader } from './senderHeader.js'
 import { messageConverter } from '@napgram/message-kit'
 import { getLogger } from '../../../capabilities/logging.js'
@@ -70,6 +71,11 @@ export class MediaGroupHandler {
     private readonly mapper = new ForwardMapper(),
     /** 消息所属实例：贴纸下载要用它自己的 TG 客户端，不能落到 converter 的全局单例上。 */
     private readonly instance?: Instance,
+    /**
+     * TG 侧失败回执出口（与单条消息共用同一个节流表）。相册是 TG 侧发起的，
+     * 失败提示必须回到 TG —— 发进 QQ 群等于没提示。
+     */
+    private readonly failureNotice?: ForwardFailureNotice,
   ) { }
 
   /** 传给 converter 的下载上下文。 */
@@ -115,9 +121,24 @@ export class MediaGroupHandler {
 
   /**
    * R13 · 失败可见化：整条相册静默消失是旧行为（只 `logger.error`），群里/私聊里什么都看不到，
-   * 发送方以为已经发出去。现在至少回一条文本，把原因带到 QQ 侧。
+   * 发送方以为已经发出去。现在至少回一条文本。
+   *
+   * 出口按方向选：相册由 TG 用户发起 → **在 TG 里 reply 那条相册消息**（5 分钟节流，
+   * 与单条消息共用一个窗口）；TG 出口整个不可用时才退回原来的 QQ 回执。
    */
-  private async sendFailureNotice(pair: any, reason: string): Promise<void> {
+  private async sendFailureNotice(pair: any, reason: string, tgMsgId?: string | number): Promise<void> {
+    if (this.failureNotice) {
+      const outcome = await this.failureNotice({
+        direction: 'tg2qq',
+        text: `❌ 发送到 QQ 失败：相册（${reason}）`,
+        chatId: pair?.tgChatId,
+        messageId: tgMsgId,
+        threadId: pair?.tgThreadId,
+      })
+      if (outcome !== 'failed')
+        return
+    }
+
     const qqRoomId = String(pair?.qqRoomId ?? '')
     if (!qqRoomId) {
       logger.warn('[MediaGroup] no qqRoomId, cannot deliver failure notice')
@@ -174,6 +195,8 @@ export class MediaGroupHandler {
   private async sendIndividually(messages: Message[], pair: any): Promise<void> {
     let failed = 0
     let lastReason = 'unknown'
+    // 回执要 reply 相册里最后那条（TG 侧看得见的那条），别只往 QQ 甩一句。
+    let lastTgMsgId: string | number | undefined
 
     for (const msg of messages) {
       try {
@@ -187,6 +210,7 @@ export class MediaGroupHandler {
         if (body.length === 0) {
           failed++
           lastReason = '没有可发送的媒体'
+          lastTgMsgId = msg.id
           continue
         }
         // 逐条发送时每条都是独立气泡，所以这里和单图路径完全一致（含头像卡）。
@@ -209,18 +233,20 @@ export class MediaGroupHandler {
         else {
           failed++
           lastReason = String((receipt as any)?.error || 'unknown')
+          lastTgMsgId = msg.id
           logger.warn(`[MediaGroup] individual send rejected: tg=${msg.id} reason=${lastReason}`)
         }
       }
       catch (e) {
         failed++
         lastReason = describeError(e)
+        lastTgMsgId = msg.id
         logger.error(`[MediaGroup] individual send failed: tg=${msg.id}`, e)
       }
     }
 
     if (failed > 0)
-      await this.sendFailureNotice(pair, `${failed}/${messages.length} 条未送达：${lastReason}`)
+      await this.sendFailureNotice(pair, `${failed}/${messages.length} 条未送达：${lastReason}`, lastTgMsgId)
   }
 
   private scheduleFlush(groupId: string): void {
@@ -296,6 +322,9 @@ export class MediaGroupHandler {
     // Sort by message ID to preserve order
     buffer.messages.sort((a, b) => a.id - b.id)
 
+    // 失败提示 reply 相册里的最后一条：TG 用户就在那条旁边，看得见。
+    const noticeTgMsgId = buffer.messages[buffer.messages.length - 1]?.id
+
     // R13: 兜底 —— 缓冲里只要有遮罩就整组拆开单发（handleMediaGroup 已经在入缓冲前拦掉，
     // 这里防的是同组消息乱序/竞态时把遮罩合并进来）。
     if (buffer.messages.some(msg => this.messageHasSpoiler(msg))) {
@@ -305,7 +334,7 @@ export class MediaGroupHandler {
       }
       catch (e) {
         logger.error(`[MediaGroup] Failed to send group ${groupId} individually:`, e)
-        await this.sendFailureNotice(buffer.pair, describeError(e))
+        await this.sendFailureNotice(buffer.pair, describeError(e), noticeTgMsgId)
       }
       return
     }
@@ -333,7 +362,7 @@ export class MediaGroupHandler {
       // 至少让 QQ 侧看到「这条相册没送到」。
       if (napCatSegments.length === 0 && !caption) {
         logger.warn(`[MediaGroup] group ${groupId} produced no sendable content`)
-        await this.sendFailureNotice(buffer.pair, '没有可发送的媒体')
+        await this.sendFailureNotice(buffer.pair, '没有可发送的媒体', noticeTgMsgId)
         return
       }
 
@@ -374,13 +403,13 @@ export class MediaGroupHandler {
         // R13: 回执失败以前什么都不做（用户侧完全静默）。
         const reason = String((receipt as any)?.error || 'unknown')
         logger.warn(`[MediaGroup] Flush of group ${groupId} rejected by QQ: ${reason}`)
-        await this.sendFailureNotice(buffer.pair, reason)
+        await this.sendFailureNotice(buffer.pair, reason, noticeTgMsgId)
       }
     }
     catch (error) {
       logger.error(`[MediaGroup] Failed to flush group ${groupId}:`, error)
-      // R13: 异常也不静默 —— 相册没送到时 QQ 侧必须看到一句话。
-      await this.sendFailureNotice(buffer.pair, describeError(error))
+      // R13: 异常也不静默 —— 相册没送到时必须让人看见一句话。
+      await this.sendFailureNotice(buffer.pair, describeError(error), noticeTgMsgId)
     }
   }
 

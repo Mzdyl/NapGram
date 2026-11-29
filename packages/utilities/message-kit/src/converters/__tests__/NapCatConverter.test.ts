@@ -648,4 +648,244 @@ describe('napCatConverter', () => {
       expect(text).toBe('[分享] 某个视频\nhttps://b23.tv/av123456')
     })
   })
+
+  // 卡片判据的「真值来源」：**结构证据优先于自由文本**。
+  //
+  // 两处同族硬伤（research/reports/cmp-cards.md §6-1 / §6-2 / §6-3）：
+  //   1. 裸「红包」二字算强证据 → 一条腾讯文档卡 `[红包] 春节红包统计` 被标成红包；
+  //   2. `com.tencent.structmsg` 被归进 miniapp → 公众号文章 / 视频号 / 资讯卡全变 `[QQ小程序]`。
+  describe('card taxonomy: 结构证据优先', () => {
+    /** 单段消息 → content 段数组 */
+    const convertSegment = (segment: any) => {
+      const converter = new NapCatConverter()
+      return converter.fromNapCat({
+        message_id: 41,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: [segment],
+      } as any).content
+    }
+    const textOfSegment = (segment: any) => String(convertSegment(segment)[0].data.text)
+
+    it('红包只认结构证据：标题里带「红包」的腾讯文档卡落回 [卡片消息]', () => {
+      // 真实报文：`brief="[文件] 春节红包统计.xlsx"`（腾讯文档表格），与红包毫无关系
+      expect(fixtureTextOf('card-doc-share-redpacket-word.json'))
+        .toBe('[卡片消息] 春节红包统计\nhttps://docs.qq.com/sheet/ABC')
+    })
+
+    it('裸「红包」二字单独出现不算红包（缺钱包结构）', () => {
+      const text = textOfSegment({
+        type: 'xml',
+        data: { data: '<msg serviceID="35" brief="[红包] 某活动" url="https://example.com/a"><title>某活动</title></msg>' },
+      })
+
+      expect(text).toBe('[卡片消息] 某活动\nhttps://example.com/a')
+    })
+
+    it('红包 json 卡靠 mqqapi://redbag 这条结构证据立住', () => {
+      // 整份报文只有 `url:"mqqapi://redbag/open?…"` 一处结构线索，漏了它红包就掉档
+      expect(fixtureTextOf('redpacket-json.json')).toBe('[红包] 恭喜发财，大吉大利')
+    })
+
+    it('结构证据齐备时「恭喜发财」这类软证据才升档', () => {
+      const text = textOfSegment({
+        type: 'xml',
+        data: { data: '<msg serviceID="146" url="https://h5.qianbao.qq.com/index.html"><title>恭喜发财，大吉大利</title></msg>' },
+      })
+
+      expect(text).toBe('[红包] 恭喜发财，大吉大利')
+    })
+
+    it('structmsg（公众号文章）归 [分享]，不是 [QQ小程序]', () => {
+      expect(fixtureTextOf('card-structmsg-article.json'))
+        .toBe('[分享] 一篇文章的标题\nhttps://mp.weixin.qq.com/s/AbCdEf')
+    })
+
+    it('structmsg（视频号）同样归 [分享]', () => {
+      expect(fixtureTextOf('card-structmsg-channels.json'))
+        .toBe('[分享] 一个视频号视频\nhttps://channels.weixin.qq.com/x')
+    })
+
+    it('miniapp 只认 com.tencent.miniapp（structmsg 不再混进来）', () => {
+      const text = textOfSegment({
+        type: 'json',
+        data: { data: JSON.stringify({ app: 'com.tencent.structmsg', prompt: '[分享]资讯', meta: { news: { title: '资讯', jumpUrl: 'https://example.com/news/1' } } }) },
+      })
+
+      expect(text.startsWith('[分享]')).toBe(true)
+      expect(text).not.toContain('小程序')
+    })
+
+    it('群公告输出「标题\\n\\n正文」（base64 解码，正文不再被吃掉）', () => {
+      // 探针 C：`meta.mannounce.title/text` 是 base64，Q2TG 也是这么解的
+      expect(fixtureTextOf('card-mannounce.json')).toBe('群公告\n\n今晚八点发红包，记得来')
+    })
+
+    it('合并转发卡出真转发段（resid 就是 get_forward_msg 的 ResID）', () => {
+      const content = contentOfFixture('card-multimsg.json')
+
+      expect(content).toHaveLength(1)
+      expect(content[0]).toEqual({ type: 'forward', data: { id: 'RESID_ABC==', messages: [] } })
+    })
+
+    it('定位卡出 location 段（地址 + 经纬度）', () => {
+      const content = contentOfFixture('card-map.json')
+
+      expect(content).toHaveLength(1)
+      expect(content[0].type).toBe('location')
+      expect(content[0].data).toEqual({
+        latitude: 39.983424,
+        longitude: 116.322987,
+        title: '中关村',
+        address: '北京市海淀区中关村大街1号',
+      })
+    })
+
+    it('没有地址只有坐标的定位卡照样出 location 段', () => {
+      const content = convertSegment({
+        type: 'json',
+        data: { data: JSON.stringify({ app: 'com.tencent.map', meta: { 'Location.Search': { lat: '31.2', lng: '121.4' } } }) },
+      })
+
+      expect(content[0].type).toBe('location')
+      expect(content[0].data).toMatchObject({ latitude: 31.2, longitude: 121.4 })
+    })
+
+    it('包名不进正文：结构解析成功但没标题的卡片只留 [卡片消息]', () => {
+      const text = textOfSegment({
+        type: 'json',
+        data: { data: JSON.stringify({ app: 'com.tencent.some_card', ver: '0.0.0.1', desc: '' }) },
+      })
+
+      expect(text).toBe('[卡片消息]')
+      expect(text).not.toContain('com.tencent')
+    })
+
+    it('合并转发卡缺 resid 时也不把包名当标题', () => {
+      const text = textOfSegment({
+        type: 'json',
+        data: { data: JSON.stringify({ app: 'com.tencent.multimsg', prompt: '[聊天记录]', meta: { detail: {} } }) },
+      })
+
+      expect(text).toBe('[转发消息]')
+    })
+  })
+})
+
+/**
+ * 群接龙：QQ 把接龙压成「一条 json 卡片 + 一句腾讯占位提示」。
+ * 关键行为：**那句提示词绝不出现在输出里**，参与人有就列、没有就只剩 `[接龙] 标题`。
+ */
+describe('群接龙 (chain message)', () => {
+  const CHAIN_HINT = '[该接龙表情不支持查看，请使用QQ最新版本]'
+
+  const buildChainMessage = (segments: any[], extra: Record<string, any> = {}) => ({
+    message_id: 9001,
+    message_type: 'group',
+    time: 1,
+    group_id: 887766,
+    sender: { user_id: 1, nickname: 'N' },
+    message: segments,
+    ...extra,
+  })
+
+  const textOfMessage = (segments: any[], extra: Record<string, any> = {}) => {
+    const content = new NapCatConverter().fromNapCat(buildChainMessage(segments, extra) as any).content
+    expect(content.length).toBe(1)
+    expect(content[0].type).toBe('text')
+    return String(content[0].data.text)
+  }
+
+  const chainCard = (payload: Record<string, any>) => ({
+    type: 'json',
+    data: { data: JSON.stringify(payload) },
+  })
+
+  it('腾讯提示词不进正文：只剩一句提示时输出 `[接龙]`', () => {
+    const text = textOfMessage([{ type: 'text', data: { text: CHAIN_HINT } }])
+
+    expect(text).toBe('[接龙]')
+    expect(text).not.toContain('该接龙表情不支持查看')
+    expect(text).not.toContain('QQ最新版本')
+  })
+
+  it('从文本里解析 `1. 张三` 编号行，主题取首行', () => {
+    const text = textOfMessage([{
+      type: 'text',
+      data: { text: `#接龙 周五团建报名\n1. 张三\n2. 李四\n3. 王五\n${CHAIN_HINT}` },
+    }])
+
+    expect(text).toBe('[接龙] 周五团建报名\n1. 张三\n2. 李四\n3. 王五\n共 3 人')
+  })
+
+  it('卡片原文里带参与人数组时走结构化提取（nick/name/uin 都认）', () => {
+    const text = textOfMessage([
+      chainCard({
+        app: 'com.tencent.chained',
+        prompt: '[群接龙] 周末羽毛球',
+        meta: {
+          detail_1: { title: '周末羽毛球', desc: '群接龙' },
+          chained: { users: [{ nick: '张三' }, { name: '李四' }, { uin: 10086 }] },
+        },
+      }),
+      { type: 'text', data: { text: CHAIN_HINT } },
+    ])
+
+    expect(text).toBe('[接龙] 周末羽毛球\n1. 张三\n2. 李四\n3. 10086\n共 3 人')
+  })
+
+  it('接龙 json 没带参与人：至少给 `[接龙] 主题`，别退化成包名或提示词', () => {
+    const text = textOfMessage([
+      chainCard({
+        app: 'com.tencent.multimsg',
+        prompt: '[群接龙] 春游',
+        meta: { detail_1: { title: '春游' } },
+      }),
+      { type: 'text', data: { text: CHAIN_HINT } },
+    ])
+
+    expect(text).toBe('[接龙] 春游')
+    expect(text).not.toContain('com.tencent')
+    expect(text).not.toContain('该接龙表情不支持查看')
+  })
+
+  it('参与人超过 10 个：列 10 行 + 真实总数', () => {
+    const lines = Array.from({ length: 13 }, (_, index) => `${index + 1}. 成员${index + 1}`)
+    const text = textOfMessage([{
+      type: 'text',
+      data: { text: `接龙：爬山\n${lines.join('\n')}\n${CHAIN_HINT}` },
+    }])
+
+    const rendered = text.split('\n')
+    expect(rendered[0]).toBe('[接龙] 爬山')
+    expect(rendered).toHaveLength(12) // 标题 + 10 行 + 共 N 人
+    expect(rendered[11]).toBe('共 13 人')
+    expect(text).not.toContain('成员11')
+  })
+
+  it('同一参与人重复出现只算一次（接龙正文会整段重复贴上来）', () => {
+    const text = textOfMessage([{
+      type: 'text',
+      data: { text: `#接龙 拼车\n1. 张三\n2. 李四\n1. 张三\n${CHAIN_HINT}` },
+    }])
+
+    expect(text).toBe('[接龙] 拼车\n1. 张三\n2. 李四\n共 2 人')
+  })
+
+  it('raw_message 里的编号行也算（有的实现把接龙正文只放 raw_message）', () => {
+    const text = textOfMessage(
+      [chainCard({ app: 'com.tencent.chained', prompt: '[群接龙] 订奶茶', meta: { detail_1: { title: '订奶茶' } } }), { type: 'text', data: { text: CHAIN_HINT } }],
+      { raw_message: '订奶茶\n1. 赵六' },
+    )
+
+    expect(text).toBe('[接龙] 订奶茶\n1. 赵六\n共 1 人')
+  })
+
+  it('普通聊天里出现「接龙」二字不改写（缺结构化证据）', () => {
+    const text = textOfMessage([{ type: 'text', data: { text: '明天接龙，我先报个名\n1. 我先' } }])
+
+    expect(text).toBe('明天接龙，我先报个名\n1. 我先')
+  })
 })

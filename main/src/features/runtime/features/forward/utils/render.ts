@@ -1,5 +1,6 @@
 import type { MessageContent } from '@napgram/message-kit'
 import qface from '../../../../../domain/constants/qface.js'
+import { appendAmapLink } from './geo.js'
 import { getQqFaceChannelLink } from './qfaceChannel.js'
 
 /** QQ 小黄脸名称表（id → `/惊讶`）。NapCat 没给 faceText 时用它兜底取名 */
@@ -94,14 +95,40 @@ export function splitTelegramText(text: string, limit: number = TELEGRAM_TEXT_LI
   return chunks
 }
 
+/** 文本里的裸 URL（http/https，到空白为止）。判定预览用，够用即可。 */
+const BARE_URL_RE = /https?:\/\/\S+/g
+
+/** 一条 t.me/qq_face 帖子链接（`?single`、锚点之类只影响尾巴，不参与判定）。 */
+const QQ_FACE_POST_URL_RE = /^https?:\/\/t\.me\/qq_face\/\d+/i
+
+/**
+ * 这条文本的**第一个**链接是不是 qq_face 表情帖。
+ *
+ * 用来决定「要不要为它关掉 TG 的链接预览」：TG 只给**第一条**链接生成预览卡，
+ * 所以一条「[/坚强] https://t.me/qq_face/266」的消息，卡片里全是说明帖的
+ * `og:description`（`349: /坚强`）—— 一行字 + 一张大卡，正是用户截图里那张丑卡。
+ * 首条链接是真链接（`https://example.com/x ... [/坚强] ...`）时不动，
+ * 用户本来就想要那张卡。
+ */
+export function startsWithQqFaceLink(text: string): boolean {
+  const first = typeof text === 'string' ? text.match(BARE_URL_RE)?.[0] : undefined
+  return first ? QQ_FACE_POST_URL_RE.test(first) : false
+}
+
 /**
  * 渲染 QQ 小黄脸。
  *
  * QQ 侧的名字自带斜杠（`/惊讶`），直接发出去在 TG 里像一条打坏的斜杠命令，
  * 所以统一套上方括号（对齐 Q2TG 的 `[/惊讶]` 观感）；命中 t.me/qq_face 频道映射时
- * 再附上表情包直链，TG 客户端会把裸 URL 识别成可点链接。
- * 发送层目前只接受字符串文本（RichHeaderBuilder 走纯文本 + 关闭预览），
- * 因此这里不产出 HTML/entity，保持纯文本形态。
+ * 再附上贴纸帖直链（链接在发送层按 `startsWithQqFaceLink` 关掉预览），
+ * 于是用户在 TG 里看到的是一个可点的 `[/坚强]`，而不是「一段字 + 一张预览卡」。
+ *
+ * 名字查不到时**只丢名字、不丢链接**：NapCat 的 face 段可能既没有 `faceText`
+ * 又落在名称表之外（老版本上报的新表情），这种 id 只要频道里有贴纸帖，
+ * 就输出 `[QQ表情401] https://t.me/qq_face/371` —— 点得动比名字好看更重要。
+ *
+ * 发送层只接受字符串文本（mtcute 走 entities 而不是 parseMode），
+ * 因此这里不产出 HTML/Markdown，保持纯文本形态。
  */
 function renderQQFace(data: any): string {
   const rawId = data?.id
@@ -110,13 +137,15 @@ function renderQQFace(data: any): string {
 
   const rawText = typeof data?.text === 'string' ? data.text.trim() : ''
   const name = rawText || (hasId ? qfaceNames[faceId as number] : undefined)
+  const link = hasId ? getQqFaceChannelLink(faceId as number) : undefined
 
-  if (!name)
-    return hasId ? `[QQ表情${faceId}]` : '[表情]'
+  if (!name) {
+    const fallback = hasId ? `[QQ表情${faceId}]` : '[表情]'
+    return link ? `${fallback} ${link}` : fallback
+  }
 
   // 已经是方括号形式就别再套一层
   const label = name.startsWith('[') && name.endsWith(']') ? name : `[${name}]`
-  const link = hasId ? getQqFaceChannelLink(faceId as number) : undefined
 
   return link ? `${label} ${link}` : label
 }
@@ -170,8 +199,16 @@ export function renderContent(content: MessageContent): string {
       const count = content.data.messages?.length ?? 0
       return count > 0 ? `[转发消息x${count}]` : '[转发消息]'
     }
-    case 'location':
-      return `[位置:${content.data.title ?? ''} ${content.data.latitude},${content.data.longitude}${content.data.address ? ` ${content.data.address}` : ''}]`
+    case 'location': {
+      // 坐标是 QQ 的 GCJ-02。正文里的括号保留**原始值**（和 QQ 里看到的一致），
+      // 后面那行高德回链也吃 GCJ；发到 TG 的 venue/geo 才做 gcj→wgs 纠偏
+      // （见 MediaSender.sendLocationToTG）。
+      const title = content.data.title ?? ''
+      const latitude = Number(content.data.latitude)
+      const longitude = Number(content.data.longitude)
+      const head = `[位置:${title} ${content.data.latitude},${content.data.longitude}${content.data.address ? ` ${content.data.address}` : ''}]`
+      return appendAmapLink(head, latitude, longitude, title || content.data.address)
+    }
     case 'dice':
       return `${content.data.emoji || '🎲'}${content.data.value ? ` ${content.data.value}` : ''}`
     default:

@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900106,
+  "message_seq": 900106,
+  "real_id": 900106,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:json,data={\"app\":\"com.tencent.map\",\"config\":{\"forward\":true,\"type\":\"card\"},\"desc\":\"位置\",\"meta\":{\"Location.Search\":{\"address\":\"北京市海淀区中关村大街1号\",\"lat\":\"39.983424\",\"lng\":\"116.322987\",\"name\":\"中关村\"}},\"prompt\":\"[位置] 中关村\",\"ver\":\"0.0.0.1\",\"view\":\"Location\"}]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "json",
+      "data": {
+        "data": "{\"app\":\"com.tencent.map\",\"config\":{\"forward\":true,\"type\":\"card\"},\"desc\":\"位置\",\"meta\":{\"Location.Search\":{\"address\":\"北京市海淀区中关村大街1号\",\"lat\":\"39.983424\",\"lng\":\"116.322987\",\"name\":\"中关村\"}},\"prompt\":\"[位置] 中关村\",\"ver\":\"0.0.0.1\",\"view\":\"Location\"}"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

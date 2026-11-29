@@ -82,6 +82,46 @@ describe('telegramSender', () => {
     expect(mockChat.sendMessage).toHaveBeenCalledWith('hello', expect.any(Object))
   })
 
+  it('turns the web preview off for a face-only message (no qq_face card)', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'face', data: { id: 349 } }],
+    }
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    const [text, params] = mockChat.sendMessage.mock.calls[0]
+    // 贴纸帖 266（说明帖 265 才是 og:description 里那行 `349: /坚强`）
+    expect(text).toBe('[/坚强] https://t.me/qq_face/266')
+    // mtcute 0.32 的开关叫 disableWebPreview（send-text.js → TL noWebpage）；
+    // `linkPreview: { disable: true }` 是 Bot API 的叫法，会被静默忽略、卡片照出
+    expect(params.disableWebPreview).toBe(true)
+  })
+
+  it('keeps the preview when the first link is a real one', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: '看这个 https://example.com/x' } }],
+    }
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    const [, params] = mockChat.sendMessage.mock.calls[0]
+    expect(params.disableWebPreview).toBeUndefined()
+  })
+
+  it('also turns the preview off when a face link comes before a real link', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: '[/坚强] https://t.me/qq_face/266 看这个 https://example.com/x' } }],
+    }
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    // TG 只给第一条链接出卡，那条卡的 og:description 是 `349: /坚强` —— 宁可不要
+    expect(mockChat.sendMessage.mock.calls[0][1].disableWebPreview).toBe(true)
+  })
+
   it('sendToTelegram handles nickname mode 10 (show nickname)', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
@@ -935,6 +975,25 @@ describe('telegramSender', () => {
     const result = await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
     expect(mockChat.sendMessage).not.toHaveBeenCalled()
     expect(result).toBeNull()
+  })
+
+  it('warns with the message id when the body comes out empty (no silent drop)', async () => {
+    // 以前这条路是完全静默的：返回 null，调用方 `if (sentMsg)` 没有 else。
+    const sender = new TelegramSender(mockInstance)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+    const msg: any = {
+      id: 'qq-empty-body-1',
+      chat: { id: '20002', type: 'group' },
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: '[图片]', placeholder: true } }],
+    }
+
+    const result = await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    expect(mockChat.sendMessage).not.toHaveBeenCalled()
+    expect(result).toBeNull()
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('空正文'))
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('qq-empty-body-1'))
   })
 
   it('keeps a user-typed "[图片]" instead of swallowing it as a placeholder', async () => {

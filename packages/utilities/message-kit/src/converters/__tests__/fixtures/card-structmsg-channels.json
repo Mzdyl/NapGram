@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900103,
+  "message_seq": 900103,
+  "real_id": 900103,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:json,data={\"app\":\"com.tencent.structmsg\",\"desc\":\"视频\",\"view\":\"video\",\"ver\":\"0.0.0.1\",\"prompt\":\"[分享]一个视频号视频\",\"meta\":{\"video\":{\"title\":\"一个视频号视频\",\"desc\":\"视频号\",\"jumpUrl\":\"https://channels.weixin.qq.com/x\"}}}]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "json",
+      "data": {
+        "data": "{\"app\":\"com.tencent.structmsg\",\"desc\":\"视频\",\"view\":\"video\",\"ver\":\"0.0.0.1\",\"prompt\":\"[分享]一个视频号视频\",\"meta\":{\"video\":{\"title\":\"一个视频号视频\",\"desc\":\"视频号\",\"jumpUrl\":\"https://channels.weixin.qq.com/x\"}}}"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

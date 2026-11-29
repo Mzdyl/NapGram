@@ -18,7 +18,8 @@ import { hasConfiguredWorkMode } from '../../work-mode-gate.js'
 import { ThreadIdExtractor } from '../commands/services/ThreadIdExtractor.js'
 import { findPairByQQWithChatType, findPairByTGWithChatType } from '../commands/utils/ForwardPairChatType.js'
 import { MediaGroupHandler } from './handlers/MediaGroupHandler.js'
-import { classifySendFailure, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
+import type { ForwardFailureNotice } from './handlers/TelegramMessageHandler.js'
+import { classifySendFailure, createTgFailureNotice, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
 import { ForwardMediaPreparer } from './senders/MediaPreparer.js'
 import { TelegramSender, withFloodWaitRetry } from './senders/TelegramSender.js'
 import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
@@ -46,6 +47,8 @@ const NO_PAIR_HINT_MAX_ENTRIES = 200
 const NO_PAIR_REACTION_EMOJI = '❌'
 /** QQ→TG 发送失败的 QQ 侧回执窗口：TG 侧整段不可用时，5 分钟只提示一次。 */
 const TG_SEND_FAIL_HINT_WINDOW_MS = 5 * 60 * 1000
+/** 工作模式还没配置好（初始化中）：TG 用户发消息不能石沉大海。 */
+const NOT_READY_HINT_TEXT = '⏳ 正在初始化，请稍后再试'
 
 /**
  * `tgBot.getChat` 结果缓存：TTL 10 分钟，LRU 上限 256 个 chat。
@@ -56,6 +59,31 @@ const TG_SEND_FAIL_HINT_WINDOW_MS = 5 * 60 * 1000
  */
 const TG_CHAT_CACHE_TTL_MS = 10 * 60 * 1000
 const TG_CHAT_CACHE_MAX_ENTRIES = 256
+
+/**
+ * 停机补拉的上限。
+ *
+ * NapCat 的 WebSocket **不回放**事件：进程完全不存在的那十几分钟里到达的消息，
+ * 只要不主动拉历史就永久丢了（线上三次丢包窗口 03:34→03:44、03:58→04:17、
+ * 04:17→04:19 全部落在进程空窗内，空窗外 0 条）。
+ *
+ * 但补拉不能无上限：停机一整天之后再启动，把几十个群的历史全刷进 TG 比丢消息更糟。
+ * 所以一次最多 {@link STARTUP_CATCHUP_MAX_LOOKBACK_MS} 内的
+ * {@link STARTUP_CATCHUP_MAX_MESSAGES} 条（取**最新**的那些，旧的直接放弃）。
+ */
+const STARTUP_CATCHUP_MAX_MESSAGES = 50
+const STARTUP_CATCHUP_MAX_LOOKBACK_MS = 30 * 60 * 1000
+/** 补拉触发延迟：等 TG 侧 / 插件挂好，别跟登录抢带宽。 */
+const STARTUP_CATCHUP_DELAY_MS = 5000
+/**
+ * 两次补拉之间的最小间隔。
+ *
+ * `connection:restored` 在 WS 抖动时会连着来好几次，每次都是一轮历史拉取
+ * （每个活跃配对一次 NapCat 调用）；补拉本身的去重靠水位，这里只是别把 NapCat 打爆。
+ * 取 15s 而不是更长：刚启动就掉线 20s 的情况，重连时这一轮必须真的跑，否则
+ * 那段消息只能等下次重启才补得回来。
+ */
+const CATCHUP_MIN_INTERVAL_MS = 15 * 1000
 
 interface TelegramSendQueueState {
   chain: Promise<void>
@@ -78,15 +106,43 @@ export class ForwardFeature {
   private groupMemberNotice?: GroupMemberNoticeService
   private groupMetaSync?: GroupMetaSyncService
   private pairLifecycle?: PairLifecycleService
+  /**
+   * 「已经**成功**转发出去」的 QQ 消息键（30s 窗口）。
+   *
+   * 只有发送成功、映射也写进去之后才落标：先标后发会让一次失败变成永久丢失
+   * （重投被自己的标记当重复吃掉）。落标见 `markQQMessageForwarded`。
+   */
   private processedMsgIds = new Set<string>()
+  /** 停机补拉的 single-flight 句柄（并发触发只跑一轮）。 */
+  private catchupInFlight?: Promise<number>
+  /** 上一轮补拉的时刻，用于 {@link CATCHUP_MIN_INTERVAL_MS} 限流。 */
+  private catchupLastRunAt = 0
+  /** 启动补拉的定时器只挂一次。 */
+  private catchupScheduled = false
+  /**
+   * 「正在处理中」的 QQ 消息键。并发重投（同一次 WS 重连补发两条）只放一条进来；
+   * 无论成功 / 失败 / 中途 return，`finally` 都会释放，所以它不会变成第二个静音位。
+   */
+  private processingMsgIds = new Set<string>()
   /** 「找不到配对 → 丢包」的累计次数，随每条 warn 一起打出去当指标。 */
   private tgNoPairDrops = 0
+  /** 同上，QQ→TG 方向（以前这半边只有 debug，QQ 群里发出去的消息凭空消失）。 */
+  private qqNoPairDrops = 0
+  /** 「未配置工作模式」只 warn 一次：这是实例级配置问题，按条刷屏没有意义。 */
+  private warnedNoWorkMode = false
+  /** 「消息内容为空 → 什么都没发」的 QQ 侧提示（5 分钟/配对，别刷屏）。 */
+  private readonly emptyBodyHintedAt = new Map<string, number>()
   /**
    * 「配对已失效（`PAIR_INACTIVE_FLAG`）→ 挡下」的累计次数，按方向分开。
    * 失效是持久状态，这里应该快速涨到一个固定值然后停住；持续上涨说明配对在
    * 标失效之后又被复活了，或者标记没落库（两条都值得看一眼）。
    */
   private readonly inactivePairSkips = { qq2tg: 0, tg2qq: 0, plugin: 0 }
+  /**
+   * TG 侧失败 / 未就绪提示的唯一出口（reply 原消息 + 按会话 5 分钟节流）。
+   * 单条消息与相册共用这一份，节流窗口因此也是同一个。
+   */
+  private readonly failureNotice: ForwardFailureNotice
   /** chatId → 上次提示时间（5 分钟窗口）。 */
   private readonly noPairHintedAt = new Map<string, number>()
   /** QQ→TG 发送失败时已经提示过的 pair（避免 TG 侧挂掉时被整段消息刷屏）。 */
@@ -109,8 +165,18 @@ export class ForwardFeature {
   }
 
   private async processTelegramMessage(tgMsg: Message, isEdit: boolean) {
-    if (!hasConfiguredWorkMode(this.instance))
+    if (!hasConfiguredWorkMode(this.instance)) {
+      // 以前这里是裸 return：工作模式还没配好（冷启动 / 迁移中）时，TG 用户发了消息
+      // 一点反应都没有，以为自己被踢了。现在回一句「初始化中」，同一会话 5 分钟只提示一次。
+      await this.failureNotice({
+        direction: 'tg2qq',
+        text: NOT_READY_HINT_TEXT,
+        chatId: tgMsg.chat?.id,
+        messageId: tgMsg.id,
+        throttleKey: `not-ready:${tgMsg.chat?.id}`,
+      })
       return
+    }
 
     // TG 的 service message（改群标题 / 置顶 / 入群退群 / 群通话 / 频道创建）**没有 content**：
     // 以前它一路走到转发，被塞成只剩空段的 `{ text: '' }` 发给 NapCat，send_msg 直接失败，
@@ -471,12 +537,16 @@ export class ForwardFeature {
     this.mediaPreparer = new ForwardMediaPreparer(instance, mediaSource)
     // 第 4 个参数是「消息所属实例」：贴纸（mtcute Media 对象）只能用收到消息的那个实例的
     // TG 客户端下载，converter 的 setInstance() 全局单例在多实例下会拿错账号（FILE_REFERENCE_EXPIRED）。
+    // 失败回执的 TG 出口：TG→QQ 失败时 reply 原消息（QQ 群里的回执发起人看不到）。
+    this.failureNotice = createTgFailureNotice(this.tgBot as any)
     this.mediaGroupHandler = new MediaGroupHandler(
       this.qqClient,
       msg => this.mediaPreparer.prepareMediaForQQ(msg),
       pair => this.getNicknameMode(pair),
       undefined,
       this.instance,
+      // 相册与单条消息共用同一个出口 / 节流表：相册失败不会紧跟一条重复提示
+      this.failureNotice,
     )
     this.tgMessageHandler = new TelegramMessageHandler(
       this.qqClient,
@@ -489,8 +559,14 @@ export class ForwardFeature {
       this.instance,
       // 不可重试的发送失败（CHANNEL_PRIVATE 等）要落到 ForwardPair.flags 上
       this.pairLifecycle,
+      // TG→QQ 失败的回执回到 TG（reply 原消息），不再发进 QQ 群
+      this.failureNotice,
     )
     this.setupListeners()
+    // 补拉的触发点选在这里是有原因的：feature 由 `instance-status: running` 驱动 attach，
+    // 而 running 是在「配对已 load 完 + NapCat 已连上」之后才发的 —— 构造完成的这一刻
+    // 就是「实例启动了」那一刻，水位之后的消息正是停机窗口里丢掉的。
+    this.scheduleStartupCatchUp()
     logger.info('ForwardFeature ✓ 初始化完成')
   }
 
@@ -585,6 +661,8 @@ export class ForwardFeature {
     this.qqClient.on('group.increase', this.handleGroupIncrease)
     this.qqClient.on('group.decrease', this.handleGroupDecrease)
     this.qqClient.on('input.status', this.handleInputStatus)
+    // WS 断开期间的消息同样不会被回放（和进程停机同一类丢包），重连后按水位补一次。
+    this.qqClient.on('connection:restored', this.handleQQConnectionRestored)
     this.tgBot.addNewMessageEventHandler(this.handleTgMessage)
     this.tgBot.addEditedMessageEventHandler?.(this.handleTgEditedMessage)
     logger.debug('[ForwardFeature] listeners attached')
@@ -661,6 +739,55 @@ export class ForwardFeature {
       chatId,
       msg.id,
     ].map(value => String(value)).join(':')
+  }
+
+  /**
+   * 去重窗口的**唯一落标点**：发送成功之后才调。
+   *
+   * 30s 后自动过期（NapCat 重连重投集中在秒级）；失败路径永远走不到这里，
+   * 所以「失败 → 重投」不会被自己的标记吃掉。Q2TG 的做法是发送成功后
+   * `db.message.create` 落库去重（`ForwardController.ts:67-73`），同一个时序。
+   */
+  private markQQMessageForwarded(key: string): void {
+    this.processedMsgIds.add(key)
+    setTimeout(() => {
+      this.processedMsgIds.delete(key)
+    }, 30 * 1000)
+  }
+
+  /**
+   * 「消息算出空正文 → 什么都没发」的 QQ 侧提示。
+   *
+   * 只有 `sendToTelegram` 返回 null 时才走到这里：正常文本 / 媒体 / 合并转发
+   * 都有自己的兜底（占位文本），空正文是唯一「发之前都正常、发之后什么都没有」的情况，
+   * 十有八九是换算/渲染这一侧把内容吃掉了，所以要让发消息的人看见。
+   * 同一配对 5 分钟内只提示一次，避免一串空消息刷屏。
+   */
+  private async notifyEmptyBodyDropped(pair: ForwardPairRecord): Promise<void> {
+    const pairKey = String(pair?.id ?? pair?.qqRoomId ?? 'unknown')
+    const now = Date.now()
+    const last = this.emptyBodyHintedAt.get(pairKey)
+    if (last !== undefined && now - last < TG_SEND_FAIL_HINT_WINDOW_MS)
+      return
+    // 先占窗口：提示发不出去时也不该被同一批消息反复重试。
+    this.emptyBodyHintedAt.set(pairKey, now)
+
+    try {
+      await this.qqClient.sendMessage(String(pair.qqRoomId), {
+        id: `empty-body-${now}`,
+        platform: 'qq',
+        sender: { id: String(this.qqClient.uin), name: this.qqClient.nickname, isBot: true },
+        chat: {
+          id: String(pair.qqRoomId),
+          type: pair.qqChatType === 'private' ? 'private' : pair.qqChatType === 'channel' ? 'channel' : 'group',
+        },
+        content: [{ type: 'text', data: { text: '⚠️ 消息内容为空，未发送' } }],
+        timestamp: now,
+      } as any)
+    }
+    catch (e) {
+      logger.warn({ error: e, pairId: pair?.id }, '[Forward][QQ->TG] failed to send the empty-body receipt')
+    }
   }
 
   private isRecallCommandText(text: string): boolean {
@@ -958,8 +1085,19 @@ export class ForwardFeature {
   }
 
   private handleQQMessage = async (msg: UnifiedMessage) => {
-    if (!hasConfiguredWorkMode(this.instance))
+    // 未配置工作模式是**实例级**配置问题：每条消息都刷一行日志只会被淹没，
+    // 但完全不打日志时（以前就是这样）用户看到的是「QQ 消息一条都不转」而服务端零线索。
+    // 所以按实例去重一次。
+    if (!hasConfiguredWorkMode(this.instance)) {
+      if (!this.warnedNoWorkMode) {
+        this.warnedNoWorkMode = true
+        logger.warn(
+          { instanceId: (this.instance as any)?.id, workMode: (this.instance as any)?.workMode },
+          '[Forward][QQ->TG] 实例未配置工作模式（group / personal / public），QQ→TG 转发不工作；本条起不再重复提示',
+        )
+      }
       return
+    }
 
     if (hasQ2tgSkipMarker(msg)) {
       logger.debug(`[Forward] Ignored q2tgSkip QQ loopback message: ${msg.id}`)
@@ -973,37 +1111,36 @@ export class ForwardFeature {
       return
     }
 
-    // Deduplication check
+    // Deduplication check —— **两段式**，对齐 Q2TG `ForwardController.ts:54-73`：
+    // 这里只占「处理中」，真正落 `processedMsgIds` 发生在发送成功之后
+    //（见 `markQQMessageForwarded`）。以前是「先标后发」：发送失败的那条在 30s 内
+    // 被 NapCat 重投时会被自己的标记当成重复吃掉 → 一次失败 = 这条消息永久丢。
     const processedMsgKey = this.getProcessedQQMessageKey(msg)
-    if (this.processedMsgIds.has(processedMsgKey)) {
+    if (this.processedMsgIds.has(processedMsgKey) || this.processingMsgIds.has(processedMsgKey)) {
       logger.info(`[Forward] Duplicate QQ message ignored: ${msg.id}`)
       return
     }
-    this.processedMsgIds.add(processedMsgKey)
-    // Clear cache after 30 seconds
-    setTimeout(() => {
-      this.processedMsgIds.delete(processedMsgKey)
-    }, 30 * 1000)
-
-    // QQ 闪照：NapCat 只下发「[闪照]请使用新版手机QQ查看闪照。」这句文本占位。
-    // 先做一次 get_msg 运行时探测（幂等 + 超时），拿到图就转成普通图片，
-    // 拿不到就把文案收敛成 `[闪照]`。探测在 publishMessage 之前，插件也能看到解析结果。
-    try {
-      await resolveQQFlashPlaceholder(msg, this.qqClient)
-    }
-    catch (e) {
-      logger.debug(e, '[Forward] flash placeholder probe failed')
-    }
-
-    const text = (msg.content || [])
-      .filter(c => c.type === 'text')
-      .map(c => (c.data as any).text || '')
-      .join('')
-      .trim()
-
-    const isCommand = text.startsWith('/')
+    this.processingMsgIds.add(processedMsgKey)
 
     try {
+      // QQ 闪照：NapCat 只下发「[闪照]请使用新版手机QQ查看闪照。」这句文本占位。
+      // 先做一次 get_msg 运行时探测（幂等 + 超时），拿到图就转成普通图片，
+      // 拿不到就把文案收敛成 `[闪照]`。探测在 publishMessage 之前，插件也能看到解析结果。
+      try {
+        await resolveQQFlashPlaceholder(msg, this.qqClient)
+      }
+      catch (e) {
+        logger.debug(e, '[Forward] flash placeholder probe failed')
+      }
+
+      const text = (msg.content || [])
+        .filter(c => c.type === 'text')
+        .map(c => (c.data as any).text || '')
+        .join('')
+        .trim()
+
+      const isCommand = text.startsWith('/')
+
       // Publish plugin event (doesn't affect forwarding)
       try {
         const eventPublisher = getEventPublisher()
@@ -1080,7 +1217,22 @@ export class ForwardFeature {
       if (!pair && this.isPersonalMode())
         pair = await this.personalPairProvisioner.ensurePairForQQMessage(msg, qqChatType)
       if (!pair) {
-        logger.debug(`No TG mapping for QQ chat ${msg.chat.id}`)
+        // 以前这里是 debug：默认 LOG_LEVEL=info 时，QQ 群里发了消息却一条都没到 TG，
+        // 服务端一个字都不留（TG→QQ 方向早已升到 warn + 提示，见 processTelegramMessage）。
+        // 这里对齐另一半：warn + 累计计数 + 定位字段。**不加** QQ 侧回执 —— QQ 群里的
+        // 系统提示会刷屏，而这条日志足够定位（qqRoomId 是唯一需要的那一列）。
+        this.qqNoPairDrops += 1
+        logger.warn(
+          {
+            qqRoomId: String(msg.chat.id),
+            qqChatType,
+            qqMsgId: String(msg.id),
+            senderId: String(msg.sender?.id ?? ''),
+            workMode: (this.instance as any)?.workMode,
+            droppedTotal: this.qqNoPairDrops,
+          },
+          `[Forward][QQ->TG] no TG pair for QQ chat ${msg.chat.id} (${qqChatType}), message dropped`,
+        )
         return
       }
 
@@ -1092,6 +1244,11 @@ export class ForwardFeature {
         qqMsgId: String(msg.id),
       }))
         return
+
+      // 记水位：这条消息「处理过了」（下面无论发出去、被过滤还是发失败都算），
+      // 停机重启后的补拉就从这里往后拉。放在拿不到 pair 的 return 之后 ——
+      // 没绑定的聊天不写水位，将来绑定也不该把绑定前的历史刷进 TG。
+      await this.recordCatchupWatermark(msg, qqChatType)
 
       // Publish gateway event (doesn't affect forwarding)
       try {
@@ -1187,17 +1344,45 @@ export class ForwardFeature {
       if (sentMsg) {
         await this.mapper.saveMessage(msg, sentMsg, pair.instanceId, pair.qqRoomId, BigInt(tgChatId))
 
+        // 去重的落标点：**发送成功 + 映射写进去之后**才记 30s 窗口。
+        // 放这里而不是入口处，重投才有的救（失败的那条不会被自己的标记吃掉）。
+        this.markQQMessageForwarded(processedMsgKey)
+
         // 📊 记录成功 - 计算处理延迟
         const latency = Date.now() - startTime
         performanceMonitor.recordMessage(latency)
 
         logger.info(`[Forward][QQ->TG] message ${msg.id} -> TG ${tgChatId} (id: ${sentMsg.id}) in ${latency}ms`)
       }
+      else {
+        // `sendToTelegram` 返回 null = 一个字节都没发出去（正文算出空，见
+        // `TelegramSender.flushPending` 的 warn）。以前这里**没有 else 分支**：
+        // 零日志、零提示、零映射，消息就这么没了 —— 唯一一处「发之前都正常、
+        // 发之后什么都没有」的路径。
+        const segments = msg.content ?? []
+        logger.warn(
+          {
+            qqMsgId: String(msg.id ?? ''),
+            qqRoomId: String(msg.chat.id),
+            tgChatId: String(pair.tgChatId),
+            segments: segments.length,
+            segmentTypes: segments.map(item => item.type).join(',') || 'none',
+          },
+          `[Forward][QQ->TG] message ${msg.id} produced nothing to send (empty body), nothing was sent`,
+        )
+        await this.notifyEmptyBodyDropped(pair)
+      }
     }
     catch (error) {
       // 📊 记录错误
       performanceMonitor.recordError()
+      // 失败的那条**不落** `processedMsgIds`（上面只在成功路径落标），
+      // 所以 30s 内的重投还能再试一次。
       logger.error('Failed to forward QQ message:', error)
+    }
+    finally {
+      // 成功 / 失败 / 中途 return 一律释放「处理中」占位：它是闸门，不是状态位。
+      this.processingMsgIds.delete(processedMsgKey)
     }
   }
 
@@ -1482,6 +1667,280 @@ export class ForwardFeature {
     }
   }
 
+  /* ------------------------------------------------------------------ *
+   * 停机补拉（catch-up）
+   *
+   * 根因：NapCat 的 WebSocket 断开后**不回放**事件。线上所有丢失消息的时刻都落在
+   * NapGram 进程完全不存在的时间窗（10~19 分钟）里，空窗外 0 条 —— 说明消息是在
+   * 「没人订阅」的那段被 NapCat 直接丢掉的，只能在启动时按水位主动拉回来。
+   * ------------------------------------------------------------------ */
+
+  /** 启动补拉的定时钩子（只挂一次）。 */
+  private scheduleStartupCatchUp(): void {
+    if (this.catchupScheduled)
+      return
+    this.catchupScheduled = true
+    const timer = setTimeout(() => {
+      void this.catchUpMissedMessages('startup')
+    }, STARTUP_CATCHUP_DELAY_MS)
+    // 别让补拉计时器拖住进程退出
+    ;(timer as { unref?: () => void })?.unref?.()
+  }
+
+  private handleQQConnectionRestored = async () => {
+    await this.catchUpMissedMessages('reconnect')
+  }
+
+  /**
+   * 对所有活跃配对补拉「水位之后」的消息。
+   *
+   * 单飞 + 限流：`connection:restored` 抖动会连发好几次，没有必要每次打一轮 NapCat。
+   *
+   * @returns 本轮实际重放进转发链路的条数（失败返回 0，**绝不抛出**：补拉不能影响启动）
+   */
+  async catchUpMissedMessages(reason: 'startup' | 'reconnect' = 'startup'): Promise<number> {
+    if (this.catchupInFlight)
+      return this.catchupInFlight
+    if (this.catchupLastRunAt && Date.now() - this.catchupLastRunAt < CATCHUP_MIN_INTERVAL_MS)
+      return 0
+
+    const run = this.runCatchUp(reason).finally(() => {
+      this.catchupLastRunAt = Date.now()
+      this.catchupInFlight = undefined
+    })
+    this.catchupInFlight = run
+    return run
+  }
+
+  private async runCatchUp(reason: 'startup' | 'reconnect'): Promise<number> {
+    let replayed = 0
+    try {
+      if (!hasConfiguredWorkMode(this.instance))
+        return 0
+
+      const allPairs = typeof this.forwardMap?.getAll === 'function' ? this.forwardMap.getAll() : []
+      const pairs = (Array.isArray(allPairs) ? allPairs : []) as ForwardPairRecord[]
+      // 「活跃配对」= 没被同步侧置 PAIR_INACTIVE_FLAG 的那些；失效配对补拉也只是白拉。
+      const activePairs = pairs.filter(pair => !isPairInactive(pair))
+      if (activePairs.length === 0)
+        return 0
+
+      for (const pair of activePairs) {
+        try {
+          replayed += await this.catchUpPair(pair, reason)
+        }
+        catch (error) {
+          logger.warn({ err: error, pairId: pair?.id, reason }, '[Forward][catch-up] 单个配对补拉失败，已跳过')
+        }
+      }
+
+      if (replayed > 0)
+        logger.info(`[Forward][catch-up] ${reason}: replayed ${replayed} missed message(s)`)
+    }
+    catch (error) {
+      logger.warn({ err: error, reason }, '[Forward][catch-up] 补拉失败，已忽略（不影响启动）')
+    }
+    return replayed
+  }
+
+  /** 单个配对的补拉：读水位 → 拉最近历史 → 过滤 → 逐条走正常转发链路。 */
+  private async catchUpPair(pair: ForwardPairRecord, reason: 'startup' | 'reconnect'): Promise<number> {
+    const qqChatType = this.normalizeQqChatType(pair.qqChatType)
+    // 频道走 QQ 官方机器人 API，没有 msg_history 可拉。
+    if (qqChatType === 'channel')
+      return 0
+
+    const roomId = String(pair.qqRoomId)
+    const cursor = await this.readCatchupWatermark(qqChatType, pair.qqRoomId)
+    if (!cursor) {
+      // 首次启动（这个聊天从来没转发过任何消息）：**不补拉**。
+      // 没有水位就等于「不知道从哪之后算丢的」，补一次就是把整段历史刷进 TG。
+      logger.debug(`[Forward][catch-up] no watermark for ${qqChatType}:${roomId}, skipped (first run)`)
+      return 0
+    }
+
+    const now = Date.now()
+    // 水位与「最多回看 30 分钟」取较晚的那个：停机一整天之后再启动也不会狂刷。
+    const since = Math.max(cursor.lastMsgTime, now - STARTUP_CATCHUP_MAX_LOOKBACK_MS)
+    if (since >= now)
+      return 0
+
+    const raws = await this.fetchRecentHistory(qqChatType, roomId)
+    const messages = this.historyToUnified(raws, qqChatType, roomId, since, cursor.lastMsgId)
+    if (messages.length === 0)
+      return 0
+
+    logger.info(
+      `[Forward][catch-up] ${qqChatType}:${roomId} catch-up: ${messages.length} messages since ${new Date(since).toISOString()}`
+      + ` (watermark ${new Date(cursor.lastMsgTime).toISOString()}, ${reason})`,
+    )
+
+    let replayed = 0
+    for (const message of messages) {
+      // 正常链路：自己发的消息（senderId === uin）、去重、失效配对、模式、过滤器全都在里面。
+      await this.handleQQMessage(message)
+      replayed += 1
+    }
+    return replayed
+  }
+
+  /**
+   * 拉最近一页历史。
+   *
+   * `message_seq: 0` = 以最新一条为锚点，取最后 `count` 条（NapCat 的约定）；
+   * 时间过滤在本地做，所以即使某个 NapCat 版本语义不同也只会多拉、不会漏发。
+   */
+  private async fetchRecentHistory(qqChatType: 'group' | 'private', roomId: string): Promise<any[]> {
+    const count = STARTUP_CATCHUP_MAX_MESSAGES
+    const response = qqChatType === 'private'
+      ? await this.qqClient.getFriendMsgHistory?.({ user_id: roomId, message_seq: 0, count })
+      : await this.qqClient.getGroupMsgHistory?.({ group_id: roomId, message_seq: 0, count })
+    return this.extractHistoryList(response)
+  }
+
+  /** NapCat 回 `{ messages: [...] }`，不同版本/桥接可能多包一层，这里都兜住。 */
+  private extractHistoryList(response: any): any[] {
+    const candidates = [response?.messages, response?.data?.messages, response?.data, response]
+    for (const candidate of candidates) {
+      if (Array.isArray(candidate))
+        return candidate
+    }
+    return []
+  }
+
+  /**
+   * 历史 → 统一消息，并裁到补拉预算内。
+   *
+   * - 只留 `<time> > since` 的（水位之后）；
+   * - 跳过水位那一条本身（`lastMsgId`）与同一批里的重复 id；
+   * - 只留本聊天的（防止某些实现把别的会话混进来）；
+   * - 超过 {@link STARTUP_CATCHUP_MAX_MESSAGES} 只取**最新**的那些（旧的放弃，别刷屏）。
+   *
+   * 自己发的消息不在这里过滤：交给 `handleQQMessage` 的 `isSelfQQMessage`（senderId === uin），
+   * 保持「一条判断、一处维护」。
+   */
+  private historyToUnified(
+    raws: any[],
+    qqChatType: 'group' | 'private',
+    roomId: string,
+    since: number,
+    lastMsgId?: string,
+  ): UnifiedMessage[] {
+    const convert = (messageConverter as any)?.fromNapCat
+    if (typeof convert !== 'function') {
+      logger.warn('[Forward][catch-up] messageConverter.fromNapCat is missing, skipped')
+      return []
+    }
+
+    const seen = new Set<string>()
+    if (lastMsgId)
+      seen.add(String(lastMsgId))
+
+    const picked: UnifiedMessage[] = []
+    for (const raw of raws) {
+      try {
+        const message = convert.call(messageConverter, raw) as UnifiedMessage
+        if (!message?.id)
+          continue
+
+        const id = String(message.id)
+        if (seen.has(id))
+          continue
+
+        const timestamp = Number(message.timestamp || 0)
+        if (!timestamp || timestamp <= since)
+          continue
+
+        const chatId = String((message.chat as any)?.id ?? '')
+        const chatType = this.normalizeQqChatType((message.chat as any)?.type)
+        if (chatId !== roomId || chatType !== qqChatType) {
+          logger.debug(`[Forward][catch-up] skipped foreign history message ${id} (${chatType}:${chatId})`)
+          continue
+        }
+
+        seen.add(id)
+        picked.push(message)
+      }
+      catch (error) {
+        logger.debug({ err: error }, '[Forward][catch-up] 历史消息转换失败，已跳过')
+      }
+    }
+
+    picked.sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0))
+    return picked.slice(-STARTUP_CATCHUP_MAX_MESSAGES)
+  }
+
+  /** 读水位；没有行 = 这个聊天没转发过（首次启动），返回 undefined。 */
+  private async readCatchupWatermark(
+    qqChatType: 'group' | 'private',
+    qqRoomId: string | number | bigint,
+  ): Promise<{ lastMsgTime: number, lastMsgId?: string } | undefined> {
+    const rows = await db.select()
+      .from(schema.forwardCatchupCursor)
+      .where(and(
+        eq(schema.forwardCatchupCursor.instanceId, Number(this.instance.id)),
+        eq(schema.forwardCatchupCursor.qqChatType, qqChatType),
+        eq(schema.forwardCatchupCursor.qqRoomId, BigInt(String(qqRoomId))),
+      ))
+      .limit(1)
+
+    const row = (rows as any[])?.[0]
+    if (!row)
+      return undefined
+    return {
+      lastMsgTime: Number(row.lastMsgTime ?? 0),
+      lastMsgId: row.lastMsgId ? String(row.lastMsgId) : undefined,
+    }
+  }
+
+  /**
+   * 记水位（最后处理过的消息时间 + id）。
+   *
+   * 失败只 warn：水位写不进去的代价是「这次重启多补一点历史」，绝不能反过来
+   * 把一条本来能转发的消息因为写水位失败而丢掉。
+   */
+  private async recordCatchupWatermark(msg: UnifiedMessage, qqChatType: string): Promise<void> {
+    const normalizedType = this.normalizeQqChatType(qqChatType)
+    if (normalizedType === 'channel')
+      return
+
+    const lastMsgTime = Number(msg.timestamp || Date.now())
+    const lastMsgId = String(msg.id ?? '')
+    if (!lastMsgId)
+      return
+
+    try {
+      await db.insert(schema.forwardCatchupCursor)
+        .values({
+          instanceId: Number(this.instance.id),
+          qqChatType: normalizedType,
+          qqRoomId: BigInt(String(msg.chat.id)),
+          lastMsgTime,
+          lastMsgId,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.forwardCatchupCursor.instanceId,
+            schema.forwardCatchupCursor.qqChatType,
+            schema.forwardCatchupCursor.qqRoomId,
+          ],
+          set: { lastMsgTime, lastMsgId, updatedAt: new Date() },
+        })
+    }
+    catch (error) {
+      logger.warn({ err: error, qqMsgId: lastMsgId }, '[Forward][catch-up] 水位写入失败，已忽略')
+    }
+  }
+
+  private normalizeQqChatType(type?: string | null): 'group' | 'private' | 'channel' {
+    if (type === 'private')
+      return 'private'
+    if (type === 'channel')
+      return 'channel'
+    return 'group'
+  }
+
   destroy() {
     this.personalSyncService?.stop()
     this.groupMemberNotice?.stop()
@@ -1495,6 +1954,7 @@ export class ForwardFeature {
     this.qqClient.off('group.increase', this.handleGroupIncrease)
     this.qqClient.off('group.decrease', this.handleGroupDecrease)
     this.qqClient.off('input.status', this.handleInputStatus)
+    this.qqClient.off('connection:restored', this.handleQQConnectionRestored)
     this.tgBot.removeNewMessageEventHandler(this.handleTgMessage)
     this.tgBot.removeEditedMessageEventHandler?.(this.handleTgEditedMessage)
     logger.info('ForwardFeature destroyed')

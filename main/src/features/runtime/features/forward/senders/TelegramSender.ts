@@ -18,7 +18,7 @@ import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { formatSenderLabel } from '../utils/emoji.js'
 import { formatForwardBrief } from '../utils/forwardBrief.js'
-import { isTextTooLongError, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../utils/render.js'
+import { isTextTooLongError, renderContent, splitTelegramText, startsWithQqFaceLink, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
 import { MediaSender } from './MediaSender.js'
@@ -513,8 +513,20 @@ export class TelegramSender {
     const flushPending = async (): Promise<void> => {
       if (mediaBatch.length === 0) {
         const body = textParts.join(' ').trim()
-        if (!body && !pendingLabel)
+        if (!body && !pendingLabel) {
+          // 走到这里 = 这一整套 content 一个可发送的东西都没算出：
+          // 段全是 `placeholder` 哨兵（`:578` 直接 break）、或只剩被 `replyTo` 吃掉的
+          // reply 段。以前这里直接 return —— 调用方拿到 null，`if (sentMsg)` 没有 else，
+          // 于是**零日志零提示**，消息无声消失（审计里的 D15 / D20）。
+          // 这里至少留一条带 id 与段型的 warn，让人能反推是哪条消息、哪几种段。
+          const segmentTypes = (msg.content ?? []).map(item => item.type)
+          this.logger.warn(
+            `[Forward] 空正文，未发送任何内容（qqMsgId=${msg.id || '-'}, `
+            + `chat=${(msg.chat as any)?.id ?? '-'}, segments=${segmentTypes.length}, `
+            + `types=${segmentTypes.join(',') || 'none'}, nicknameMode=${nicknameMode}）`,
+          )
           return
+        }
         textParts = []
         // 纯文本：卡片就挂在这一条上（正文在上、预览卡在下）→ 总共 1 个气泡。
         // 正文为空（空 content / 空文本段）时卡片那条的正文是零宽字符：昵称已经在卡片里，
@@ -791,9 +803,18 @@ export class TelegramSender {
     }
     let last: any = null
     for (let i = 0; i < chunks.length; i++) {
-      const params = i === 0
-        ? telegramSend.applyTelegramReplyTo(baseParams, replyTo)
-        : { linkPreview: { disable: true } }
+      const params: any = i === 0
+        ? { ...telegramSend.applyTelegramReplyTo(baseParams, replyTo) }
+        : { disableWebPreview: true }
+      // 首条链接是 QQ 表情帖（`[/坚强] https://t.me/qq_face/266`）时关掉网页预览：
+      // 不关的话 TG 会按说明帖的 `og:description` 生成「Telegram / QQ 表情 / 349: /坚强」
+      // 那张大卡片，用户看到的是「一行字 + 一张卡」而不是一个可点的表情标记。
+      //
+      // 字段名必须是 mtcute 的 `disableWebPreview`（send-text.js 里映射成 TL 的 `noWebpage`）。
+      // Bot API 那套写法 `linkPreview: { disable: true }` 在这条路径上是未知字段，会被
+      // 静默忽略 —— 预览卡照出，就是这个 bug 的根。首条链接是真链接时就别动，那张卡用户要看。
+      if (startsWithQqFaceLink(chunks[i]))
+        params.disableWebPreview = true
       try {
         const sent = await chat.sendMessage(chunks[i], params)
         if (sent)
@@ -809,7 +830,7 @@ export class TelegramSender {
         )
         const smaller = splitTelegramText(chunks[i], Math.max(1, Math.floor(TELEGRAM_TEXT_LIMIT / 2)))
         for (let j = 0; j < smaller.length; j++) {
-          const sent = await chat.sendMessage(smaller[j], { linkPreview: { disable: true } })
+          const sent = await chat.sendMessage(smaller[j], { disableWebPreview: true })
           if (sent)
             last = sent
         }

@@ -1,5 +1,26 @@
 import { describe, expect, it } from 'bun:test'
-import { isTextTooLongError, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../render.js'
+import { isTextTooLongError, renderContent, splitTelegramText, startsWithQqFaceLink, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../render.js'
+
+describe('startsWithQqFaceLink', () => {
+  it('is true when the first link is a qq_face sticker post', () => {
+    expect(startsWithQqFaceLink('[/坚强] https://t.me/qq_face/266')).toBe(true)
+    expect(startsWithQqFaceLink('[/坚强] https://t.me/qq_face/266 [/贴贴] https://t.me/qq_face/270')).toBe(true)
+    // 客户端复制出来的单帖链接会带 ?single
+    expect(startsWithQqFaceLink('[/坚强] https://t.me/qq_face/266?single')).toBe(true)
+    // TG 只预览第一条链接 → 表情在前、真链接在后，也得关（否则卡上写的是 `349: /坚强`）
+    expect(startsWithQqFaceLink('[/坚强] https://t.me/qq_face/266 看这个 https://example.com/x')).toBe(true)
+  })
+
+  it('is false when the first link is a real one (that card is wanted)', () => {
+    expect(startsWithQqFaceLink('看这个 https://example.com/x 然后 [/坚强] https://t.me/qq_face/266')).toBe(false)
+    expect(startsWithQqFaceLink('https://example.com/x')).toBe(false)
+  })
+
+  it('is false when there is no link at all', () => {
+    expect(startsWithQqFaceLink('[/蛇年快乐]')).toBe(false)
+    expect(startsWithQqFaceLink('')).toBe(false)
+  })
+})
 
 describe('renderContent', () => {
   it('renders text content with newline conversion', () => {
@@ -100,7 +121,7 @@ describe('renderContent', () => {
 
     const result = renderContent(content as any)
 
-    expect(result).toBe('[😊] https://t.me/qq_face/5')
+    expect(result).toBe('[😊] https://t.me/qq_face/6')
   })
 
   it('renders qq face text with brackets and channel link', () => {
@@ -109,7 +130,7 @@ describe('renderContent', () => {
 
     const result = renderContent(content as any)
 
-    expect(result).toBe('[/惊讶] https://t.me/qq_face/3')
+    expect(result).toBe('[/惊讶] https://t.me/qq_face/4')
   })
 
   it('renders face with id but no text via qface table', () => {
@@ -117,7 +138,7 @@ describe('renderContent', () => {
 
     const result = renderContent(content as any)
 
-    expect(result).toBe('[/流泪] https://t.me/qq_face/433')
+    expect(result).toBe('[/流泪] https://t.me/qq_face/434')
   })
 
   it('renders face without channel mapping as bracketed text only', () => {
@@ -134,7 +155,29 @@ describe('renderContent', () => {
 
     const result = renderContent(content as any)
 
-    expect(result).toBe('[/惊讶] https://t.me/qq_face/3')
+    expect(result).toBe('[/惊讶] https://t.me/qq_face/4')
+  })
+
+  it('points the link at the sticker post, not at its label post', () => {
+    // 频道结构是「说明帖 265 = `349: /坚强`」+「贴纸帖 266 reply→265」。
+    // 链到 265 时 TG 按 og:description 生成的卡片就是那张「349: /坚强」的丑卡，
+    // 所以 349 必须指向 266 这个贴纸本体。
+    expect(renderContent({ type: 'face', data: { id: 349 } } as any)).toBe('[/坚强] https://t.me/qq_face/266')
+    // 名字表 219→249 补全后，401 也有名字了；它和 350 一样各自有贴纸帖
+    expect(renderContent({ type: 'face', data: { id: 401 } } as any)).toBe('[/超级转圈] https://t.me/qq_face/371')
+    expect(renderContent({ type: 'face', data: { id: 350 } } as any)).toBe('[/贴贴] https://t.me/qq_face/270')
+  })
+
+  it('keeps a name (and no link) for the faces the channel does not cover', () => {
+    // 376 377 378 380 381 383 429 430 431 432 在 Q2TG 里走 lottie 贴纸包，
+    // qq_face 频道没有它们的帖子。名字不能退化成 `[QQ表情432]`。
+    for (const id of [376, 377, 378, 380, 381, 383, 429, 430, 431, 432]) {
+      const rendered = renderContent({ type: 'face', data: { id } } as any)
+      expect(rendered.startsWith('[/')).toBe(true)
+      expect(rendered).not.toContain(`[QQ表情${id}]`)
+      expect(rendered).not.toContain('https://t.me/qq_face/')
+    }
+    expect(renderContent({ type: 'face', data: { id: 432 } } as any)).toBe('[/灵蛇献瑞]')
   })
 
   it('renders face without text or id', () => {
@@ -335,5 +378,27 @@ describe('splitTelegramText', () => {
 
   it('returns nothing for empty text', () => {
     expect(splitTelegramText('')).toEqual([])
+  })
+})
+
+describe('renderContent / location 坐标回链', () => {
+  it('境内位置：括号里保留原始 GCJ，后面补一行原始坐标的高德链接', () => {
+    const result = renderContent({
+      type: 'location',
+      data: { latitude: 39.908692, longitude: 116.397477, title: '天安门', address: '东城区' },
+    } as any)
+
+    const lines = result.split('\n')
+    expect(lines[0]).toBe('[位置:天安门 39.908692,116.397477 东城区]')
+    expect(lines[1]).toBe('https://uri.amap.com/marker?position=116.397477,39.908692&name=%E5%A4%A9%E5%AE%89%E9%97%A8')
+  })
+
+  it('境外位置：只有一行，不加回链', () => {
+    const result = renderContent({
+      type: 'location',
+      data: { latitude: 40.7128, longitude: -74.0060, title: 'Coffee Shop' },
+    } as any)
+
+    expect(result).toBe('[位置:Coffee Shop 40.7128,-74.006]')
   })
 })

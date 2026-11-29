@@ -71,52 +71,108 @@ const CARD_LABELS = {
   card: '[卡片消息]',
 } as const
 
+/** 转账（与 NapCatConverter.TRANSFER_COPY 一致）。必须先判：钱包转账卡的 brief 也是 `[QQ红包] …` */
+const TRANSFER_COPY = /转账|收款|付款|点击收取|com\.tencent\.pay\.transfer|\btransfer\b/i
+
+/**
+ * 红包的**结构证据**（与 `NapCatConverter.REDPACKET_STRUCT` 同一份清单）：
+ * `serviceID=146` / `qianbao.qq.com/redpacket` / `com.tencent.pay.redpacket|hongbao` / `mqqapi://redbag`。
+ * 自由文本（「红包」二字）不在这里 —— 一条标题里带「红包」的文档卡不是红包。
+ */
+const REDPACKET_STRUCT = /com\.tencent\.pay\.(?:redpacket|hongbao)|mqqapi:\/\/redbag|qianbao\.qq\.com\/redpacket|serviceID\s*=\s*["']?146\b/i
+
+/** 红包（软证据）：「红包」二字只说明可能，必须配 `WALLET_CARD_HINT` 才升档 */
+const REDPACKET_COPY = /红包|redpacket|red_packet|redbag|hongbao/i
+
+/** 红包（软证据之二）：贺词本身也出现在别的场景，同样得配钱包特征 */
+const REDPACKET_COPY_HINT = /恭喜发财|大吉大利|拆红包|手气最佳|手气王|领取红包/
+
+/** 钱包卡片特征：软证据 + 它才等于「红包」 */
+const WALLET_CARD_HINT = /serviceID\s*=\s*["']?146\b|qianbao\.qq\.com|com\.tencent\.pay\.|mqqapi:\/\/redbag/i
+
 /** 音乐分享：QQ音乐 / 网易云 / 酷狗 / 酷我 的落地域名或品牌名（与 NapCatConverter 一致） */
 const MUSIC_SHARE_HINT = /qqmusic|y\.qq\.com|music\.163\.com|kugou|kuwo|QQ音乐|网易云音乐|酷狗音乐|酷我音乐/i
 
-/** 内容分享（视频 / 音乐 / 图文）：落地域名属于内容平台（与 NapCatConverter 一致） */
-const CONTENT_SHARE_HINT = /bili2233\.cn|bilibili\.com|b23\.tv|acg\.tv|douyin|iesdouyin|kuaishou|xhslink|xiaohongshu|weibo\.|youtu\.be|youtube\.com|v\.qq\.com|iqiyi|zhihu\.com|share_medium=/i
+/** 内容分享（视频 / 文章 / 图文）：落地域名属于内容平台（与 NapCatConverter 一致） */
+const CONTENT_SHARE_HINT = /bili2233\.cn|bilibili\.com|b23\.tv|acg\.tv|douyin|iesdouyin|kuaishou|xhslink|xiaohongshu|weibo\.|youtu\.be|youtube\.com|v\.qq\.com|iqiyi|zhihu\.com|mp\.weixin\.qq\.com|channels\.weixin\.qq\.com|share_medium=/i
+
+/** 内容分享的结构证据：`structmsg` / `news` 是壳，不是小程序（与 NapCatConverter 一致） */
+const STRUCT_SHARE_APP = /com\.tencent\.(?:structmsg|news)\b/i
+
+/** 小程序：**只**认 `com.tencent.miniapp*`（与 NapCatConverter 一致） */
+const MINIAPP_APP = /com\.tencent\.miniapp|QQ小程序|mini_?app/i
+
+/**
+ * 「这段文字像不像卡片原文」—— 只给**纯文本**那条路用。
+ *
+ * 真实 NapCat 报文的 json 首键常常是 `"ver"`（`share-bilibili-json.json`、
+ * `music-qqmusic-json.json` 都是），以前只嗅首键 `(app|appid|meta|prompt|view)`，
+ * 于是真报文一律 `return null` → 简报掉到 `[卡片消息]`，而正文是 `[分享]/[QQ音乐]`。
+ * 现在改成「任意位置出现卡片键」：键在哪儿不重要，有结构就是卡片。
+ */
+function isCardPayload(text: string): boolean {
+  if (/<\?xml|<\s*msg\b/i.test(text)) {
+    return true
+  }
+  return /^\s*\{/.test(text) && /"(?:app|appid|meta|prompt|view)"\s*:/i.test(text)
+}
+
+/**
+ * 卡片定性 —— 与 message-kit `NapCatConverter.detectCardKind` **同一套判据**
+ * （顺序、阈值、结构证据清单逐条对齐；那一份是正文的真相源）。
+ *
+ * 为什么不直接 `import { detectCardKind }`：`@napgram/message-kit` 的包入口在 import 时
+ * 就会跑 env-kit 的 `safeParse`（缺环境变量直接抛 `Invalid environment configuration`），
+ * 简报是**纯函数**，不能把 env / 数据库 / 媒体那一整条依赖链挂到合并转发路径上
+ * （一旦挂上，这个文件的单测也得跟着 mock 整个 message-kit）。
+ * 所以这里留一份无依赖的镜像：**改判据必须两边一起改**，测试用同一批 fixture 对齐
+ * （message-kit `__tests__/fixtures`，正文与简报各读一遍同一份真实报文）。
+ *
+ * 顺序：转账 → 红包（结构证据 / 软证据+钱包特征）→ 音乐 → 内容分享（含 structmsg）→ 小程序 → fallback。
+ */
+function detectCardKind(text: string, fallback: keyof typeof CARD_LABELS): keyof typeof CARD_LABELS {
+  if (TRANSFER_COPY.test(text)) {
+    return 'transfer'
+  }
+  const softRedpacket = REDPACKET_COPY.test(text) || REDPACKET_COPY_HINT.test(text)
+  if (REDPACKET_STRUCT.test(text) || (softRedpacket && WALLET_CARD_HINT.test(text))) {
+    return 'redpacket'
+  }
+  if (MUSIC_SHARE_HINT.test(text)) {
+    return 'music'
+  }
+  if (CONTENT_SHARE_HINT.test(text) || STRUCT_SHARE_APP.test(text)) {
+    return 'share'
+  }
+  if (MINIAPP_APP.test(text)) {
+    return 'miniapp'
+  }
+  return fallback
+}
 
 /**
  * 卡片原文（xml / json 字符串）→ `[红包] 恭喜发财`。
  *
  * 合并转发里的卡片有两条来路：
- *   - 段本身是 `xml` / `json` / `miniapp`（插件段、`raw` 段）；
- *   - 上游把卡片摊成了**纯文本**（json 段常常直接塞原文，xml 段可能被摊成空串）。
- * 前一种在这里认类型，后一种靠这段「像不像卡片原文」的嗅探，两边都不至于只剩 `[消息]`。
+ *   - 段本身是 `xml` / `json` / `miniapp`（插件段、`raw` 段）—— `trustType = true`，
+ *     **类型本身就是「这是卡片」的证据**，不必再嗅探；
+ *   - 上游把卡片摊成了**纯文本**（json 段常常直接塞原文，xml 段可能被摊成空串）——
+ *     这时才用 `isCardPayload` 判断「这段文字是不是卡片原文」。
  */
-function describeCard(payload: string, fallbackKind: keyof typeof CARD_LABELS = 'card'): string | null {
+function describeCard(
+  payload: string,
+  fallbackKind: keyof typeof CARD_LABELS = 'card',
+  trustType = false,
+): string | null {
   const text = typeof payload === 'string' ? payload : ''
   if (!text.trim()) {
     return null
   }
-
-  const looksLikeCard = /^\s*<\?xml|^\s*<msg\b/i.test(text)
-    || /^\s*\{\s*"(app|appid|meta|prompt|view)"/i.test(text)
-  if (!looksLikeCard) {
+  if (!trustType && !isCardPayload(text)) {
     return null
   }
 
-  // 转账先判：QQ 钱包转账卡片的 brief 也是 `[QQ红包] 转账 ￥90`
-  let kind: keyof typeof CARD_LABELS = fallbackKind
-  if (/转账|收款|付款|点击收取|transfer/i.test(text)) {
-    kind = 'transfer'
-  }
-  else if (/红包|redpacket|red_packet|redbag|hongbao|qianbao\.qq\.com/i.test(text)) {
-    kind = 'redpacket'
-  }
-  // 音乐 / 内容分享排在 miniapp 之前：B 站分享卡片的 `app` 也是 `com.tencent.miniapp_01`，
-  // 先按小程序判就会把一条分享叫成 `[QQ小程序]`。
-  else if (MUSIC_SHARE_HINT.test(text)) {
-    kind = 'music'
-  }
-  else if (CONTENT_SHARE_HINT.test(text)) {
-    kind = 'share'
-  }
-  else if (/com\.tencent\.miniapp|QQ小程序|mini_?app|com\.tencent\.news|com\.tencent\.structmsg/i.test(text)) {
-    kind = 'miniapp'
-  }
-
+  const kind = detectCardKind(text, fallbackKind)
   const title = extractCardTitle(text)
   const label = CARD_LABELS[kind]
   return title ? `${label} ${title}` : label
@@ -288,7 +344,8 @@ function renderSegment(segment: unknown): string {
         : data.data && typeof data.data === 'object'
           ? JSON.stringify(data.data)
           : ''
-      const fromPayload = describeCard(payload, kind)
+      // 段类型已经证明这是卡片（`xml` / `json` / `miniapp` …），不再嗅首键
+      const fromPayload = describeCard(payload, kind, true)
       if (fromPayload) {
         return fromPayload
       }

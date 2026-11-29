@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900104,
+  "message_seq": 900104,
+  "real_id": 900104,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:json,data={\"app\":\"com.tencent.mannounce\",\"desc\":\"群公告\",\"view\":\"contact\",\"ver\":\"0.0.0.1\",\"prompt\":\"[群公告]\",\"meta\":{\"mannounce\":{\"title\":\"576k5YWs5ZGK\",\"text\":\"5LuK5pma5YWr54K55Y+R57qi5YyF77yM6K6w5b6X5p2l\"}}}]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "json",
+      "data": {
+        "data": "{\"app\":\"com.tencent.mannounce\",\"desc\":\"群公告\",\"view\":\"contact\",\"ver\":\"0.0.0.1\",\"prompt\":\"[群公告]\",\"meta\":{\"mannounce\":{\"title\":\"576k5YWs5ZGK\",\"text\":\"5LuK5pma5YWr54K55Y+R57qi5YyF77yM6K6w5b6X5p2l\"}}}"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

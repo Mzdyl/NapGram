@@ -156,6 +156,36 @@ mock.module('../handlers/TelegramMessageHandler.js', () => ({
     return ['CHANNEL_PRIVATE', 'CHAT_WRITE_FORBIDDEN', 'USER_BANNED', 'PEER_ID_INVALID']
       .find(code => text.includes(code)) ?? null
   },
+  // TG 侧失败 / 未就绪提示出口。真实实现（reply 原消息 + 5 分钟会话窗口）在
+  // handlers/TelegramMessageHandler.ts，由 handlers/__tests__ 直接覆盖；这里必须镜像
+  // 同一份契约，否则 ForwardFeature 链接阶段会报 "Export named ... not found"。
+  createTgFailureNotice: (tgBot: any, options: { windowMs?: number } = {}) => {
+    const windowMs = options.windowMs ?? 5 * 60 * 1000
+    const hintedAt = new Map<string, number>()
+    return async (params: any) => {
+      const chatId = params?.chatId
+      if (chatId === undefined || chatId === null || chatId === '')
+        return 'failed'
+      const key = params.throttleKey ?? `${params.direction}:${chatId}`
+      const now = Date.now()
+      const last = hintedAt.get(key)
+      if (last !== undefined && now - last < windowMs)
+        return 'throttled'
+      hintedAt.set(key, now)
+      try {
+        const sendParams = params.messageId === undefined ? {} : { replyTo: Number(params.messageId) }
+        if (typeof tgBot?.sendMessage === 'function')
+          await tgBot.sendMessage(Number(chatId), params.text, sendParams)
+        else
+          await (await tgBot.getChat(Number(chatId))).sendMessage(params.text, sendParams)
+        return 'sent'
+      }
+      catch {
+        hintedAt.delete(key)
+        return 'failed'
+      }
+    }
+  },
 }))
 
 mock.module('../senders/MediaPreparer.js', () => ({
@@ -430,6 +460,71 @@ describe('forwardFeature', () => {
       })
     })
 
+    it('warns only once when the work mode is not configured', async () => {
+      // 以前这里是裸 return：默认 LOG_LEVEL=info 时「QQ 消息一条都不转」没有任何线索。
+      hasConfiguredWorkMode.mockReturnValue(false)
+      const { qqClient } = buildFeature()
+
+      qqClient.emit('message', createQqMessage({ id: 'nomode-1' }))
+      qqClient.emit('message', createQqMessage({ id: 'nomode-2' }))
+      await waitFor(() => {
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ instanceId: 1 }),
+          expect.stringContaining('未配置工作模式'),
+        )
+      })
+      const workModeWarns = loggerMocks.warn.mock.calls
+        .filter((call: any[]) => String(call[1] ?? '').includes('未配置工作模式'))
+      expect(workModeWarns).toHaveLength(1)
+    })
+
+    it('warns and tells the user when the message produced nothing to send', async () => {
+      // `sendToTelegram` 返回 null（正文算出空）时，以前 `if (sentMsg)` 没有 else：
+      // 零日志、零提示、零映射。现在必须留下 warn + 一条 QQ 侧提示。
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+      ;(feature as any).telegramSender.sendToTelegram.mockResolvedValue(null)
+
+      qqClient.emit('message', createQqMessage({ id: 'empty-1' }))
+
+      await waitFor(() => {
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ qqMsgId: 'empty-1', qqRoomId: '20002' }),
+          expect.stringContaining('produced nothing to send'),
+        )
+      })
+      await waitFor(() => {
+        expect(qqClient.sendMessage).toHaveBeenCalledWith(
+          '20002',
+          expect.objectContaining({
+            content: [{ type: 'text', data: { text: '⚠️ 消息内容为空，未发送' } }],
+          }),
+        )
+      })
+      expect(mapperMocks.instances[0].saveMessage).not.toHaveBeenCalled()
+    })
+
+    it('sends the empty-body hint at most once per pair within the window', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+      ;(feature as any).telegramSender.sendToTelegram.mockResolvedValue(null)
+
+      qqClient.emit('message', createQqMessage({ id: 'empty-2' }))
+      await waitFor(() => expect(qqClient.sendMessage).toHaveBeenCalledTimes(1))
+      qqClient.emit('message', createQqMessage({ id: 'empty-3' }))
+      await waitFor(() => {
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ qqMsgId: 'empty-3' }),
+          expect.stringContaining('produced nothing to send'),
+        )
+      })
+      expect(qqClient.sendMessage).toHaveBeenCalledTimes(1)
+    })
+
     it('skips self QQ messages', async () => {
       const { qqClient } = buildFeature()
       qqClient.emit('message', createQqMessage({ sender: { id: '88888', name: 'Self' } }))
@@ -469,6 +564,43 @@ describe('forwardFeature', () => {
         // findPairByQQWithChatType should be called only once (second is dedup)
         expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('Duplicate'))
       })
+    })
+
+    it('lets a failed QQ message be retried instead of eating it as a duplicate', async () => {
+      // 以前是「先标后发」：发送失败的那条在 30s 内被重投时会被自己的标记当重复吃掉
+      // → 一次失败 = 永久丢。现在只在发送成功之后才落标。
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+      const send = (feature as any).telegramSender.sendToTelegram as any
+      send.mockRejectedValueOnce(new Error('boom'))
+
+      const msg = createQqMessage({ id: 'retry-1' })
+      qqClient.emit('message', msg)
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+
+      // 重投同一条：必须真的再发一次
+      qqClient.emit('message', { ...msg })
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(2))
+      expect(loggerMocks.info).not.toHaveBeenCalledWith(expect.stringContaining('Duplicate'))
+    })
+
+    it('deduplicates only after a successful send (third delivery is dropped)', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+      const send = (feature as any).telegramSender.sendToTelegram as any
+
+      const msg = createQqMessage({ id: 'ok-then-dup-1' })
+      qqClient.emit('message', msg)
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+      await waitFor(() => expect(performanceMonitorMocks.recordMessage).toHaveBeenCalledTimes(1))
+
+      qqClient.emit('message', { ...msg })
+      await waitFor(() => expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('Duplicate')))
+      expect(send).toHaveBeenCalledTimes(1)
     })
 
     it('resolves a QQ flash placeholder via get_msg before publishing and forwarding', async () => {
@@ -572,9 +704,15 @@ describe('forwardFeature', () => {
       findPairByQQWithChatType.mockResolvedValue(undefined)
       const { qqClient } = buildFeature()
       qqClient.emit('message', createQqMessage())
+      // 以前这里只打 debug：默认 LOG_LEVEL=info 时「找不到配对」= 静默丢包。
+      // 现在必须留下 warn + qqRoomId，且**不**往 QQ 群发回执（会刷屏）。
       await waitFor(() => {
-        expect(loggerMocks.debug).toHaveBeenCalledWith(expect.stringContaining('No TG mapping'))
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ qqRoomId: '20002', qqChatType: 'group', qqMsgId: 'qq-msg-1', droppedTotal: 1 }),
+          expect.stringContaining('no TG pair for QQ chat 20002'),
+        )
       })
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
     })
 
     it('auto provisions unbound QQ group messages in personal mode', async () => {
@@ -746,12 +884,46 @@ describe('forwardFeature', () => {
       return tgBot.addEditedMessageEventHandler.mock.calls[0][0]
     }
 
-    it('skips when work mode is not configured', async () => {
+    it('skips forwarding when work mode is not configured', async () => {
       hasConfiguredWorkMode.mockReturnValue(false)
       const { tgBot } = buildFeature()
       const handler = getTgHandler(tgBot)
       await handler(createTgMessage())
       expect(findPairByTGWithChatType).not.toHaveBeenCalled()
+    })
+
+    it('tells the TG sender it is still initializing instead of swallowing the message', async () => {
+      hasConfiguredWorkMode.mockReturnValue(false)
+      const sendMessage = mock().mockResolvedValue({ id: 1 })
+      const tgBot = { ...createTgBot(), sendMessage } as any
+      const { tgBot: bot } = buildFeature(createInstance(), tgBot)
+      const handler = getTgHandler(bot)
+
+      await handler(createTgMessage({ id: 4242, chat: { id: -100400 } }))
+
+      // 以前这里是裸 return：工作模式没配好时用户发消息零反馈，以为自己被踢了。
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+      expect(String(sendMessage.mock.calls[0][0])).toBe('-100400')
+      expect(String(sendMessage.mock.calls[0][1])).toContain('正在初始化')
+      // 提示挂在那条消息上，用户看得清是哪条没发出去
+      expect(sendMessage.mock.calls[0][2]).toMatchObject({ replyTo: 4242 })
+      // 转发本身仍然不执行
+      expect(findPairByTGWithChatType).not.toHaveBeenCalled()
+    })
+
+    it('throttles the not-ready hint to once per chat inside the 5-minute window', async () => {
+      hasConfiguredWorkMode.mockReturnValue(false)
+      const sendMessage = mock().mockResolvedValue({ id: 1 })
+      const tgBot = { ...createTgBot(), sendMessage } as any
+      const { tgBot: bot } = buildFeature(createInstance(), tgBot)
+      const handler = getTgHandler(bot)
+
+      await handler(createTgMessage({ id: 1 }))
+      await handler(createTgMessage({ id: 2 }))
+      await handler(createTgMessage({ id: 3 }))
+
+      // 冷启动期间一串消息只提示一次，不是三条
+      expect(sendMessage).toHaveBeenCalledTimes(1)
     })
 
     it('skips when no pair mapping found for TG chat', async () => {

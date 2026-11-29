@@ -2,6 +2,7 @@ import type { UnifiedMessage } from '@napgram/message-kit'
 import { messageConverter } from '@napgram/message-kit'
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { MediaGroupHandler } from '../MediaGroupHandler.js'
+import { createTgFailureNotice } from '../TelegramMessageHandler.js'
 
 mock.module('@napgram/message-kit', () => ({
   messageConverter: {
@@ -197,6 +198,51 @@ describe('mediaGroupHandler', () => {
     const texts = (notice.content as any[]).map(seg => seg.data?.text).join('')
     expect(texts).toContain('相册转发失败')
     expect(texts).toContain('rate limited')
+  })
+
+  // 相册是 TG 侧发起的：失败提示必须回到 TG（reply 那条相册消息），不是发进 QQ 群。
+  it('replies the TG album message when QQ rejects the album', async () => {
+    messageConverter.fromTelegram.mockReturnValue({
+      id: '1',
+      platform: 'telegram',
+      sender: { id: '1', name: 'Alice' },
+      chat: { id: '100', type: 'group' },
+      content: [{ type: 'image', data: { url: 'img' } }],
+      timestamp: 1,
+    } as UnifiedMessage)
+    messageConverter.toNapCat.mockResolvedValue([{ type: 'image', data: { url: 'img' } }])
+
+    const tgBot = { sendMessage: mock().mockResolvedValue({ id: 1 }) }
+    const outlet = createTgFailureNotice(tgBot as any)
+    const handler = new MediaGroupHandler(
+      qqClient as any,
+      prepareMediaForQQ,
+      getNicknameMode,
+      undefined,
+      undefined,
+      outlet,
+    )
+
+    await handler.handleMediaGroup({
+      id: 12,
+      text: '',
+      date: new Date(),
+      sender: { id: 1, displayName: 'Alice' },
+      chat: { id: 100 },
+      mediaGroupId: 'g2c',
+    } as any, { qqRoomId: '888', tgChatId: '-100400' })
+
+    qqClient.sendMessage.mockResolvedValueOnce({ success: false, error: 'rate limited' })
+    await jest.runAllTimers()
+
+    expect(tgBot.sendMessage).toHaveBeenCalledTimes(1)
+    const [chatId, text, params] = tgBot.sendMessage.mock.calls[0]
+    expect(String(chatId)).toBe('-100400')
+    expect(String(text)).toContain('相册')
+    expect(String(text)).toContain('rate limited')
+    expect(params).toMatchObject({ replyTo: 12 })
+    // 提示走了 TG，就不再往 QQ 补一条回执
+    expect(qqClient.sendMessage).toHaveBeenCalledTimes(1)
   })
 
   // R13: 旧白名单只有 image/video，animation（TG 动图）被整条过滤且无占位。

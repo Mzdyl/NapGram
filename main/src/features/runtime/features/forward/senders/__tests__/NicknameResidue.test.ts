@@ -121,12 +121,18 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   }
 
   // ── 1. 位置信息 ───────────────────────────────────────────────────────────
-  it('位置（venue）：卡片 + 地图，地图 caption 里没有昵称', async () => {
+  it('位置（venue）：卡片 + 地图，地图 caption 里没有昵称（只有高德回链）', async () => {
     await send([{ type: 'location', data: { lat: 31.2, lng: 121.4, title: '人民广场', address: '黄浦区' } }])
 
     expect(cardBody()).toBe(HEADER_CARD_BODY)
-    expect(chat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'venue' }))
-    expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
+    const media = chat.client.sendMedia.mock.calls[0][1]
+    expect(media).toEqual(expect.objectContaining({ type: 'venue' }))
+    // 发 TG 的坐标是 WGS-84（不再等于 QQ 给的 GCJ 值）
+    expect(media.latitude).not.toBe(31.2)
+    // 没有用户文字时 caption 只有一行高德回链，用的仍是原始 GCJ 坐标
+    const caption = String(chat.client.sendMedia.mock.calls[0][2].caption)
+    expect(caption).toStartWith('https://uri.amap.com/marker?position=121.400000,31.200000')
+    expect(caption).toContain('name=')
     expectNoLabelAnywhere()
   })
 
@@ -148,7 +154,10 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
     ])
 
     expect(cardBody()).toBe(HEADER_CARD_BODY)
-    expect(chat.client.sendMedia.mock.calls[0][2].caption).toBe('我在这')
+    // 用户正文在上，高德回链在下（回链是位置消息的固定尾巴，不是昵称）
+    const lines = String(chat.client.sendMedia.mock.calls[0][2].caption).split('\n')
+    expect(lines[0]).toBe('我在这')
+    expect(lines[1]).toStartWith('https://uri.amap.com/marker?position=121.400000,31.200000')
     expectNoLabelAnywhere()
   })
 
@@ -299,7 +308,10 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
     await send([{ type: 'location', data: { lat: 31.2, lng: 121.4, title: '人民广场' } }])
 
     const caption = String(chat.client.sendMedia.mock.calls[0][2].caption)
-    expect(caption).toBe(label())
+    const lines = caption.split('\n')
+    // 第一行才是文字头；第二行是位置消息固定的高德回链
+    expect(lines[0]).toBe(label())
+    expect(lines[1]).toStartWith('https://uri.amap.com/marker?position=121.400000,31.200000')
     expect(caption.split(label())).toHaveLength(2)
   })
 })

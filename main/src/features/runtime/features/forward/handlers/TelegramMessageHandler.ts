@@ -7,6 +7,7 @@ import type { MediaGroupHandler } from './MediaGroupHandler.js'
 import type { SenderHeader } from './senderHeader.js'
 import { messageConverter } from '@napgram/message-kit'
 import { recordFailure, summarizeUnifiedMessage } from '../../../../../shared/utils/failureLog.js'
+import { normalizeTelegramChatId, normalizeTelegramMessageId } from '../../../../../shared/utils/telegramSend.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { performanceMonitor } from '../../../capabilities/observability.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
@@ -79,6 +80,142 @@ export function describeSendFailure(error: unknown): string | null {
 }
 
 
+/**
+ * 回执方向：失败发生在哪个方向，提示就回到**发起消息的那一侧**。
+ *
+ * TG→QQ 失败却把回执发进 QQ 群，等于发给一个没在等它的人 —— 发起人在 TG，
+ * 那边一个字都没有（Q2TG 的做法是直接 reply 那条 TG 消息，见 ForwardService.ts:1113）。
+ */
+export type ForwardFailureDirection = 'tg2qq' | 'qq2tg'
+
+/**
+ * `sent` 已送达；`throttled` 窗口内已经提示过（调用方不必再找别的出口）；
+ * `failed` 这个出口整个不可用 —— 调用方才该退回到另一个方向的口子。
+ */
+export type ForwardFailureNoticeOutcome = 'sent' | 'throttled' | 'failed'
+
+export interface ForwardFailureNoticeParams {
+  direction: ForwardFailureDirection
+  text: string
+  /** TG chat id（`-100…` 群 / 用户 id）；节流键默认按它算。 */
+  chatId?: string | number | bigint | null
+  /** 要 reply 的那条 TG 消息 id。 */
+  messageId?: string | number | bigint | null
+  /** 话题 id：带上才不会把提示甩到主群。 */
+  threadId?: string | number | bigint | null
+  /** 覆盖节流键（「未就绪」提示与失败回执共用同一个出口时用）。 */
+  throttleKey?: string
+}
+
+export type ForwardFailureNotice = (params: ForwardFailureNoticeParams) => Promise<ForwardFailureNoticeOutcome>
+
+/** 出口真正用到的成员：真实 `Telegram` 有 `getChat`，测试 / 桥接实现可以直接给 `sendMessage`。 */
+export interface TgFailureNoticeTarget {
+  sendMessage?: (chatId: any, text: string, params?: any) => Promise<any>
+  sendText?: (chatId: any, text: string, params?: any) => Promise<any>
+  getChat?: (chatId: any) => Promise<any>
+}
+
+/** 同一会话（chat）这么久之内只提示一次，避免一串失败刷屏。 */
+export const FAILURE_NOTICE_WINDOW_MS = 5 * 60 * 1000
+/** 节流表上限：话题群一天下来 chat 数量有限，超过就清一遍过期项。 */
+const FAILURE_NOTICE_MAX_ENTRIES = 200
+
+/**
+ * TG 侧的「这条没送到」出口：**reply 原消息**，并按会话节流。
+ *
+ * 由 `ForwardFeature` 造一份，同时交给单条消息（TelegramMessageHandler）和相册
+ * （MediaGroupHandler）—— 两边共用一个节流表，相册失败不会紧跟着再刷一条。
+ */
+export function createTgFailureNotice(
+  tgBot: TgFailureNoticeTarget | undefined,
+  options: { windowMs?: number } = {},
+): ForwardFailureNotice {
+  const windowMs = options.windowMs ?? FAILURE_NOTICE_WINDOW_MS
+  const hintedAt = new Map<string, number>()
+
+  const prune = (now: number) => {
+    if (hintedAt.size < FAILURE_NOTICE_MAX_ENTRIES)
+      return
+    for (const [key, at] of hintedAt) {
+      if (now - at >= windowMs)
+        hintedAt.delete(key)
+    }
+    while (hintedAt.size >= FAILURE_NOTICE_MAX_ENTRIES) {
+      const oldest = hintedAt.keys().next()
+      if (oldest.done)
+        break
+      hintedAt.delete(oldest.value)
+    }
+  }
+
+  return async (params) => {
+    const chatKey = params.chatId === undefined || params.chatId === null || params.chatId === ''
+      ? ''
+      : String(params.chatId)
+    if (!chatKey) {
+      logger.debug({ direction: params.direction }, '[Forward][TG] failure notice skipped: no tg chat id')
+      return 'failed'
+    }
+
+    const key = params.throttleKey ?? `${params.direction}:${chatKey}`
+    const now = Date.now()
+    const last = hintedAt.get(key)
+    if (last !== undefined && now - last < windowMs) {
+      logger.debug({ key }, '[Forward][TG] failure notice already delivered within the throttle window')
+      return 'throttled'
+    }
+    prune(now)
+    // 先占窗口：一串并发失败只该提示一次；确认没发出去再把窗口还回去。
+    hintedAt.set(key, now)
+
+    const chatId = normalizeTelegramChatId(params.chatId as any)
+    const replyTo = normalizeTelegramMessageId(params.messageId)
+    const sendParams: any = { linkPreview: { disable: true } }
+    if (replyTo)
+      sendParams.replyTo = replyTo
+    const threadId = params.threadId === undefined || params.threadId === null || `${params.threadId}` === ''
+      ? undefined
+      : Number(params.threadId)
+    if (threadId && Number.isFinite(threadId))
+      sendParams.threadId = threadId
+
+    try {
+      if (!tgBot)
+        throw new Error('telegram bot is not available')
+      if (typeof tgBot.sendMessage === 'function') {
+        await tgBot.sendMessage(chatId, params.text, sendParams)
+      }
+      else if (typeof tgBot.getChat === 'function') {
+        const chat = await tgBot.getChat(chatId)
+        if (!chat || typeof chat.sendMessage !== 'function')
+          throw new Error('chat.sendMessage is not available')
+        await chat.sendMessage(params.text, sendParams)
+      }
+      else if (typeof tgBot.sendText === 'function') {
+        await tgBot.sendText(chatId, params.text, sendParams)
+      }
+      else {
+        throw new Error('telegram client exposes no text sending API')
+      }
+      return 'sent'
+    }
+    catch (e) {
+      hintedAt.delete(key)
+      logger.warn({ error: e, chatId: chatKey, replyTo }, '[Forward][TG] failed to deliver the failure notice')
+      return 'failed'
+    }
+  }
+}
+
+/**
+ * 文案里的原因别把整段堆栈甩给用户：`❌ 发送到 QQ 失败：图片（CHANNEL_PRIVATE）` 就够定位。
+ */
+function shortenFailureReason(reason: string, limit = 120): string {
+  const text = reason.trim().replace(/\s+/g, ' ')
+  return text.length > limit ? `${text.slice(0, limit)}…` : text
+}
+
 /** handler 需要 `PairLifecycleService` 的那一个方法；结构化类型，不产生运行时依赖。 */
 export interface PairDegradedMarker {
   markPairDegraded: (pair: any, cause: string, detail?: string) => Promise<boolean> | boolean
@@ -146,6 +283,11 @@ export class TelegramMessageHandler {
      * 传结构化接口而不是类，是为了让 handler 不依赖服务实现（测试里给个 stub 就行）。
      */
     private readonly pairLifecycle?: PairDegradedMarker,
+    /**
+     * TG 侧失败回执出口（reply 原消息 + 按会话节流）。与相册共用同一个实例。
+     * 没注入时退回旧行为（回执发 QQ），绝不会又变成静默丢弃。
+     */
+    private readonly failureNotice?: ForwardFailureNotice,
   ) { }
 
   /** 已经喊过的「pair+种类+错误码」：50 条 CHANNEL_PRIVATE 只留一条告警和一条回执。 */
@@ -472,6 +614,24 @@ export class TelegramMessageHandler {
     return `❌ ${label}发送失败${names}${reasonText}${tail}`
   }
 
+  /**
+   * TG 侧回执的文案：`❌ 发送到 QQ 失败：图片（CHANNEL_PRIVATE）…`。
+   * 收件人在 TG，那句「发送失败」得先讲清**发到哪儿**失败了。
+   */
+  private buildTgFailureText(
+    kind: ForwardSendFailureKind,
+    reason: string | null,
+    detail: ForwardFailureDetail,
+    degraded: boolean,
+  ): string {
+    const label = FAILURE_LABELS[kind] ?? '消息'
+    const names = detail.names?.length ? `：${detail.names.join('、')}` : ''
+    const rawReason = reason ?? TelegramMessageHandler.failureText(detail.error)
+    const reasonText = rawReason ? `（${shortenFailureReason(rawReason)}）` : ''
+    const tail = degraded ? '，配对已标记降级，请重新绑定或恢复权限' : ''
+    return `❌ 发送到 QQ 失败：${label}${names}${reasonText}${tail}`
+  }
+
   /** 失败降级：至少回一条文本，绝不静默丢弃整条消息。`unified` 缺失时也能拼出消息。 */
   private async sendFailureHint(pair: any, unified: UnifiedMessage | undefined, text: string): Promise<void> {
     try {
@@ -500,10 +660,14 @@ export class TelegramMessageHandler {
   /**
    * 所有发送失败路径的唯一出口（文本 / 图片 / 视频 / 语音 / 文件 / 贴纸 / 合并转发）。
    *
-   * 1. 用户可见回执：往 QQ 那条会话回一句 `❌ …发送失败（原因）`；
+   * 1. 用户可见回执**按方向选出口**：
+   *    - `tg2qq`（默认，本类的主方向）→ 在 TG 里 reply 那句原消息。发起人在 TG，
+   *      把回执发进他没在看的 QQ 群等于没说；
+   *    - `qq2tg` → 保持现状，回执到 QQ 会话；
+   *    - TG 出口整个不可用（bot 被踢 / 没注入）→ 退回 QQ 回执，绝不回到静默丢弃。
    * 2. 不可重试码（CHANNEL_PRIVATE 等）→ `markPairDegraded` 落 flags；
    * 3. 告警去重：同一 pair + 同类内容 + 同一错误码只 warn 一次、也只回执一次，
-   *    可重试错误仍然逐条回执 —— 那一条确实没发出去。
+   *    可重试错误仍然逐条回执 —— 那一条确实没发出去（但受 5 分钟会话窗口约束）。
    *
    * 返回 true 表示这次失败已经给过用户/日志一个出口，调用方据此避免二次提示。
    */
@@ -511,6 +675,7 @@ export class TelegramMessageHandler {
     pair: any,
     kind: ForwardSendFailureKind,
     detail: ForwardFailureDetail = {},
+    direction: ForwardFailureDirection = 'tg2qq',
   ): Promise<boolean> {
     const cause = classifySendFailure(detail.error)
     const errorText = TelegramMessageHandler.failureText(detail.error)
@@ -548,8 +713,25 @@ export class TelegramMessageHandler {
     }
 
     // 不可重试的失败：每个 pair 只回执一次；可重试的失败逐条回执。
-    if (first || !cause)
-      await this.sendFailureHint(pair, detail.unified, this.buildFailureText(kind, describeSendFailure(detail.error), detail, degraded))
+    if (first || !cause) {
+      const reason = describeSendFailure(detail.error)
+
+      // 方向决定回执落在哪一侧：TG→QQ 失败要回到 TG（reply 原消息）。
+      if (direction === 'tg2qq' && this.failureNotice) {
+        const outcome = await this.failureNotice({
+          direction,
+          text: this.buildTgFailureText(kind, reason, detail, degraded),
+          chatId: pair?.tgChatId,
+          messageId: detail.tgId,
+          threadId: pair?.tgThreadId,
+        })
+        // sent / throttled 都算「用户侧已经给过出口」；只有出口整个不可用才退到 QQ。
+        if (outcome !== 'failed')
+          return true
+      }
+
+      await this.sendFailureHint(pair, detail.unified, this.buildFailureText(kind, reason, detail, degraded))
+    }
 
     return true
   }

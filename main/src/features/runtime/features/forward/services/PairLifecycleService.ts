@@ -617,29 +617,75 @@ export class PairLifecycleService {
   }
 
   /**
-   * NapCat `notice.group_decrease` 归一化后只带 (groupId, uin)，没有 sub_type。
-   * - uin 是别人：普通成员退群，忽略
-   * - uin 是自己：bot 被踢
+   * NapCat `notice.group_decrease` 归一化后带 (groupId, uin[, { subType, operatorId }])。
    * - uin 缺失/'0'：群解散这类系统事件，按群不可用处理
+   * - uin 是自己：bot 被踢 / 自己退群 → 配对失效
+   * - uin 是别人：普通成员退群，**与配对无关**，原样放过
+   *
+   * 旧写法 `if (left && left !== '0' && selfUin && left !== selfUin) return` 把「身份未知」
+   * 和「不是我」揉成一个条件：`selfUin` 拿不到时（启动早期 `qqClient.uin` 还没填、个人号
+   * 尚未 refresh）整条守卫短路失效 —— 任何一个陌生人退群都会被当成 `qq-bot-removed`，
+   * 把整个配对打进 `PAIR_INACTIVE_FLAG` 的**永久静音**（`ForwardFeature` 两向全停、
+   * 只留 debug，只能重绑恢复）。所以这里显式三分支：身份不明就什么都不做。
    */
-  private onQqGroupDecrease = (groupId: string, uin?: string): void => {
+  private onQqGroupDecrease = (
+    groupId: string,
+    uin?: string,
+    meta?: { subType?: string, operatorId?: string },
+  ): void => {
     try {
       const left = String(uin ?? '').trim()
       const selfUin = String((this.qqClient as any)?.uin ?? '').trim()
+      const subType = String(meta?.subType ?? '').trim().toLowerCase()
+      const operatorId = meta?.operatorId !== undefined ? String(meta.operatorId) : undefined
 
-      if (left && left !== '0' && selfUin && left !== selfUin)
+      // ① 「没有退群者」的系统事件（群解散）：与谁退群无关，按群不可用处理。
+      if (!left || left === '0') {
+        this.markQqChatUnavailableSoon(groupId, 'qq-group-dissolved')
         return
+      }
 
-      const cause: PairUnavailableCause = (!left || left === '0')
-        ? 'qq-group-dissolved'
-        : 'qq-bot-removed'
+      // ② 自己的 QQ 号还不知道 → **无法判断退群的到底是不是自己**，绝不能据空身份
+      //    判定「自己被踢」：一次误判就是整群永久静音，代价远大于放过这一条事件
+      //    （真被踢时发送侧还有 error-driven 的降级路径兜着）。
+      if (!selfUin) {
+        logger.warn(
+          {
+            groupId,
+            leftUin: left,
+            subType: subType || undefined,
+            operatorId,
+            cause: 'self-uin-unknown',
+          },
+          '[PairLifecycle] qqClient.uin 未知，无法判断退群者是否本 bot，忽略该 group.decrease（配对保持 active）',
+        )
+        return
+      }
 
-      void this.handleQqChatUnavailable(groupId, this.instance.id, cause)
-        .catch(error => logger.warn({ error, groupId }, '[PairLifecycle] group decrease cleanup failed'))
+      // ③ 别人退群：配对不受影响（旧代码里这条判断会被空 selfUin 短路掉）。
+      if (left !== selfUin) {
+        logger.debug(
+          { groupId, leftUin: left, selfUin, subType: subType || undefined, operatorId },
+          '[PairLifecycle] group member left, pair untouched',
+        )
+        return
+      }
+
+      // ④ 自己退群 / 被踢：sub_type（`kick_me` = 被踢）只写进日志，处置相同。
+      logger.warn(
+        { groupId, selfUin, subType: subType || undefined, operatorId, cause: 'qq-bot-removed' },
+        '[PairLifecycle] bot itself left the QQ group, marking the pair inactive',
+      )
+      this.markQqChatUnavailableSoon(groupId, 'qq-bot-removed')
     }
     catch (error) {
       logger.warn({ error }, '[PairLifecycle] failed to handle group decrease')
     }
+  }
+
+  private markQqChatUnavailableSoon(groupId: string, cause: PairUnavailableCause): void {
+    void this.handleQqChatUnavailable(groupId, this.instance.id, cause)
+      .catch(error => logger.warn({ error, groupId }, '[PairLifecycle] group decrease cleanup failed'))
   }
 
   private onQqFriendDecrease = (uin: string): void => {

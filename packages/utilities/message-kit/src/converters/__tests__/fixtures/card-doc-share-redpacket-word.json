@@ -1,0 +1,29 @@
+{
+  "self_id": 10001,
+  "user_id": 22334455,
+  "time": 1732881234,
+  "message_id": 900101,
+  "message_seq": 900101,
+  "real_id": 900101,
+  "message_type": "group",
+  "sender": {
+    "user_id": 22334455,
+    "nickname": "码酱",
+    "card": "小明"
+  },
+  "group_id": 887766554,
+  "group_name": "测试群",
+  "raw_message": "[CQ:xml,data=<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><msg serviceID=\"35\" templateID=\"1\" action=\"viewFile\" brief=\"[文件] 春节红包统计.xlsx\" url=\"https://docs.qq.com/sheet/ABC\" flag=\"0\" adverSign=\"0\" multiMsgFlag=\"0\"><item layout=\"1\"><title>春节红包统计</title></item><source name=\"腾讯文档\" icon=\"\" action=\"web\" appid=\"-1\" /></msg>]",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [
+    {
+      "type": "xml",
+      "data": {
+        "data": "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><msg serviceID=\"35\" templateID=\"1\" action=\"viewFile\" brief=\"[文件] 春节红包统计.xlsx\" url=\"https://docs.qq.com/sheet/ABC\" flag=\"0\" adverSign=\"0\" multiMsgFlag=\"0\"><item layout=\"1\"><title>春节红包统计</title></item><source name=\"腾讯文档\" icon=\"\" action=\"web\" appid=\"-1\" /></msg>"
+      }
+    }
+  ],
+  "message_format": "array",
+  "post_type": "message"
+}

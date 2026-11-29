@@ -520,3 +520,88 @@ describe('mediaSender / 相册里有图取不到时不许静默', () => {
     expect(chat.sendMessage).toHaveBeenCalledWith('[图片获取失败]', expect.any(Object))
   })
 })
+
+/**
+ * 位置消息的坐标系：QQ 给 GCJ-02，Telegram 按 WGS-84 解算。
+ * 发出去的是**纠偏后**的坐标，正文回链用**原始 GCJ**（高德吃 GCJ）。
+ */
+describe('mediaSender / 位置坐标系', () => {
+  const fileNormalizer = { normalizeInputFile: mock(), isGifMedia: mock(), ensureTelegramPhotoCompatible: mock(async i => i) }
+  const richHeaderBuilder = { applyRichHeader: mock(), buildReplyTo: mock() }
+
+  const TIANANMEN = { latitude: 39.908692, longitude: 116.397477 }
+
+  function distanceMeters(a: any, b: any): number {
+    const R = 6371008.8
+    const toRad = (deg: number) => (deg * Math.PI) / 180
+    const dLat = toRad(b.latitude - a.latitude)
+    const dLng = toRad(b.longitude - a.longitude)
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.sin(dLng / 2) ** 2
+    return 2 * R * Math.asin(Math.sqrt(h))
+  }
+
+  beforeEach(() => {
+    mock.clearAllMocks()
+  })
+
+  it('境内位置：发 TG 的经纬度是 WGS-84（偏移 300~600 米）', async () => {
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = { id: 1, client: { sendMedia: mock().mockResolvedValue({ id: 1 }) } }
+
+    await sender.sendLocationToTG(
+      chat as any,
+      { type: 'location', data: { ...TIANANMEN, title: '天安门', address: '东城区' } } as any,
+    )
+
+    const media = chat.client.sendMedia.mock.calls[0][1]
+    expect(media.type).toBe('venue')
+    expect(media.latitude).not.toBe(TIANANMEN.latitude)
+    const offset = distanceMeters(TIANANMEN, { latitude: media.latitude, longitude: media.longitude })
+    expect(offset).toBeGreaterThan(300)
+    expect(offset).toBeLessThan(600)
+  })
+
+  it('境内位置：正文补一行高德链接，坐标是**原始 GCJ**', async () => {
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = { id: 1, client: { sendMedia: mock().mockResolvedValue({ id: 1 }) } }
+
+    await sender.sendLocationToTG(
+      chat as any,
+      { type: 'location', data: { ...TIANANMEN, title: '天安门' } } as any,
+      undefined,
+      undefined,
+      '张三: 在这',
+    )
+
+    const caption = String(chat.client.sendMedia.mock.calls[0][2].caption)
+    const lines = caption.split('\n')
+    expect(lines[0]).toBe('张三: 在这')
+    expect(lines[1]).toContain('https://uri.amap.com/marker?position=116.397477,39.908692')
+    // 发出去的 venue 坐标与回链坐标必须不同（一个是 WGS、一个是 GCJ）
+    const media = chat.client.sendMedia.mock.calls[0][1]
+    expect(Number(media.latitude).toFixed(6)).not.toBe(TIANANMEN.latitude.toFixed(6))
+  })
+
+  it('没有正文的境内位置：回链自成一条 caption', async () => {
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = { id: 1, client: { sendMedia: mock().mockResolvedValue({ id: 1 }) } }
+
+    await sender.sendLocationToTG(chat as any, { type: 'location', data: { ...TIANANMEN } } as any)
+
+    const caption = String(chat.client.sendMedia.mock.calls[0][2].caption)
+    expect(caption).toStartWith('https://uri.amap.com/marker?position=116.397477,39.908692')
+  })
+
+  it('境外位置：坐标原样发、正文不追加回链', async () => {
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = { id: 1, client: { sendMedia: mock().mockResolvedValue({ id: 1 }) } }
+    const nyc = { latitude: 40.7128, longitude: -74.006 }
+
+    await sender.sendLocationToTG(chat as any, { type: 'location', data: { ...nyc } } as any, undefined, undefined, 'User: ')
+
+    const media = chat.client.sendMedia.mock.calls[0][1]
+    expect(media.latitude).toBe(nyc.latitude)
+    expect(media.longitude).toBe(nyc.longitude)
+    expect(String(chat.client.sendMedia.mock.calls[0][2].caption)).toBe('User: ')
+  })
+})

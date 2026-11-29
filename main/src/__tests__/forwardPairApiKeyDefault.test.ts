@@ -57,10 +57,11 @@ describe('gen_random_uuid() 列默认值', () => {
 
   it('journal 与 snapshot 与 0008 保持一致', async () => {
     const journal: { entries: { idx: number, tag: string }[] } = await Bun.file(new URL('meta/_journal.json', drizzleDir)).json()
-    const last = journal.entries.at(-1)
+    // 0008 不必是最后一条：后续迁移（如 0009 的补拉水位表）会接在它后面。
+    const entry = journal.entries.find(entry => entry.tag === '0008_forward_pair_api_key_default')
 
-    expect(last?.tag).toBe('0008_forward_pair_api_key_default')
-    expect(last?.idx).toBe(journal.entries.length - 1)
+    expect(entry).toBeDefined()
+    expect(entry?.idx).toBe(journal.entries.findIndex(item => item === entry))
     expect(journal.entries.map(entry => entry.idx)).toEqual(journal.entries.map((_, index) => index))
 
     const snapshot: any = await Bun.file(new URL('meta/0008_snapshot.json', drizzleDir)).json()
