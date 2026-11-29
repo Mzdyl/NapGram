@@ -226,6 +226,9 @@ mock.module('../services/MessageMapper.js', () => ({
 mock.module('../services/PersonalPairProvisioner.js', () => ({
   PersonalPairProvisioner: class {
     ensurePairForQQMessage = mock().mockResolvedValue(undefined)
+    // owner 通知上的「创建关联群」按钮：与 /addfriend 无参选择器同一条链路
+    ensurePairForQQTarget = mock().mockResolvedValue({ tgChatId: '-100999' })
+    consumeInviteLink = mock().mockReturnValue('https://t.me/+invite')
 
     constructor() {
       personalPairProvisionerMocks.instances.push(this)
@@ -296,11 +299,27 @@ function createInstance(overrides: Record<string, unknown> = {}) {
 }
 
 function createTgBot() {
+  const callbackHandlers: Function[] = []
   return {
     addNewMessageEventHandler: mock(),
     removeNewMessageEventHandler: mock(),
     addEditedMessageEventHandler: mock(),
     removeEditedMessageEventHandler: mock(),
+    // owner 通知（新好友 / 申请）走 sendText + inline keyboard
+    sendText: mock().mockResolvedValue({ id: 4321 }),
+    client: { editMessage: mock().mockResolvedValue(undefined) },
+    // mtcute dispatcher：CommandsFeature 之外的第二份 callback_query 监听（本特征自己摘）
+    dispatcher: (() => {
+      const dispatcher = {
+        onCallbackQuery: mock((handler: Function) => {
+          callbackHandlers.push(handler)
+          return handler
+        }),
+        removeUpdateHandler: mock(),
+      }
+      return dispatcher
+    })(),
+    _callbackHandlers: callbackHandlers,
     getChat: mock().mockResolvedValue({
       sendMessage: mock().mockResolvedValue({ id: 500 }),
       deleteMessages: mock().mockResolvedValue(undefined),
@@ -331,6 +350,9 @@ function createQqClient(overrides: Record<string, unknown> = {}) {
     getGroupMemberInfo: mock().mockResolvedValue({ card: 'Card', nickname: 'Nick' }),
     getGroupInfo: mock().mockResolvedValue({ name: 'TestGroup' }),
     getFriendInfo: mock().mockResolvedValue({ name: 'FriendName' }),
+    getStrangerInfo: mock().mockResolvedValue({ nickname: 'StrangerNick' }),
+    handleFriendRequest: mock().mockResolvedValue(undefined),
+    handleGroupRequest: mock().mockResolvedValue(undefined),
     setInputStatus: mock().mockResolvedValue(undefined),
     _handlers: handlers,
     ...overrides,
@@ -1358,34 +1380,42 @@ describe('forwardFeature', () => {
 
   /* ---- friend increase ---- */
   describe('handleFriendIncrease', () => {
-    it('notifies owner in personal mode', async () => {
+    it('notifies owner in personal mode with buttons instead of a command', async () => {
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('friend.increase', { id: '55555', name: 'NewFriend' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
-          expect.anything(),
-          'owner-tg-123',
-          expect.stringContaining('新 QQ 好友'),
-        )
+        expect(tgBot.sendText).toHaveBeenCalled()
       })
+
+      const [chatId, text, params] = tgBot.sendText.mock.calls.at(-1)!
+      expect(String(chatId)).toBe(String(Number('owner-tg-123')))
+      expect(text).toContain('新 QQ 好友')
+      expect(text).toContain('55555')
+      // 正文里不再要求用户手打命令
+      expect(text).not.toContain('/addfriend')
+      // 按钮与 /addgroup /addfriend 选择器同一套 inline keyboard
+      const labels = params.replyMarkup.buttons.map((row: any[]) => row[0].text)
+      expect(labels).toEqual(['创建关联群', '忽略'])
+      const data = new TextDecoder().decode(params.replyMarkup.buttons[0][0].data)
+      expect(data.startsWith('qqown:bind:')).toBe(true)
     })
 
     it('skips in non-personal mode', async () => {
       const inst = createInstance({ workMode: 'group' })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('friend.increase', { id: '55555' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+        expect(tgBot.sendText).not.toHaveBeenCalled()
       })
     })
 
     it('skips when no owner is set', async () => {
       const inst = createInstance({ workMode: 'personal', owner: undefined })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('friend.increase', { id: '55555' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+        expect(tgBot.sendText).not.toHaveBeenCalled()
       })
     })
   })
@@ -1394,32 +1424,35 @@ describe('forwardFeature', () => {
   describe('handleGroupIncrease', () => {
     it('notifies owner when bot itself joins a new group', async () => {
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('group.increase', '30003', { id: '88888' }) // self uin
       await waitFor(() => {
-        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
-          expect.anything(),
-          'owner-tg-123',
-          expect.stringContaining('新 QQ 群'),
-        )
+        expect(tgBot.sendText).toHaveBeenCalled()
       })
+
+      const [, text, params] = tgBot.sendText.mock.calls.at(-1)!
+      expect(text).toContain('新 QQ 群')
+      expect(text).toContain('30003')
+      expect(text).not.toContain('/addgroup')
+      const labels = params.replyMarkup.buttons.map((row: any[]) => row[0].text)
+      expect(labels).toEqual(['创建关联群', '忽略'])
     })
 
     it('skips when a non-self member joins', async () => {
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('group.increase', '30003', { id: '99999' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+        expect(tgBot.sendText).not.toHaveBeenCalled()
       })
     })
 
     it('skips in non-personal mode', async () => {
       const inst = createInstance({ workMode: 'group' })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('group.increase', '30003', { id: '88888' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+        expect(tgBot.sendText).not.toHaveBeenCalled()
       })
     })
   })
@@ -1998,16 +2031,28 @@ describe('forwardFeature', () => {
 
   /* ---- handleFriendIncrease error path ---- */
   describe('handleFriendIncrease errors', () => {
-    it('handles error when notifying owner fails', async () => {
+    it('warns when the owner notice cannot be sent', async () => {
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient } = buildFeature(inst)
-      MessageUtils.replyTG.mockRejectedValueOnce(new Error('TG down'))
+      const { qqClient, tgBot } = buildFeature(inst)
+      tgBot.sendText.mockRejectedValueOnce(new Error('TG down'))
       qqClient.emit('friend.increase', { id: '55555', name: 'NewFriend' })
       await waitFor(() => {
-        expect(loggerMocks.error).toHaveBeenCalledWith(
-          expect.stringContaining('Failed to notify friend increase'),
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
           expect.anything(),
+          expect.stringContaining('通知发送失败'),
         )
+      })
+    })
+
+    it('degrades to 未知好友 when the QQ friend lookup fails', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst, undefined, createQqClient({
+        getFriendInfo: mock().mockRejectedValue(new Error('napcat down')),
+      }))
+      qqClient.emit('friend.increase', { id: '55555' })
+      await waitFor(() => {
+        expect(tgBot.sendText).toHaveBeenCalled()
+        expect(tgBot.sendText.mock.calls.at(-1)![1]).toContain('未知好友')
       })
     })
   })
@@ -2017,10 +2062,10 @@ describe('forwardFeature', () => {
     it('skips when work mode is not configured', async () => {
       hasConfiguredWorkMode.mockReturnValue(false)
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('group.increase', '30003', { id: '88888' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+        expect(tgBot.sendText).not.toHaveBeenCalled()
       })
     })
 
@@ -2033,15 +2078,15 @@ describe('forwardFeature', () => {
       })
     })
 
-    it('handles error when notifying owner fails', async () => {
+    it('warns when the owner notice cannot be sent', async () => {
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient } = buildFeature(inst)
-      MessageUtils.replyTG.mockRejectedValueOnce(new Error('TG down'))
+      const { qqClient, tgBot } = buildFeature(inst)
+      tgBot.sendText.mockRejectedValueOnce(new Error('TG down'))
       qqClient.emit('group.increase', '30003', { id: '88888' })
       await waitFor(() => {
-        expect(loggerMocks.error).toHaveBeenCalledWith(
-          expect.stringContaining('Failed to notify group increase'),
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
           expect.anything(),
+          expect.stringContaining('通知发送失败'),
         )
       })
     })
@@ -2051,15 +2096,208 @@ describe('forwardFeature', () => {
         workMode: undefined,
         getPersonalModeDiagnostics: mock().mockReturnValue({ workMode: 'personal' }),
       })
-      const { qqClient } = buildFeature(inst)
+      const { qqClient, tgBot } = buildFeature(inst)
       qqClient.emit('group.increase', '30003', { id: '88888' })
       await waitFor(() => {
-        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
-          expect.anything(),
-          'owner-tg-123',
-          expect.stringContaining('新 QQ 群'),
-        )
+        expect(tgBot.sendText).toHaveBeenCalled()
+        expect(tgBot.sendText.mock.calls.at(-1)![1]).toContain('新 QQ 群')
       })
+    })
+  })
+
+  /* ---- 好友申请 / 入群邀请：按钮 + 审批 ---- */
+  describe('request notifications with buttons', () => {
+    function sentMarkup(tgBot: any) {
+      const call = tgBot.sendText.mock.calls.at(-1)!
+      return {
+        chatId: call[0],
+        text: call[1] as string,
+        buttons: (call[2].replyMarkup.buttons as any[][]).map(row => ({
+          text: row[0].text as string,
+          data: new TextDecoder().decode(row[0].data as Uint8Array),
+        })),
+      }
+    }
+
+    function callbackHandler(tgBot: any): Function {
+      return tgBot.dispatcher.onCallbackQuery.mock.calls[0][0]
+    }
+
+    function buildCallbackCtx(dataStr: string, userId = 'owner-tg-123') {
+      return {
+        dataStr,
+        chat: { id: -1001 },
+        messageId: 4321,
+        user: { id: userId },
+        answer: mock().mockResolvedValue(undefined),
+      } as any
+    }
+
+    it('sends a friend request notice with 同意 / 拒绝 buttons', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-1', userId: '66666', comment: '我是小王', nickname: '小王', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const sent = sentMarkup(tgBot)
+      expect(sent.text).toContain('收到好友申请')
+      expect(sent.text).toContain('昵称: 小王')
+      expect(sent.text).toContain('账号: 66666')
+      expect(sent.text).toContain('附言: 我是小王')
+      expect(sent.buttons.map(b => b.text)).toEqual(['同意', '拒绝'])
+      expect(sent.buttons[0].data.startsWith('qqown:approve:')).toBe(true)
+      expect(sent.buttons[1].data.startsWith('qqown:reject:')).toBe(true)
+      // flag 不进 callback data（长 flag 会撞 64 字节上限）
+      expect(sent.buttons[0].data).not.toContain('flag-1')
+    })
+
+    it('falls back to get_stranger_info for the nickname', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-2', userId: '77777', comment: '', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+      expect(qqClient.getStrangerInfo).toHaveBeenCalledWith('77777')
+      expect(sentMarkup(tgBot).text).toContain('昵称: StrangerNick')
+    })
+
+    it('approves a friend request when the owner clicks 同意', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-1', userId: '66666', comment: 'hi', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const approve = sentMarkup(tgBot).buttons[0]
+      const ctx = buildCallbackCtx(approve.data)
+      await callbackHandler(tgBot)(ctx)
+
+      expect(qqClient.handleFriendRequest).toHaveBeenCalledWith('flag-1', true)
+      expect(tgBot.client.editMessage).toHaveBeenCalledWith(expect.objectContaining({
+        message: 4321,
+        text: expect.stringContaining('✅ 已同意'),
+      }))
+      // 处理完键盘被清掉（避免重复点击）
+      expect(tgBot.client.editMessage.mock.calls.at(-1)![0].replyMarkup).toEqual({ type: 'inline', buttons: [] })
+    })
+
+    it('rejects a friend request when the owner clicks 拒绝', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-9', userId: '66666', comment: 'hi', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      await callbackHandler(tgBot)(buildCallbackCtx(sentMarkup(tgBot).buttons[1].data))
+
+      expect(qqClient.handleFriendRequest).toHaveBeenCalledWith('flag-9', false)
+      expect(tgBot.client.editMessage).toHaveBeenCalledWith(expect.objectContaining({
+        text: expect.stringContaining('❌ 已拒绝'),
+      }))
+    })
+
+    it('ignores a second click on the same button', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-1', userId: '66666', comment: '', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const data = sentMarkup(tgBot).buttons[0].data
+      const handler = callbackHandler(tgBot)
+      await handler(buildCallbackCtx(data))
+      const second = buildCallbackCtx(data)
+      await handler(second)
+
+      expect(qqClient.handleFriendRequest).toHaveBeenCalledTimes(1)
+      expect(second.answer).toHaveBeenCalledWith({ text: '已经处理过了' })
+    })
+
+    it('refuses clicks from anyone but the instance owner', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-1', userId: '66666', comment: '', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const ctx = buildCallbackCtx(sentMarkup(tgBot).buttons[0].data, 'someone-else')
+      await callbackHandler(tgBot)(ctx)
+
+      expect(qqClient.handleFriendRequest).not.toHaveBeenCalled()
+      expect(ctx.answer).toHaveBeenCalledWith({ text: '❌ 只有实例主人能操作', alert: true })
+    })
+
+    it('sends a group invite notice and approves it', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.group', {
+        flag: 'grp-1',
+        groupId: '30003',
+        userId: '66666',
+        subType: 'invite',
+        comment: '进群吧',
+        nickname: '小王',
+        timestamp: Date.now(),
+      })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const sent = sentMarkup(tgBot)
+      expect(sent.text).toContain('收到入群邀请')
+      expect(sent.text).toContain('群号: 30003')
+      expect(sent.buttons.map(b => b.text)).toEqual(['同意', '拒绝'])
+
+      await callbackHandler(tgBot)(buildCallbackCtx(sent.buttons[0].data))
+      expect(qqClient.handleGroupRequest).toHaveBeenCalledWith('grp-1', 'invite', true)
+      expect(tgBot.client.editMessage).toHaveBeenCalledWith(expect.objectContaining({
+        text: expect.stringContaining('✅ 已同意'),
+      }))
+    })
+
+    it('skips request notices outside personal mode', async () => {
+      const inst = createInstance({ workMode: 'group' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-1', userId: '66666', comment: '', timestamp: Date.now() })
+      qqClient.emit('request.group', { flag: 'grp-1', groupId: '30003', userId: '66666', subType: 'add', comment: '', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).not.toHaveBeenCalled())
+    })
+
+    it('creates the pair when the owner clicks 创建关联群 on a new friend', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('friend.increase', { id: '55555', name: 'NewFriend' })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const bind = sentMarkup(tgBot).buttons[0]
+      await callbackHandler(tgBot)(buildCallbackCtx(bind.data))
+
+      const provisioner = personalPairProvisionerMocks.instances.at(-1) as any
+      expect(provisioner.ensurePairForQQTarget).toHaveBeenCalledWith('55555', 'private', 'NewFriend')
+      expect(tgBot.client.editMessage).toHaveBeenCalledWith(expect.objectContaining({
+        text: expect.stringContaining('已创建关联群'),
+      }))
+    })
+
+    it('marks the notice as ignored and hides the keyboard', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('group.increase', '30003', { id: '88888' })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const ignore = sentMarkup(tgBot).buttons[1]
+      await callbackHandler(tgBot)(buildCallbackCtx(ignore.data))
+
+      expect(tgBot.client.editMessage).toHaveBeenCalledWith(expect.objectContaining({
+        text: expect.stringContaining('已忽略'),
+        replyMarkup: { type: 'inline', buttons: [] },
+      }))
+    })
+
+    it('leaves foreign callback data to other handlers', async () => {
+      const inst = createInstance({ workMode: 'personal' })
+      const { qqClient, tgBot } = buildFeature(inst)
+      qqClient.emit('request.friend', { flag: 'flag-1', userId: '66666', comment: '', timestamp: Date.now() })
+      await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+
+      const ctx = buildCallbackCtx('addgrp:g:1234:abcdef')
+      await callbackHandler(tgBot)(ctx)
+
+      expect(ctx.answer).not.toHaveBeenCalled()
+      expect(tgBot.client.editMessage).not.toHaveBeenCalled()
     })
   })
 

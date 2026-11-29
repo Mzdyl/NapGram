@@ -217,24 +217,51 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
       emit('poke', chatId, operatorId, targetId)
   })
 
+  /**
+   * NapCat 的加好友 / 加群申请走的是 `post_type: 'request'` + `request_type: 'friend'|'group'`
+   * （Naplink 的 EventRouter 把它路由成 `request.friend` / `request.group`）。
+   * 昵称 / 群名大多**不带**，所以只在真有的时候才补字段：
+   * 老监听器收到的对象形状不变（既有断言是整对象相等），而 QQEventBridge 读的
+   * `userName` 也能拿到真名字，不再一律 "Unknown"。
+   */
+  const pickRequestName = (data: any): string => {
+    const raw = data?.nickname ?? data?.card ?? data?.user_name ?? data?.remark
+    return typeof raw === 'string' ? raw.trim() : ''
+  }
+
   client.on('request.friend', (data: any) => {
-    emit('request.friend', {
+    const payload: any = {
       flag: data.flag,
       userId: String(data.user_id),
       comment: data.comment || '',
       timestamp: data.time * 1000,
-    })
+    }
+    const nickname = pickRequestName(data)
+    if (nickname) {
+      payload.nickname = nickname
+      payload.userName = nickname
+    }
+    emit('request.friend', payload)
   })
 
   client.on('request.group', (data: any) => {
-    emit('request.group', {
+    const payload: any = {
       flag: data.flag,
       groupId: String(data.group_id),
       userId: String(data.user_id),
       subType: data.sub_type,
       comment: data.comment || '',
       timestamp: data.time * 1000,
-    })
+    }
+    const nickname = pickRequestName(data)
+    if (nickname) {
+      payload.nickname = nickname
+      payload.userName = nickname
+    }
+    const groupName = typeof data?.group_name === 'string' ? data.group_name.trim() : ''
+    if (groupName)
+      payload.groupName = groupName
+    emit('request.group', payload)
   })
 
   client.on('notice.notify.gray_tip', (data: any) => {

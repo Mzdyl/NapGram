@@ -3,6 +3,7 @@ import type { MessageContent, MessageSegment, UnifiedMessage } from '@napgram/me
 import type { ForwardMap, ForwardPairRecord, Instance, IQQClient, Telegram } from '../../runtime-types.js'
 import type { CommandsFeature } from '../commands/CommandsFeature.js'
 import type { MediaFeatureSource } from './senders/mediaSource.js'
+import type { OwnerActionButtonSpec, OwnerActionCallbackPayload, OwnerActionSession, OwnerActionSubject } from './services/OwnerActionButtons.js'
 import flags from '../../../../domain/constants/flags.js'
 import { recordFailure } from '../../../../shared/utils/failureLog.js'
 import { ensureNonEmptyContent } from '../../../../shared/utils/emptyContentFallback.js'
@@ -27,6 +28,20 @@ import { TelegramSender, withFloodWaitRetry } from './senders/TelegramSender.js'
 import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
 import { GroupMetaSyncService } from './services/GroupMetaSyncService.js'
 import { ForwardMapper } from './services/MessageMapper.js'
+import {
+  FRIEND_REQUEST_ACTIONS,
+  formatFriendRequestNotice,
+  formatGroupRequestNotice,
+  formatNewFriendNotice,
+  formatNewGroupNotice,
+  GROUP_REQUEST_ACTIONS,
+  NEW_FRIEND_ACTIONS,
+  NEW_GROUP_ACTIONS,
+  ownerActionResultLine,
+  OwnerActionSessionStore,
+  parseOwnerActionCallbackData,
+  toOwnerActionKeyboard,
+} from './services/OwnerActionButtons.js'
 import { PersonalPairProvisioner } from './services/PersonalPairProvisioner.js'
 import { PersonalSyncService } from './services/PersonalSyncService.js'
 import { isPairInactive, PairLifecycleService } from './services/PairLifecycleService.js'
@@ -178,6 +193,18 @@ export class ForwardFeature {
   private readonly warnedTgSendFailures = new Set<string>()
   /** chatId → `getChat` 结果（10 分钟 TTL，LRU 上限 256）。 */
   private readonly tgChatCache = new Map<string, { chat: any, expiresAt: number }>()
+  /**
+   * owner 通知（新好友 / 新群 / 好友申请 / 入群邀请）的按钮 session：
+   * `nonce → 通知快照`。按钮回调只带 nonce，真实参数（`flag`、QQ 号、群号）留在
+   * 进程内，既不撞 64 字节 callback 上限，也不给伪造回调凭空审批的机会。
+   */
+  private readonly ownerActions = new OwnerActionSessionStore()
+  /** 正在处理的「nonce + 动作」（防连点）。 */
+  private readonly ownerActionsPending = new Set<string>()
+  /** 已完成的「nonce + 动作」（重复点击只回一句「已经处理过了」）。 */
+  private readonly ownerActionsDone = new Set<string>()
+  /** 本实例是否已挂上 callback_query 监听（用于 destroy 时精确摘掉自己那一份）。 */
+  private ownerActionCallbackAttached = false
   private telegramSendQueue: TelegramSendQueueState = {
     chain: Promise.resolve(),
     nextAvailableAt: 0,
@@ -758,12 +785,240 @@ export class ForwardFeature {
     this.qqClient.on('friend.decrease', this.handleFriendDecrease)
     this.qqClient.on('group.increase', this.handleGroupIncrease)
     this.qqClient.on('group.decrease', this.handleGroupDecrease)
+    // 「别人加我」/「邀请我入群」：NapCat 的 post_type=request（Naplink 路由成
+    // request.friend / request.group），以前完全没人听 —— owner 只能自己去 QQ 里看。
+    this.qqClient.on('request.friend', this.handleFriendRequest)
+    this.qqClient.on('request.group', this.handleGroupRequest)
     this.qqClient.on('input.status', this.handleInputStatus)
     // WS 断开期间的消息同样不会被回放（和进程停机同一类丢包），重连后按水位补一次。
     this.qqClient.on('connection:restored', this.handleQQConnectionRestored)
     this.tgBot.addNewMessageEventHandler(this.handleTgMessage)
     this.tgBot.addEditedMessageEventHandler?.(this.handleTgEditedMessage)
+    this.setupOwnerActionCallbackListener()
     logger.debug('[ForwardFeature] listeners attached')
+  }
+
+  /**
+   * 订阅 Telegram callback query（owner 通知上的按钮）。
+   *
+   * 为什么不走 CommandsFeature 那一份：那边的 dispatcher 监听是 `/addgroup` `/addfriend`
+   * 选择器专用的（按 `addgrp:` / `addfrn:` 前缀分流），本类不想去改它。mtcute 的
+   * dispatcher 允许同名 handler 并存（`addUpdateHandler` 往数组里 push），两个监听各自
+   * 按自己的前缀过滤，互不抢数据；destroy 时按函数引用精确摘掉自己那一份。
+   * 测试里的 tgBot 是裸 mock，没有 dispatcher → 跳过注册，可选能力不能炸启动。
+   */
+  private setupOwnerActionCallbackListener(): void {
+    const dispatcher = (this.tgBot as any)?.dispatcher
+    if (!dispatcher || typeof dispatcher.onCallbackQuery !== 'function') {
+      logger.debug('Telegram dispatcher unavailable: owner notice buttons disabled')
+      return
+    }
+
+    dispatcher.onCallbackQuery(this.handleOwnerActionCallbackQuery)
+    this.ownerActionCallbackAttached = true
+    logger.info('ForwardFeature listening Telegram callback queries for owner notices')
+  }
+
+  /** TG 按钮点击入口：只处理 `qqown:` 的回调数据，其余（含选择器）不插手 */
+  private handleOwnerActionCallbackQuery = async (ctx: any): Promise<void> => {
+    const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
+    const payload = parseOwnerActionCallbackData(dataStr)
+    if (!payload)
+      return
+
+    const answer = async (params?: { text?: string, alert?: boolean }) => {
+      try {
+        await ctx?.answer?.(params)
+      }
+      catch (error) {
+        logger.debug(error, 'answerCallbackQuery failed')
+      }
+    }
+
+    try {
+      await this.handleOwnerAction({
+        chatId: ctx?.chat?.id ?? ctx?.raw?.peer?.channelId ?? 0,
+        messageId: Number(ctx?.messageId) || 0,
+        userId: String(ctx?.user?.id ?? ''),
+        answer,
+      }, payload)
+    }
+    catch (error) {
+      logger.warn(error, `[Forward][owner] 通知按钮处理失败: ${payload.action}`)
+      await answer({ text: '❌ 处理失败，请查看日志', alert: true })
+    }
+  }
+
+  private async handleOwnerAction(
+    ctx: {
+      chatId: number | string | bigint
+      messageId: number
+      userId: string
+      answer: (params?: { text?: string, alert?: boolean }) => Promise<void>
+    },
+    payload: OwnerActionCallbackPayload,
+  ): Promise<void> {
+    // 权限：只有实例主人能点（这些按钮会真的建群 / 同意好友申请）
+    if (!this.isInstanceOwner(ctx.userId)) {
+      await ctx.answer({ text: '❌ 只有实例主人能操作', alert: true })
+      return
+    }
+
+    const session = this.ownerActions.get(payload.nonce)
+    if (!session) {
+      await ctx.answer({ text: '⌛ 这条通知已经过期', alert: true })
+      await this.editOwnerNotice(ctx.chatId, ctx.messageId, '⌛ 这条通知已经过期（超过 24 小时），请在 QQ 侧处理。')
+      return
+    }
+
+    const key = `${payload.nonce}:${payload.action}`
+    if (this.ownerActionsDone.has(key)) {
+      await ctx.answer({ text: '已经处理过了' })
+      return
+    }
+    if (this.ownerActionsPending.has(key)) {
+      await ctx.answer({ text: '正在处理，请稍候…' })
+      return
+    }
+
+    this.ownerActionsPending.add(key)
+    try {
+      const result = await this.runOwnerAction(payload.action, session)
+      if (result.ok)
+        this.ownerActionsDone.add(key)
+      // line 为空 = 这个动作不适用于这条通知（伪造 / 过期按钮），正文保持原样
+      if (result.line)
+        await this.editOwnerNotice(ctx.chatId, ctx.messageId, `${session.text}\n\n${result.line}`)
+      await ctx.answer({ text: result.toast })
+    }
+    finally {
+      this.ownerActionsPending.delete(key)
+    }
+  }
+
+  private async runOwnerAction(
+    action: OwnerActionCallbackPayload['action'],
+    session: OwnerActionSession,
+  ): Promise<{ ok: boolean, line: string, toast: string }> {
+    const subject = session.subject
+
+    if (action === 'bind') {
+      const provisioner = this.personalPairProvisioner
+      const chatType = subject.kind === 'friend' ? 'private' : 'group'
+      const qqId = subject.kind === 'friend' ? subject.qqUserId : subject.kind === 'group' ? subject.qqGroupId : ''
+      if (!qqId)
+        return { ok: false, line: '❌ 这条通知没有可绑定的 QQ 号', toast: '❌ 缺少 QQ 号' }
+
+      if (!provisioner)
+        return { ok: false, line: '❌ 转发表未初始化，无法创建绑定', toast: '❌ 转发表未初始化' }
+
+      const pair = await provisioner.ensurePairForQQTarget(qqId, chatType, subject.name)
+      if (!pair) {
+        return {
+          ok: false,
+          line: '❌ 创建 Telegram 关联群失败（检查 UserBot/Bot 是否在线、转发表是否就绪）。',
+          toast: '❌ 建群失败',
+        }
+      }
+
+      const inviteLink = provisioner.consumeInviteLink?.(chatType, qqId)
+      const extra = inviteLink ? `${pair.tgChatId}\n邀请链接: ${inviteLink}` : `${pair.tgChatId}`
+      return { ok: true, line: ownerActionResultLine('bind', extra), toast: '已创建关联群' }
+    }
+
+    if (action === 'ignore')
+      return { ok: true, line: ownerActionResultLine('ignore'), toast: '已忽略' }
+
+    const approve = action === 'approve'
+    if (subject.kind === 'friendRequest') {
+      const handler = this.qqClient.handleFriendRequest
+      if (typeof handler !== 'function')
+        return { ok: false, line: '❌ 当前 QQ 客户端不支持处理好友申请', toast: '❌ 客户端不支持' }
+
+      await handler.call(this.qqClient, subject.flag, approve)
+      return { ok: true, line: ownerActionResultLine(action), toast: approve ? '已同意' : '已拒绝' }
+    }
+
+    if (subject.kind === 'groupRequest') {
+      const handler = this.qqClient.handleGroupRequest
+      if (typeof handler !== 'function')
+        return { ok: false, line: '❌ 当前 QQ 客户端不支持处理入群申请', toast: '❌ 客户端不支持' }
+
+      await handler.call(this.qqClient, subject.flag, subject.subType, approve)
+      return { ok: true, line: ownerActionResultLine(action), toast: approve ? '已同意' : '已拒绝' }
+    }
+
+    // 新好友 / 新群通知上只有 建群 / 忽略，没有同意/拒绝
+    return { ok: false, line: '', toast: '该通知不支持这个动作' }
+  }
+
+  /** 给 owner 发一条带 inline keyboard 的通知，返回 messageId（编辑时要用） */
+  private async sendOwnerNotice(
+    chatId: string | number | bigint,
+    text: string,
+    actions: OwnerActionButtonSpec[],
+    nonce: string,
+  ): Promise<number | undefined> {
+    try {
+      const normalizedChatId = telegramSend.normalizeTelegramChatId(chatId)
+      const sent = await this.tgBot.sendText(normalizedChatId, text, {
+        replyMarkup: toOwnerActionKeyboard(actions, nonce),
+      })
+      return Number((sent as any)?.id) || undefined
+    }
+    catch (error) {
+      logger.warn(error, `[Forward][owner] 通知发送失败: ${chatId}`)
+      return undefined
+    }
+  }
+
+  /** 编辑通知正文（清空键盘，避免重复点击） */
+  private async editOwnerNotice(
+    chatId: string | number | bigint,
+    messageId: number,
+    text: string,
+  ): Promise<void> {
+    if (!messageId)
+      return
+    try {
+      const client: any = (this.tgBot as any)?.client
+      if (!client || typeof client.editMessage !== 'function')
+        return
+      await client.editMessage({
+        chatId,
+        message: messageId,
+        text,
+        replyMarkup: { type: 'inline', buttons: [] },
+      })
+    }
+    catch (error) {
+      logger.warn(error, `[Forward][owner] 编辑通知失败: ${messageId}`)
+    }
+  }
+
+  /**
+   * 通知 owner 一条「需要他做决定」的 QQ 事件。
+   * 非个人模式 / 没有 owner / 工作模式没配好 → 静默跳过（这些是实例级配置状态）。
+   */
+  private async notifyOwnerWithActions(params: {
+    subject: OwnerActionSubject
+    text: string
+    actions: OwnerActionButtonSpec[]
+    logLabel: string
+  }): Promise<void> {
+    if (!hasConfiguredWorkMode(this.instance) || !this.isPersonalMode())
+      return
+
+    const ownerId = this.instance.owner
+    if (!ownerId)
+      return
+
+    const session = this.ownerActions.create(params.subject, params.text)
+    const messageId = await this.sendOwnerNotice(ownerId, params.text, params.actions, session.nonce)
+    logger.info(
+      { subject: params.subject.kind, messageId, nonce: session.nonce },
+      `Notified owner: ${params.logLabel}`,
+    )
   }
 
   /**
@@ -825,6 +1080,21 @@ export class ForwardFeature {
   private isPersonalMode(): boolean {
     return (this.instance as any).workMode === 'personal'
       || (this.instance as any).getPersonalModeDiagnostics?.().workMode === 'personal'
+  }
+
+  /**
+   * 点按钮的人是不是**这个实例的 owner**。
+   *
+   * 只认 owner（申请审批 / 建群都是代 owner 的 QQ 说话，不放开给系统管理员）。
+   * owner 库里可能带命名空间（`tg:u:` 前缀），点击侧给的是裸 id，两边都归一化再比。
+   */
+  private isInstanceOwner(userId: string): boolean {
+    const owner = this.instance.owner
+    if (!owner)
+      return false
+    const strip = (value: string) => String(value ?? '').trim().replace(/^tg:(?:u:)?/i, '')
+    const candidate = strip(userId)
+    return !!candidate && candidate === strip(String(owner))
   }
 
   private getProcessedQQMessageKey(msg: UnifiedMessage): string {
@@ -1668,6 +1938,12 @@ export class ForwardFeature {
     }
   }
 
+  /**
+   * 新好友通知：正文只说事实，绑定点按钮（`创建关联群` / `忽略`）。
+   * 以前正文里写 `/addfriend <id>`，用户得手打命令；按钮走的就是同一份
+   * `PersonalPairProvisioner.ensurePairForQQTarget()`，和 `/addfriend` 无参选择器
+   * 点到的那条链路完全一致（也同样是「失效配对 → 重新建群并改绑」）。
+   */
   private handleFriendIncrease = async (friend: { id: string, name?: string }) => {
     try {
       if (!hasConfiguredWorkMode(this.instance))
@@ -1681,9 +1957,12 @@ export class ForwardFeature {
         return
 
       const friendName = friend.name || await this.qqClient.getFriendInfo(friend.id).then(f => f?.name).catch(() => '') || '未知好友'
-      const text = `👤 【个人模式】发现新 QQ 好友：\nQQ: ${friend.id}\n昵称: ${friendName}\n\n点击一键建群并绑定：\n/addfriend ${friend.id}`
-      await MessageUtils.replyTG(this.tgBot, ownerId, text)
-      logger.info({ friendId: friend.id, friendName }, 'Notified owner of new QQ friend')
+      await this.notifyOwnerWithActions({
+        subject: { kind: 'friend', qqUserId: String(friend.id), name: friendName },
+        text: formatNewFriendNotice({ qqUserId: String(friend.id), name: friendName }),
+        actions: NEW_FRIEND_ACTIONS,
+        logLabel: `new QQ friend ${friend.id}`,
+      })
     }
     catch (error) {
       logger.error('Failed to notify friend increase:', error)
@@ -1710,12 +1989,109 @@ export class ForwardFeature {
 
       const groupInfo = await this.qqClient.getGroupInfo(groupId).catch(() => null)
       const groupName = groupInfo?.name || '未知群聊'
-      const text = `👥 【个人模式】发现新 QQ 群：\n群号: ${groupId}\n群名: ${groupName}\n\n点击一键建群并绑定：\n/addgroup ${groupId}`
-      await MessageUtils.replyTG(this.tgBot, ownerId, text)
-      logger.info({ groupId, groupName }, 'Notified owner of robot joining new QQ group')
+      await this.notifyOwnerWithActions({
+        subject: { kind: 'group', qqGroupId: String(groupId), name: groupName },
+        text: formatNewGroupNotice({ qqGroupId: String(groupId), name: groupName }),
+        actions: NEW_GROUP_ACTIONS,
+        logLabel: `new QQ group ${groupId}`,
+      })
     }
     catch (error) {
       logger.error('Failed to notify group increase:', error)
+    }
+  }
+
+  /**
+   * 「别人加我」的好友申请（NapCat `request_type: 'friend'`）。
+   *
+   * 以前全仓没人听这个事件：申请只会躺在 QQ 里，owner 在 TG 侧完全看不到。
+   * 现在发一条带 `[同意] [拒绝]` 的通知，点完调 `set_friend_add_request`。
+   */
+  private handleFriendRequest = async (request: { flag?: string, userId?: string, comment?: string, nickname?: string, userName?: string }) => {
+    try {
+      if (!hasConfiguredWorkMode(this.instance) || !this.isPersonalMode())
+        return
+
+      const userId = String(request?.userId ?? '').trim()
+      const flag = String(request?.flag ?? '').trim()
+      if (!userId || !flag)
+        return
+
+      const name = String(request?.nickname ?? request?.userName ?? '').trim()
+        || await this.qqClient.getStrangerInfo?.(userId).then((info: any) => String(info?.nickname ?? info?.nick ?? '')).catch(() => '')
+        || ''
+      const comment = String(request?.comment ?? '')
+
+      await this.notifyOwnerWithActions({
+        subject: { kind: 'friendRequest', qqUserId: userId, name: name || undefined, flag, comment },
+        text: formatFriendRequestNotice({ qqUserId: userId, name, comment }),
+        actions: FRIEND_REQUEST_ACTIONS,
+        logLabel: `friend request from ${userId}`,
+      })
+    }
+    catch (error) {
+      logger.error('Failed to notify friend request:', error)
+    }
+  }
+
+  /**
+   * 入群邀请 / 加群申请（NapCat `request_type: 'group'`）。
+   * `subType === 'invite'` 是「别人邀请我进群」，`add` 是「我申请进群后的回执」，
+   * 两者都用 `set_group_add_request` 处理，只是文案不同。
+   */
+  private handleGroupRequest = async (request: {
+    flag?: string
+    groupId?: string
+    userId?: string
+    subType?: 'add' | 'invite'
+    comment?: string
+    nickname?: string
+    userName?: string
+    groupName?: string
+  }) => {
+    try {
+      if (!hasConfiguredWorkMode(this.instance) || !this.isPersonalMode())
+        return
+
+      const flag = String(request?.flag ?? '').trim()
+      const groupId = String(request?.groupId ?? '').trim()
+      const userId = String(request?.userId ?? '').trim()
+      if (!flag || !groupId)
+        return
+
+      const subType: 'add' | 'invite' = request?.subType === 'invite' ? 'invite' : 'add'
+      const name = String(request?.nickname ?? request?.userName ?? '').trim()
+        || (userId ? await this.qqClient.getStrangerInfo?.(userId).then((info: any) => String(info?.nickname ?? info?.nick ?? '')).catch(() => '') : '')
+        || ''
+      const groupName = String(request?.groupName ?? '').trim()
+        || (await this.qqClient.getGroupInfo(groupId).catch(() => null))?.name
+        || ''
+
+      await this.notifyOwnerWithActions({
+        subject: {
+          kind: 'groupRequest',
+          qqGroupId: groupId,
+          qqUserId: userId,
+          name: name || undefined,
+          groupName: groupName || undefined,
+          flag,
+          subType,
+          comment: String(request?.comment ?? ''),
+        },
+        text: formatGroupRequestNotice({
+          qqGroupId: groupId,
+          qqUserId: userId,
+          name,
+          groupName,
+          comment: String(request?.comment ?? ''),
+          subType,
+        }),
+        actions: GROUP_REQUEST_ACTIONS,
+        logLabel: `group request (${subType}) for ${groupId}`,
+      })
+    }
+    catch (error) {
+      logger.error('Failed to notify group request:', error)
     }
   }
 
@@ -2100,8 +2476,20 @@ export class ForwardFeature {
     this.qqClient.off('friend.decrease', this.handleFriendDecrease)
     this.qqClient.off('group.increase', this.handleGroupIncrease)
     this.qqClient.off('group.decrease', this.handleGroupDecrease)
+    this.qqClient.off('request.friend', this.handleFriendRequest)
+    this.qqClient.off('request.group', this.handleGroupRequest)
     this.qqClient.off('input.status', this.handleInputStatus)
     this.qqClient.off('connection:restored', this.handleQQConnectionRestored)
+    if (this.ownerActionCallbackAttached) {
+      const dispatcher = (this.tgBot as any)?.dispatcher
+      try {
+        dispatcher?.removeUpdateHandler?.(this.handleOwnerActionCallbackQuery)
+      }
+      catch (error) {
+        logger.debug(error, 'Failed to detach callback_query handler')
+      }
+      this.ownerActionCallbackAttached = false
+    }
     this.tgBot.removeNewMessageEventHandler(this.handleTgMessage)
     this.tgBot.removeEditedMessageEventHandler?.(this.handleTgEditedMessage)
     logger.info('ForwardFeature destroyed')

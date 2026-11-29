@@ -15,6 +15,12 @@ export interface FriendRequestEvent {
   userId: string
   comment: string
   timestamp: number
+  /**
+   * 申请人昵称（NapCat 的 friend_request 大多不带，拿到才有）。
+   * `userName` 是 QQEventBridge 读的那一列，两者同值。
+   */
+  nickname?: string
+  userName?: string
 }
 
 /** `group.increase` / `group.decrease` 归一化后补的 OneBot 原始字段。 */
@@ -61,6 +67,11 @@ export interface GroupRequestEvent {
   subType: 'add' | 'invite'
   comment: string
   timestamp: number
+  /** 申请人昵称（NapCat 多半不带，拿到才有）；`userName` 供 QQEventBridge 读 */
+  nickname?: string
+  userName?: string
+  /** 群名（NapCat 多半不带，拿到才有） */
+  groupName?: string
 }
 
 export interface IQQClient extends EventEmitter {
