@@ -3,7 +3,7 @@ import { db } from '@napgram/db-kit'
 import { env } from '@napgram/env-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { forwardColorEmoji } from '../../utils/emoji.js'
-import { TelegramSender, withFloodWaitRetry } from '../TelegramSender.js'
+import { HEADER_CARD_BODY, TelegramSender, withFloodWaitRetry } from '../TelegramSender.js'
 
 mock.module('@napgram/db-kit', () => ({
   db: {
@@ -512,8 +512,8 @@ describe('telegramSender', () => {
     await sender.sendToTelegram(mockChat, msg, pair, undefined, '10') // nickname '10' enables rich header if env present
 
     expect(buildUrlSpy).toHaveBeenCalled()
-    // 卡片用「昵称 + 富头 URL」这一套（和纯文本消息完全同一条路径）
-    expect(applyHeaderSpy).toHaveBeenCalledWith(expect.stringContaining('QQUser'), 'http://header.url')
+    // 卡片那条的正文只有零宽空格（身份在卡片里，正文不再写一遍昵称）
+    expect(applyHeaderSpy).toHaveBeenCalledWith(HEADER_CARD_BODY, 'http://header.url')
 
     // 两条结构：卡片单独一条（身份），语音一条（caption 里不再有 `🔴昵称:`）
     expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
@@ -1118,8 +1118,8 @@ describe('telegramSender', () => {
 
     await sender.sendToTelegram(mockChat, msg, { apiKey: 'key', flags: 0 }, undefined, '10')
 
-    // 卡片一条（身份）+ 文档一条（caption 空）：昵称不再重复进 caption
-    expect(applySpy).toHaveBeenCalledWith(expect.stringContaining('QQUser'), 'http://header.url')
+    // 卡片一条（正文只有零宽空格）+ 文档一条（caption 空）：昵称不再重复进正文/caption
+    expect(applySpy).toHaveBeenCalledWith(HEADER_CARD_BODY, 'http://header.url')
     expect(mockChat.sendMessage).toHaveBeenCalledTimes(1)
     expect(mockChat.client.sendMedia).toHaveBeenCalledWith(100, expect.objectContaining({ type: 'document' }), expect.any(Object))
     expect(mockChat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
@@ -1367,10 +1367,11 @@ describe('telegramSender', () => {
 
       await sender.sendToTelegram(mockChat, msg, pair, undefined, '10')
 
-      // 两条：先卡片（网页预览承担身份），再媒体（caption 里没有昵称头）
+      // 两条：先卡片（网页预览承担身份，正文只有零宽空格），再媒体（caption 里没有昵称头）
       expect(order).toEqual(['text', 'media'])
       const [cardText, cardParams] = mockChat.sendMessage.mock.calls[0]
-      expect(String(cardText)).toBe(`${forwardColorEmoji('q1')}QQUser:`)
+      expect(String(cardText)).toBe(HEADER_CARD_BODY)
+      expect(String(cardText)).not.toContain(`${forwardColorEmoji('q1')}QQUser:`)
       expect(cardParams.media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small', required: false }))
       const params = mockChat.client.sendMedia.mock.calls[0][2]
       expect(params.caption).toBeUndefined()
@@ -1568,9 +1569,10 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
     } as any, groupPair, undefined, mode)
 
     expect(bubbles()).toBe(2)
-    // 先卡片：网页预览承担身份
+    // 先卡片：网页预览承担身份，正文是零宽空格（不再有 `🔴昵称:` 那行重复）
     expect(chat.sendMessage).toHaveBeenCalledTimes(1)
-    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(`${forwardColorEmoji('q1')}QQUser:`)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(HEADER_CARD_BODY)
+    expect(String(chat.sendMessage.mock.calls[0][0])).not.toContain(`${forwardColorEmoji('q1')}QQUser:`)
     expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
     // 后媒体：caption 里不再有 `🔴昵称:`
     expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
@@ -1675,10 +1677,10 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
       content: [{ type: 'forward', data: { id: 'f1', messages: ['m1'] } }],
     } as any, groupPair, undefined, mode)
 
-    // 身份在卡片那条上，简报只放「转发的消息记录 …」
+    // 身份在卡片那条上（正文＝零宽空格），简报只放「转发的消息记录 …」
     expect(bubbles()).toBe(2)
     expect(chat.sendMessage).toHaveBeenCalledTimes(2)
-    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(`${forwardColorEmoji('q1')}QQUser:`)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(HEADER_CARD_BODY)
     expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
     const brief = String(chat.sendMessage.mock.calls[1][0])
     expect(brief).toContain('转发的消息记录')
@@ -1790,8 +1792,9 @@ describe('telegramSender / 带媒体消息恢复「卡片 + 媒体」两条', ()
     expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
 
     const [cardText, cardParams] = chat.sendMessage.mock.calls[0]
-    // 卡片那条就是「昵称 + 富头 URL」，和纯文本消息同一套参数
-    expect(String(cardText)).toBe(label())
+    // 卡片那条的正文是零宽空格：预览卡在上，下面不再跟一行 `🔴昵称:`
+    expect(String(cardText)).toBe(HEADER_CARD_BODY)
+    expect(String(cardText)).not.toContain(label())
     expect(cardParams.media).toEqual({
       type: 'webpage',
       url: expect.stringContaining('/richHeader/'),
@@ -1957,8 +1960,9 @@ describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字�
         return
       }
 
-      // 其余形态：第一条必须是卡片，身份只在那里出现
-      expect(cardText()).toBe(label())
+      // 其余形态：第一条必须是卡片（正文＝零宽空格），身份只在那里出现
+      expect(cardText()).toBe(HEADER_CARD_BODY)
+      expect(cardText()).not.toContain(label())
       expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
       for (const text of nonCardTexts()) {
         expect(text).not.toContain(forwardColorEmoji('q1'))
@@ -1985,7 +1989,7 @@ describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字�
     } as any, groupPair, undefined, mode)
 
     expect(bubbles()).toBe(2)
-    expect(cardText()).toBe(label())
+    expect(cardText()).toBe(HEADER_CARD_BODY)
     expect(mediaCaption()).toBe('')
     expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
   })
@@ -1997,7 +2001,7 @@ describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字�
     } as any, groupPair, undefined, mode)
 
     expect(bubbles()).toBe(2)
-    expect(cardText()).toBe(label())
+    expect(cardText()).toBe(HEADER_CARD_BODY)
     expect(chat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'dice' }))
   })
 
@@ -2012,6 +2016,108 @@ describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字�
   })
 
   it('纯文本卡片发失败 → 正文退回「文字头 + 正文」再发一次，一个字都不丢', async () => {
+    chat.sendMessage
+      .mockRejectedValueOnce(new Error('card boom'))
+      .mockResolvedValueOnce({ id: 9 })
+
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: 'hello' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(chat.sendMessage).toHaveBeenCalledTimes(2)
+    expect(String(chat.sendMessage.mock.calls[1][0])).toBe(`${label()}\nhello`)
+  })
+})
+
+/**
+ * 用户截图里的那个重复：卡片（网页预览）在上面，卡片那条消息的**正文**又把 `🔴昵称:`
+ * 写了一遍，于是预览卡下面多出一行一模一样的昵称。
+ *
+ * 修法只有一个口子 —— `sendHeaderCard()` 的正文改成零宽空格（`HEADER_CARD_BODY`）：
+ *   - 带媒体：卡片那条的正文 = 零宽空格（不是 `🔴昵称:`），媒体 caption 无昵称前缀；
+ *   - 纯文本：正文就是用户内容（卡片挂在正文上，**不许**换成零宽空格）；
+ *   - 卡片失败：昵称照旧退回 caption / 正文 / 简报（降级语义不变）。
+ */
+describe('telegramSender / 卡片那条的正文是零宽空格（不是昵称）', () => {
+  const pngBytes = Uint8Array.from(atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  ), char => char.charCodeAt(0))
+
+  const instance = { id: 1, flags: 0, tgBot: { downloadMedia: mock() } } as any
+  const groupPair = { id: 1, flags: 0, qqChatType: 'group' } as any
+  const mode = '10'
+  const label = () => `${forwardColorEmoji('q1')}QQUser:`
+
+  let chat: any
+  let sender: TelegramSender
+
+  const cardText = () => String(chat.sendMessage.mock.calls[0]?.[0] ?? '')
+  const mediaCaption = () => String(chat.client.sendMedia.mock.calls[0][2].caption ?? '')
+
+  beforeEach(() => {
+    chat = {
+      id: 100,
+      sendMessage: mock().mockResolvedValue({ id: 1 }),
+      client: {
+        sendMedia: mock().mockResolvedValue({ id: 2 }),
+        sendMediaGroup: mock().mockResolvedValue([{ id: 3 }]),
+      },
+    }
+    sender = new TelegramSender(instance)
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue(pngBytes)
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: pngBytes, fileName: 'a.png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+    spyOn((sender as any).fileNormalizer, 'ensureTelegramPhotoCompatible').mockImplementation(async (input: any) => input)
+    spyOn((sender as any).audioConverter, 'prepareVoiceMedia').mockResolvedValue({ type: 'voice', file: bytesFromUtf8('v') })
+  })
+
+  it('① 带媒体：卡片正文＝零宽空格，媒体 caption 没有昵称前缀', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: pngBytes } }],
+    } as any, groupPair, undefined, mode)
+
+    // 预览卡的载体：正文只有一个不可见字符，昵称一个字都不在正文里
+    expect(cardText()).toBe('\u200B')
+    expect(cardText()).not.toContain(label())
+    expect(cardText()).not.toContain('QQUser')
+    // 卡片仍然挂在网页预览上（正文非空才挂得上）
+    expect(chat.sendMessage.mock.calls[0][1].media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+    // 媒体那条：caption 里不再有昵称
+    expect(mediaCaption()).toBe('')
+    expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
+  })
+
+  it('② 纯文本：正文仍是用户自己的内容（不换成零宽空格）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'text', data: { text: '看这张图' } }],
+    } as any, groupPair, undefined, mode)
+
+    expect(chat.sendMessage).toHaveBeenCalledTimes(1)
+    expect(cardText()).toBe('看这张图')
+    expect(cardText()).not.toContain(label())
+    expect(chat.sendMessage.mock.calls[0][1].media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
+    expect(chat.client.sendMedia).not.toHaveBeenCalled()
+  })
+
+  it('③ 卡片发送失败：昵称回到 caption（媒体照发）', async () => {
+    chat.sendMessage.mockRejectedValueOnce(new Error('card boom'))
+
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'text', data: { text: '正文' } },
+        { type: 'image', data: { file: pngBytes } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
+    expect(mediaCaption()).toBe(`${label()}\n正文`)
+  })
+
+  it('③ 卡片发送失败：纯文本回到「文字头 + 正文」，内容一个字不丢', async () => {
     chat.sendMessage
       .mockRejectedValueOnce(new Error('card boom'))
       .mockResolvedValueOnce({ id: 9 })
@@ -2093,9 +2199,10 @@ describe('telegramSender / FLOOD_WAIT 只重放失败的那一次调用（卡片
 
     await send([{ type: 'image', data: { file: pngBytes } }])
 
-    // 卡片：只发一次（以前重跑整条消息会变成 2 张）
+    // 卡片：只发一次（以前重跑整条消息会变成 2 张），正文是零宽空格不是昵称
     expect(chat.sendMessage).toHaveBeenCalledTimes(1)
-    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(label())
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(HEADER_CARD_BODY)
+    expect(String(chat.sendMessage.mock.calls[0][0])).not.toContain(label())
     // 媒体：失败 1 次 + 重试 1 次
     expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
     // 重试的是同一个形态（photo），不是降级成 document
@@ -2150,7 +2257,7 @@ describe('telegramSender / FLOOD_WAIT 只重放失败的那一次调用（卡片
     expect(chat.client.sendMediaGroup).not.toHaveBeenCalled()
     // 卡片 + 溢出文本（失败）+ 溢出文本（重试）
     expect(chat.sendMessage).toHaveBeenCalledTimes(3)
-    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(label())
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(HEADER_CARD_BODY)
     expect(String(chat.sendMessage.mock.calls[2][0])).toBe(String(chat.sendMessage.mock.calls[1][0]))
   })
 

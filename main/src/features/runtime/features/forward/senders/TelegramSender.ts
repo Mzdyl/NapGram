@@ -33,6 +33,17 @@ const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳',
 const TG_CAPTION_MAX_LENGTH = 1024
 
 /**
+ * 昵称卡片那条消息的**正文**：零宽空格（U+200B）。
+ *
+ * 为什么不是昵称：卡片本身就是身份（小字站点名 + 大字昵称 + 方头像），再把 `🔴昵称:`
+ * 当正文写一遍，Telegram 会渲染成「预览卡在上、`🔴昵称:` 在下」——用户截图里的重复。
+ * 为什么不是空串：`TelegramChat.sendMessage` 走 sendMedia 时正文就是 caption，
+ * 而 TG 不会给「没有正文」的消息挂网页预览，空串会直接退成 sendText（预览没了），
+ * 所以留一个不可见字符当唯一载体。纯文本消息不经过这里，正文仍是用户自己的内容。
+ */
+export const HEADER_CARD_BODY = '\u200B'
+
+/**
  * 合并转发的取内容预算。超过就不等了：正文保持空，渲染成 `[转发消息]`，
  * 别让一条拉不动的转发把后续消息全堵住（NapCat 侧的真超时由 adapter 兜）。
  */
@@ -367,6 +378,10 @@ export class TelegramSender {
      * 都不会再补一张。成功时置 `headerCardDelivered` —— 这个标记是「昵称还能不能出现在
      * caption / 正文里」的唯一真相，不依赖某个分支记得清变量。
      * 失败隔离：卡片发不出去只 warn，昵称退回文字头，媒体照发（绝不让身份信息一起消失）。
+     *
+     * 正文：只放 `HEADER_CARD_BODY`（零宽空格），**不是**昵称。
+     * 以前这里把 `🔴昵称:` 当正文发，卡片（网页预览）在上、这行正文在下 → 卡片下面多一条
+     * 一模一样的昵称，就是用户截图那个重复。身份已经在卡片里，正文只需要一个不可见载体。
      */
     const sendHeaderCard = async (): Promise<void> => {
       const card = richHeaderUrl
@@ -376,11 +391,12 @@ export class TelegramSender {
       headerCardTried = true
       richHeaderUrl = undefined
       try {
-        await sendPlainText(label, card)
+        await sendPlainText(HEADER_CARD_BODY, card)
         headerCardDelivered = true
         pendingLabel = ''
       }
       catch (e) {
+        // 卡片没落地 → `pendingLabel` 原样留着，昵称退回文字头（caption / 正文 / 简报）
         this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回文字头（caption / 正文），媒体继续发送')
       }
     }
