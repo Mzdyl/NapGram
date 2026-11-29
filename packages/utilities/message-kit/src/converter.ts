@@ -100,6 +100,48 @@ function detectStickerContainer(
   }
 }
 
+/**
+ * 贴纸缓存键：`tg-sticker-<稳定 file id>`。同一个 file_id 的第二次发送直接命中缓存，
+ * 下载与转换都不用再做（Q2TG 就是拿 `document.id` 当键的）。
+ *
+ * 拿不到稳定 id（或取 id 抛错）时返回 undefined —— 调用方退回「一次性键」，行为与改动前一致：
+ * 宁可不缓存，也不能让取键把整条贴纸送进降级链。
+ */
+function stickerCacheKeyOf(media: unknown): string | undefined {
+  if (!media || typeof media !== 'object')
+    return undefined
+  try {
+    const raw = media as Record<string, unknown>
+    const id = raw.fileId ?? raw.uniqueFileId ?? raw.fileUniqueId ?? raw.id
+    const text = id === undefined || id === null ? '' : String(id)
+    const safe = text.replace(/[\\/?#%\s]/g, '_').slice(0, 120)
+    return safe ? `tg-sticker-${safe}` : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
+/**
+ * 只查不转：`CACHE_DIR/<key>.{gif,png}` 存在就返回路径。
+ *
+ * 键规则与 `@napgram/media-kit` 的 `convert.*` 完全一致（那边就是往 `CACHE_DIR/<key><ext>` 写），
+ * 所以这里能直接看出来「这张贴纸已经转换过」。只查缓存、从不触发转换，也不抛错。
+ */
+async function findCachedSticker(stickerKey: string): Promise<string | undefined> {
+  for (const ext of ['gif', 'png'] as const) {
+    const candidate = joinPath(env.CACHE_DIR, `${stickerKey}.${ext}`)
+    try {
+      if (await runtimeFileIO.exists(candidate))
+        return candidate
+    }
+    catch {
+      // 缓存永远不是失败点：读不了就当没有
+    }
+  }
+  return undefined
+}
+
 /** 只抽 `toNapCat` 用到的那一点能力，任何 TG 客户端（含 main 的 Telegram 类）都结构化匹配。 */
 export interface TelegramMediaDownloader {
   downloadMedia?: (media: unknown) => Promise<Uint8Array | null>
@@ -585,8 +627,14 @@ export class MessageConverter {
           {
             let file = content.data.url || content.data.file
 
+            // 贴纸缓存命中检查放在**下载之前**：命中就只剩一次 QQ 上传，
+            // TG 下载和 ffmpeg/sharp 都不需要再跑（同一 file_id 连发两次的场景）。
+            const stickerKey = content.data.isSticker ? stickerCacheKeyOf(content.data.file) : undefined
+            const stickerHit = stickerKey ? await findCachedSticker(stickerKey) : undefined
+            const stickerHitExt = stickerHit ? (stickerHit.endsWith('.gif') ? '.gif' : '.png') : undefined
+
             // Handle sticker: if file is mtcute Media object, download it first
-            if (content.data.isSticker && file && typeof file === 'object' && !(file instanceof Uint8Array) && 'type' in file) {
+            if (!stickerHit && content.data.isSticker && file && typeof file === 'object' && !(file instanceof Uint8Array) && 'type' in file) {
               // 下载器优先级：调用方 ctx > ctx.instance > setInstance() 的全局单例。
               // 全局单例是跨实例共享的（最后初始化的实例赢），拿错客户端下载会得到
               // FILE_REFERENCE_EXPIRED —— file reference 绑定的是收到消息的那个 TG 账号。
@@ -644,6 +692,10 @@ export class MessageConverter {
               }
             }
 
+            // 缓存命中：直接读产物字节，跳过下载与转换（仍按贴纸段发给 QQ）。
+            if (stickerHit)
+              file = await runtimeFileIO.readBytes(stickerHit)
+
             if (file instanceof Uint8Array) {
               let targetUint8Array = file
               let targetExt = '.jpg'
@@ -671,11 +723,21 @@ export class MessageConverter {
                     bufferSize: file.length,
                   })
 
-                  if (container.isTgs) {
+                  if (stickerHitExt) {
+                    // 命中缓存：产物已经是发给 QQ 的最终格式，只补一次日志
+                    targetUint8Array = file
+                    targetExt = stickerHitExt
+                    logger.debug('Sticker cache hit, reuse converted artifact', {
+                      stickerKey,
+                      ext: stickerHitExt,
+                      bufferSize: file.length,
+                    })
+                  }
+                  else if (container.isTgs) {
                     logger.info('Detected TGS sticker, converting to GIF...')
                     const tempDir = joinPath(env.DATA_DIR, 'temp')
                     await runtimeFileIO.mkdir(tempDir, { recursive: true })
-                    const tgsKey = `tgs-sticker-${Date.now()}-${Math.random().toString(16).slice(2)}`
+                    const tgsKey = stickerKey ?? `tgs-sticker-${Date.now()}-${Math.random().toString(16).slice(2)}`
 
                     try {
                       const gifPath = await convert.tgs2gif(tgsKey, () => Promise.resolve(file))
@@ -693,7 +755,7 @@ export class MessageConverter {
                     // 图片段发（sub_type 仍取表情值 7）。第三个参数 webm=true 让 ffmpeg 用
                     // libvpx-vp9 解容器里那条 vp8/vp9 流。
                     logger.info(`Detected video sticker (${container.isWebm ? 'webm' : 'video container'}), converting to GIF...`)
-                    const videoKey = `video-sticker-${Date.now()}-${Math.random().toString(16).slice(2)}`
+                    const videoKey = stickerKey ?? `video-sticker-${Date.now()}-${Math.random().toString(16).slice(2)}`
                     const gifPath = await convert.video2gif(videoKey, () => Promise.resolve(file), container.isWebm)
                     const gifBytes = Uint8Array.from(await runtimeFileIO.readBytes(gifPath))
                     if (gifBytes.length === 0)
@@ -711,6 +773,16 @@ export class MessageConverter {
                     const image = new Transformer(file)
                     targetUint8Array = await image.png()
                     targetExt = '.png'
+                    // 落一份缓存：同一 file_id 的第二次发送连 sharp 都不用再跑。
+                    // 写缓存失败不影响本次发送（cachedBuffer 内部已兜住，这里再静默一次）。
+                    if (stickerKey) {
+                      try {
+                        await convert.cachedBuffer(`${stickerKey}.png`, () => Promise.resolve(targetUint8Array))
+                      }
+                      catch (cacheErr) {
+                        logger.debug('Sticker png cache write failed', cacheErr)
+                      }
+                    }
                   }
                 }
                 catch (e) {

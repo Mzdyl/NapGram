@@ -44,6 +44,7 @@ class TransformerMock {
 const convertMocks = (() => ({
   tgs2gif: mock(),
   video2gif: mock(),
+  cachedBuffer: mock(),
 }))()
 
 mock.module('@napgram/runtime-kit', () => ({
@@ -775,6 +776,61 @@ describe('messageConverter', () => {
     expect(convertMocks.video2gif.mock.calls[0][2]).toBe(false)
     expect(result[0].type).toBe('image')
     expect(result[0].data.sub_type).toBe(7)
+  })
+
+  // 同一 file_id 连发两次：第二次必须直接命中 `CACHE_DIR/tg-sticker-<id>.gif`，
+  // 不再走 TG 下载、不再起 ffmpeg —— 这是贴纸端到端从「下载+转码+上传」降到「只上传」的关键。
+  it('reuses the converted sticker when the same file id is cached', async () => {
+    const converter = new MessageConverter()
+    const downloadMedia = mock().mockResolvedValue(bytes([0x1A, 0x45, 0xDF, 0xA3]))
+    converter.setInstance({ tgBot: { downloadMedia } } as any)
+    fsMocks.existsSync.mockReturnValue(true)
+    fsMocks.readFile.mockResolvedValue(bytes('cached-gif'))
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'gif', mime: 'image/gif' })
+
+    const result = await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker', fileId: 'CAACAgIAAxkBAAI' },
+          isSticker: true,
+          mimeType: 'video/webm',
+        },
+      },
+    ]))
+
+    expect(downloadMedia).not.toHaveBeenCalled()
+    expect(convertMocks.video2gif).not.toHaveBeenCalled()
+    expect(convertMocks.tgs2gif).not.toHaveBeenCalled()
+    expect(result).toHaveLength(1)
+    expect(result[0].data.sub_type).toBe(7)
+    expect(result[0].data.file.endsWith('.gif')).toBe(true)
+  })
+
+  // 未命中时键必须是稳定的 `tg-sticker-<file id>`：用 `Date.now()+random` 的一次性键永远不可能命中缓存。
+  it('uses a stable cache key for uncached video stickers', async () => {
+    const converter = new MessageConverter()
+    const downloadMedia = mock().mockResolvedValue(bytes([0x1A, 0x45, 0xDF, 0xA3]))
+    converter.setInstance({ tgBot: { downloadMedia } } as any)
+    fsMocks.existsSync.mockReturnValue(false)
+    fsMocks.readFile.mockResolvedValue(bytes('gif'))
+    convertMocks.video2gif.mockResolvedValue('/cache/tg-sticker-CAACAgQ.gif')
+    fileTypeMock.fileTypeFromBuffer.mockResolvedValue({ ext: 'webm', mime: 'video/webm' })
+
+    await converter.toNapCat(buildUnified([
+      {
+        type: 'image',
+        data: {
+          file: { type: 'sticker', fileId: 'CAACAgQ' },
+          isSticker: true,
+          mimeType: 'video/webm',
+        },
+      },
+    ]))
+
+    expect(convertMocks.video2gif).toHaveBeenCalledTimes(1)
+    expect(convertMocks.video2gif.mock.calls[0][0]).toBe('tg-sticker-CAACAgQ')
+    expect(convertMocks.video2gif.mock.calls[0][2]).toBe(true)
   })
 
   // 「只降级一次」：视频贴纸转换失败只能产出**一个**文本段（线上曾出现两份 `[贴纸]`）
