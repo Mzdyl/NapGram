@@ -44,23 +44,15 @@ const plugin = definePlugin({
             }
         };
 
-        const formatFriendRequestNotification = (request: any): string => {
-            const time = new Date(request.createdAt).toLocaleString('zh-CN', {
-                timeZone: 'Asia/Shanghai',
-            });
-
-            return `📬 好友申请\n━━━━━━━━━━━━━━━━\n👤 用户：${request.userId}\n💬 验证消息：${request.comment || '(无)'}\n⏰ 时间：${time}\n\n使用以下命令操作：\n/approve ${request.flag} - 同意\n/reject ${request.flag} - 拒绝`;
-        };
-
-        const formatGroupRequestNotification = (request: any): string => {
-            const time = new Date(request.createdAt).toLocaleString('zh-CN', {
-                timeZone: 'Asia/Shanghai',
-            });
-            const typeText = request.subType === 'invite' ? '邀请入群' : '主动加群';
-
-            return `📬 加群申请\n━━━━━━━━━━━━━━━━\n👤 用户：${request.userId}\n🏠 群号：${request.groupId}\n📋 类型：${typeText}\n💬 验证消息：${request.comment || '(无)'}\n⏰ 时间：${time}\n\n使用以下命令操作：\n/approve ${request.flag} - 同意\n/reject ${request.flag} - 拒绝`;
-        };
-
+        /**
+         * 这里**不再**为「待处理申请」发通知。
+         *
+         * 待处理申请的 owner 通知由 ForwardFeature 承担（`👤 收到好友申请 … [同意] [拒绝]`
+         * 按钮版，见 main/src/features/runtime/features/forward/services/OwnerActionButtons.ts）。
+         * 本插件历史上还会另发一条 `📬 好友申请 … /approve <flag>` 文本通知，导致 owner
+         * 收到两条重复通知，且第二条把操作入口指向命令而不是新按钮。现在只保留
+         * 「自动化规则已生效」这一条各自独立的信息（见 formatAutomationNotification）。
+         */
         const formatAutomationNotification = (request: any): string => {
             const time = new Date(request.createdAt).toLocaleString('zh-CN', {
                 timeZone: 'Asia/Shanghai',
@@ -159,14 +151,11 @@ const plugin = definePlugin({
                         if (updated) {
                             await sendTelegramNotification(instance, formatAutomationNotification(updated));
                         }
-                        return;
                     }
                 }
 
-                const message = type === 'friend'
-                    ? formatFriendRequestNotification(request)
-                    : formatGroupRequestNotification(request);
-                await sendTelegramNotification(instance, message);
+                // 未命中自动化规则时不再发通知：那条通知由 ForwardFeature 的按钮版承载，
+                // 否则 owner 会同时收到两条（其中一条还是 /approve 命令文案）。
             } catch (error) {
                 ctx.logger.error('Failed to handle request:', error);
             }
