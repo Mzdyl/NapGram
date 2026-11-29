@@ -29,6 +29,20 @@ mock.module('@napgram/env-kit', () => ({
   flags: {
     DISABLE_RICH_HEADER: 1,
   },
+  // owner 的 `tg:u:123` / `qq:u:123` 都靠它归一（真身见
+  // packages/core/env-kit/src/admin-identity.ts）：mock 里必须同规则，否则命名空间测试是空的
+  normalizeUserIdentity: (value: unknown) => {
+    const raw = typeof value === 'string' || typeof value === 'number' ? String(value).trim() : ''
+    if (!raw) {
+      return ''
+    }
+    const match = raw.match(/^(qq|tg):(?:u:)?/i)
+    const localId = (match ? raw.slice(match[0].length) : raw).trim()
+    if (!localId || /^0+$/.test(localId)) {
+      return ''
+    }
+    return match ? `${match[1].toLowerCase()}:${localId}` : localId
+  },
 }))
 
 mock.module('@napgram/logger-kit', () => ({
@@ -82,7 +96,7 @@ describe('telegramSender', () => {
     expect(mockChat.sendMessage).toHaveBeenCalledWith('hello', expect.any(Object))
   })
 
-  it('turns the web preview off for a face-only message (no qq_face card)', async () => {
+  it('renders a face as the name plus a sticker preview card', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
@@ -91,11 +105,43 @@ describe('telegramSender', () => {
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
     const [text, params] = mockChat.sendMessage.mock.calls[0]
-    // 贴纸帖 266（说明帖 265 才是 og:description 里那行 `349: /坚强`）
-    expect(text).toBe('[/坚强] https://t.me/qq_face/266')
-    // mtcute 0.32 的开关叫 disableWebPreview（send-text.js → TL noWebpage）；
-    // `linkPreview: { disable: true }` 是 Bot API 的叫法，会被静默忽略、卡片照出
-    expect(params.disableWebPreview).toBe(true)
+    // 正文只剩表情名，链接不在正文里（用户抱怨的就是那条不能看的裸链接）
+    expect(text).toBe('[/坚强]')
+    // 链接改走 webpage 描述符：TelegramChat.sendMessage 见到 params.media 会转
+    // client.sendMedia → TL inputMediaWebPage（manual 预览），贴纸帖 266 出卡，
+    // 说明帖 265 的 `349: /坚强` 那张丑卡不会再有
+    expect(params.media).toEqual({
+      type: 'webpage',
+      url: 'https://t.me/qq_face/266',
+      required: false,
+    })
+    // 正文在上、卡片在下
+    expect(params.invert).toBe(true)
+    // 预览不能被关：关了 TG 就只剩一行字
+    expect(params.disableWebPreview).toBeUndefined()
+  })
+
+  it('keeps one card for a message with several faces', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'face', data: { id: 349 } },
+        { type: 'face', data: { id: 350 } },
+        { type: 'face', data: { id: 5 } },
+      ],
+    }
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    const [text, params] = mockChat.sendMessage.mock.calls[0]
+    // 只有第一个表情带卡，后面的表情只剩名字
+    expect(text).toBe('[/坚强] [/贴贴] [/流泪]')
+    expect(params.media).toEqual({
+      type: 'webpage',
+      url: 'https://t.me/qq_face/266',
+      required: false,
+    })
+    expect(params.disableWebPreview).toBeUndefined()
   })
 
   it('keeps the preview when the first link is a real one', async () => {
@@ -110,7 +156,7 @@ describe('telegramSender', () => {
     expect(params.disableWebPreview).toBeUndefined()
   })
 
-  it('also turns the preview off when a face link comes before a real link', async () => {
+  it('gives the only card to the user link when a face link rides along', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
@@ -118,8 +164,13 @@ describe('telegramSender', () => {
     }
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
 
-    // TG 只给第一条链接出卡，那条卡的 og:description 是 `349: /坚强` —— 宁可不要
-    expect(mockChat.sendMessage.mock.calls[0][1].disableWebPreview).toBe(true)
+    const [text, params] = mockChat.sendMessage.mock.calls[0]
+    // 一条消息只有一张卡：用户自己的链接要独占（TG 从可见 URL 自动抓），
+    // 表情链接不带卡、留在正文里只是噪音，直接摘掉
+    expect(text).toBe('[/坚强] 看这个 https://example.com/x')
+    expect(params.media).toBeUndefined()
+    expect(params.disableWebPreview).toBeUndefined()
+    expect(mockChat.client.sendMedia).not.toHaveBeenCalled()
   })
 
   it('sendToTelegram handles nickname mode 10 (show nickname)', async () => {
@@ -2097,7 +2148,7 @@ describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字�
  *   - 纯文本：正文就是用户内容（卡片挂在正文上，**不许**换成零宽空格）；
  *   - 卡片失败：昵称照旧退回 caption / 正文 / 简报（降级语义不变）。
  */
-describe('telegramSender / 卡片那条的正文是零宽空格（不是昵称）', () => {
+describe('telegramSender / 卡片那条的正文是不可见占位符（不是昵称）', () => {
   const pngBytes = Uint8Array.from(atob(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
   ), char => char.charCodeAt(0))
@@ -2130,14 +2181,16 @@ describe('telegramSender / 卡片那条的正文是零宽空格（不是昵称�
     spyOn((sender as any).audioConverter, 'prepareVoiceMedia').mockResolvedValue({ type: 'voice', file: bytesFromUtf8('v') })
   })
 
-  it('① 带媒体：卡片正文＝零宽空格，媒体 caption 没有昵称前缀', async () => {
+  it('① 带媒体：卡片正文＝不可见占位符，媒体 caption 没有昵称前缀', async () => {
     await sender.sendToTelegram(chat, {
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'image', data: { file: pngBytes } }],
     } as any, groupPair, undefined, mode)
 
-    // 预览卡的载体：正文只有一个不可见字符，昵称一个字都不在正文里
-    expect(cardText()).toBe('\u200B')
+    // 预览卡的载体：正文只有一个不可见字符，昵称一个字都不在正文里。
+    // 只钉「不可见载体」这件事，具体字符交给 `HEADER_CARD_BODY`（U+200B 会被服务端
+    // 裁成空串、整张卡 400 MESSAGE_EMPTY，见常量注释）。
+    expect(cardText()).toBe(HEADER_CARD_BODY)
     expect(cardText()).not.toContain(label())
     expect(cardText()).not.toContain('QQUser')
     // 卡片仍然挂在网页预览上（正文非空才挂得上）
@@ -2147,7 +2200,7 @@ describe('telegramSender / 卡片那条的正文是零宽空格（不是昵称�
     expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
   })
 
-  it('② 纯文本：正文仍是用户自己的内容（不换成零宽空格）', async () => {
+  it('② 纯文本：正文仍是用户自己的内容（不换成占位符）', async () => {
     await sender.sendToTelegram(chat, {
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'text', data: { text: '看这张图' } }],
@@ -2340,13 +2393,15 @@ describe('telegramSender / FLOOD_WAIT 只重放失败的那一次调用（卡片
  * QQ 里有人 @ 本实例的 QQ 号 → 转发到 TG 的文本末尾追加一个**真提及**（Q2TG 的做法），
  * TG 才会弹出提及通知。@全体成员 / @别人 都不许追加，否则每条公告都会误报。
  */
-describe('telegramSender / QQ @ 我 → TG 真提及', () => {
+describe('telegramSender / QQ @ 我 → 原地换成所有者的 TG 提及', () => {
   const makeInstance = (overrides: any = {}) =>
     ({
       id: 7,
       flags: 0,
       qqClient: { uin: 10001 },
+      owner: 777,
       tgBot: { me: { username: 'napgram_bot' }, downloadMedia: mock() },
+      tgUserBot: { me: { id: 777, username: 'pair_owner' } },
       ...overrides,
     }) as any
 
@@ -2357,9 +2412,68 @@ describe('telegramSender / QQ @ 我 → TG 真提及', () => {
       client: { sendMedia: mock().mockResolvedValue({ id: 2 }) },
     }) as any
 
-  const sentText = (chat: any) => String(chat.sendMessage.mock.calls[0]?.[0] ?? '')
+  /** 发出去的入参：有实体时是 `{ text, entities }`（mtcute 的 InputText），没实体时是纯字符串 */
+  const sentPayload = (chat: any) => chat.sendMessage.mock.calls[0]?.[0]
+  const sentText = (chat: any) => {
+    const payload = sentPayload(chat)
+    return typeof payload === 'string' ? payload : String((payload as any)?.text ?? '')
+  }
+  const sentEntities = (chat: any) => {
+    const payload = sentPayload(chat)
+    return typeof payload === 'string' ? [] : ((payload as any)?.entities ?? [])
+  }
+  /** QQ 里「@ 本实例」的 at 段（本实例 uin = 10001） */
+  const selfAt = { type: 'at', data: { userId: '10001', userName: 'Mzdyl' } }
 
-  it('① 消息 @ 了本账号 → 文本里带上 @botusername', async () => {
+  it('① 原地替换：`@Mzdyl 666` → `@pair_owner 666`，位置仍在开头', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [selfAt, { type: 'text', data: { text: '666' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    const text = sentText(chat)
+    // 位置不变、@ 的是所有者本人；绝不是「末尾追加 + 机器人账号」
+    expect(text).toBe('@pair_owner 666')
+    expect(text).not.toContain('@napgram_bot')
+    // mtcute 走 entities，不是 parseMode：不许出现 HTML / Markdown 标记
+    expect(text).not.toContain('<b>')
+    expect(text).not.toContain('**')
+
+    const entities = sentEntities(chat)
+    expect(entities).toHaveLength(1)
+    expect(entities[0]).toMatchObject({
+      _: 'messageEntityMention',
+      offset: 0,
+      length: '@pair_owner'.length,
+    })
+  })
+
+  it('① NapCat 的 at 段 userId 是数字也认（string/number 两种形态）', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance())
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'at', data: { userId: 10001, userName: 'Mzdyl' } }, { type: 'text', data: { text: '666' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).toBe('@pair_owner 666')
+  })
+
+  it('① 中间位置的 @ 也留在中间（不挪到末尾）', async () => {
     const chat = makeChat()
     const sender = new TelegramSender(makeInstance())
     await sender.sendToTelegram(
@@ -2367,8 +2481,9 @@ describe('telegramSender / QQ @ 我 → TG 真提及', () => {
       {
         sender: { id: 'q1', name: 'QQUser' },
         content: [
-          { type: 'text', data: { text: '看这个' } },
-          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
+          { type: 'text', data: { text: '在吗' } },
+          selfAt,
+          { type: 'text', data: { text: '666' } },
         ],
       } as any,
       {},
@@ -2377,31 +2492,89 @@ describe('telegramSender / QQ @ 我 → TG 真提及', () => {
     )
 
     const text = sentText(chat)
-    expect(text).toContain('@napgram_bot')
-    expect(text).toContain('看这个')
-    // mtcute 走 entities，不是 parseMode：不许出现 HTML / Markdown 标记
-    expect(text).not.toContain('<b>')
-    expect(text).not.toContain('**')
+    expect(text).toBe('在吗 @pair_owner 666')
+    expect(sentEntities(chat)[0]).toMatchObject({ offset: 3, length: '@pair_owner'.length })
   })
 
-  it('① NapCat 的 at 段 qq 是数字也认（string/number 两种形态）', async () => {
+  it('② 拿不到 owner → 保留 QQ 原文 `@Mzdyl`，一个实体都不加', async () => {
     const chat = makeChat()
-    const sender = new TelegramSender(makeInstance())
+    const sender = new TelegramSender(makeInstance({ owner: 0, tgUserBot: undefined }))
     await sender.sendToTelegram(
       chat,
       {
         sender: { id: 'q1', name: 'QQUser' },
-        content: [{ type: 'at', data: { userId: 10001, userName: 'NapGram' } }],
+        content: [selfAt, { type: 'text', data: { text: '666' } }],
       } as any,
       {},
       undefined,
       '00',
     )
 
-    expect(sentText(chat)).toContain('@napgram_bot')
+    expect(sentText(chat)).toBe('@Mzdyl 666')
+    expect(typeof sentPayload(chat)).toBe('string')
+    expect(sentText(chat)).not.toContain('@napgram_bot')
+    expect(sentText(chat)).not.toContain('（@了你）')
   })
 
-  it('② @ 的是别人 → 不追加提及', async () => {
+  it('② 只有 owner 的 TG id（没有 username）→ 保留原文，用 text_mention 指过去', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance({ owner: 777, tgUserBot: undefined }))
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [selfAt, { type: 'text', data: { text: '666' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).toBe('@Mzdyl 666')
+    expect(sentEntities(chat)[0]).toMatchObject({
+      _: 'messageEntityMentionName',
+      offset: 0,
+      length: '@Mzdyl'.length,
+      userId: 777,
+    })
+  })
+
+  it('② `tg:u:` 命名空间的 owner id 用归一化函数解析（不自己剥前缀）', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance({ owner: 'tg:u:777', tgUserBot: undefined }))
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [selfAt, { type: 'text', data: { text: '666' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentEntities(chat)[0]).toMatchObject({ _: 'messageEntityMentionName', userId: 777 })
+  })
+
+  it('② `qq:u:` 的 id 绝不冒充 TG id（跨平台命名空间隔离）', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance({ owner: 'qq:u:777', tgUserBot: undefined }))
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [selfAt, { type: 'text', data: { text: '666' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+
+    expect(sentText(chat)).toBe('@Mzdyl 666')
+    expect(sentEntities(chat)).toEqual([])
+  })
+
+  it('③ @ 的是别人 → 一个字都不动，也不加实体', async () => {
     const chat = makeChat()
     const sender = new TelegramSender(makeInstance())
     await sender.sendToTelegram(
@@ -2419,12 +2592,13 @@ describe('telegramSender / QQ @ 我 → TG 真提及', () => {
     )
 
     const text = sentText(chat)
+    expect(text).toBe('看这个 @别人')
+    expect(text).not.toContain('@pair_owner')
     expect(text).not.toContain('@napgram_bot')
-    expect(text).not.toContain('（@了你）')
-    expect(text).toContain('@别人')
+    expect(sentEntities(chat)).toEqual([])
   })
 
-  it('③ @全体成员 → 保持 `@全体成员` 文本，不当成 @我', async () => {
+  it('④ @全体成员 → 保持 `@全体成员`，不当成 @我', async () => {
     const chat = makeChat()
     const sender = new TelegramSender(makeInstance())
     await sender.sendToTelegram(
@@ -2442,12 +2616,13 @@ describe('telegramSender / QQ @ 我 → TG 真提及', () => {
     )
 
     const text = sentText(chat)
-    expect(text).toContain('@全体成员')
+    expect(text).toBe('@全体成员 开会了')
+    expect(text).not.toContain('@pair_owner')
     expect(text).not.toContain('@napgram_bot')
-    expect(text).not.toContain('（@了你）')
+    expect(sentEntities(chat)).toEqual([])
   })
 
-  it('③ `-1` 形态的 @全体 同样不算 @我', async () => {
+  it('④ `-1` 形态的 @全体 同样不算 @我', async () => {
     const chat = makeChat()
     const sender = new TelegramSender(makeInstance())
     await sender.sendToTelegram(
@@ -2461,72 +2636,25 @@ describe('telegramSender / QQ @ 我 → TG 真提及', () => {
       '00',
     )
 
-    expect(sentText(chat)).not.toContain('@napgram_bot')
-    expect(sentText(chat)).not.toContain('（@了你）')
+    expect(sentText(chat)).toBe('@全体成员')
+    expect(sentEntities(chat)).toEqual([])
   })
 
-  it('④ 拿不到 bot username → 退回所有者 username', async () => {
-    const chat = makeChat()
-    const sender = new TelegramSender(makeInstance({
-      tgBot: { me: {}, downloadMedia: mock() },
-      tgUserBot: { me: { username: 'pair_owner' } },
-    }))
-    await sender.sendToTelegram(
-      chat,
-      {
-        sender: { id: 'q1', name: 'QQUser' },
-        content: [
-          { type: 'text', data: { text: '在吗' } },
-          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
-        ],
-      } as any,
-      {},
-      undefined,
-      '00',
-    )
-
-    expect(sentText(chat)).toContain('@pair_owner')
-  })
-
-  it('④ 所有 username 都拿不到 → 兜底 `（@了你）`', async () => {
-    const chat = makeChat()
-    const sender = new TelegramSender(makeInstance({ tgBot: { me: {}, downloadMedia: mock() } }))
-    await sender.sendToTelegram(
-      chat,
-      {
-        sender: { id: 'q1', name: 'QQUser' },
-        content: [
-          { type: 'text', data: { text: '在吗' } },
-          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
-        ],
-      } as any,
-      {},
-      undefined,
-      '00',
-    )
-
-    const text = sentText(chat)
-    expect(text).toContain('（@了你）')
-    expect(text).toContain('在吗')
-  })
-
-  it('好友配对（DM）不追加：DM 里没有「群里 @ 你」这回事', async () => {
+  it('好友配对（DM）不替换：DM 里没有「群里 @ 你」这回事', async () => {
     const chat = makeChat()
     const sender = new TelegramSender(makeInstance())
     await sender.sendToTelegram(
       chat,
       {
         sender: { id: 'q1', name: 'QQUser' },
-        content: [
-          { type: 'text', data: { text: '在吗' } },
-          { type: 'at', data: { userId: '10001', userName: 'NapGram' } },
-        ],
+        content: [selfAt, { type: 'text', data: { text: '666' } }],
       } as any,
       { qqChatType: 'private' },
       undefined,
       '00',
     )
 
-    expect(sentText(chat)).not.toContain('@napgram_bot')
+    expect(sentText(chat)).toBe('@Mzdyl 666')
+    expect(sentEntities(chat)).toEqual([])
   })
 })

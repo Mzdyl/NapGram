@@ -4,6 +4,7 @@ import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
 import type { Instance } from '../../../runtime-types.js'
 import type { MediaFeatureSource } from './mediaSource.js'
 import type { NormalizedFile } from './FileNormalizer.js'
+import type { SelfAtMentionTarget, TelegramMentionEntity } from '../utils/render.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import {
@@ -13,12 +14,13 @@ import {
   MediaFetchError,
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegramStickerWebp } from '@napgram/media-kit'
+import { normalizeUserIdentity } from '@napgram/env-kit'
 import { db, schema } from '../../../capabilities/db.js'
 import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { formatSenderLabel } from '../utils/emoji.js'
 import { formatForwardBrief } from '../utils/forwardBrief.js'
-import { isTextTooLongError, renderContent, splitTelegramText, startsWithQqFaceLink, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines } from '../utils/render.js'
+import { isTextTooLongError, materializeSelfAtMention, renderContent, separateQqFaceLink, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
 import { MediaSender } from './MediaSender.js'
@@ -33,15 +35,41 @@ const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳',
 const TG_CAPTION_MAX_LENGTH = 1024
 
 /**
- * 昵称卡片那条消息的**正文**：零宽空格（U+200B）。
+ * 表情预览卡走 `sendMedia` 时正文就变成 caption，`TelegramChat.sendMessage` 只在这个长度内
+ * 才把 `params.media` 转成 `sendMedia`（超了退回 `sendText`，`media` 会被忽略、卡片消失）。
+ * 超过它的长正文因此必须把贴纸帖链接放回正文，让 TG 从可见 URL 自己生成卡片。
+ */
+const FACE_PREVIEW_CAPTION_LIMIT = 1000
+
+/**
+ * 昵称卡片那条消息的**正文**：Hangul Filler（U+3164，渲染为空白，但是一个**字母**）。
  *
  * 为什么不是昵称：卡片本身就是身份（小字站点名 + 大字昵称 + 方头像），再把 `🔴昵称:`
  * 当正文写一遍，Telegram 会渲染成「预览卡在上、`🔴昵称:` 在下」——用户截图里的重复。
- * 为什么不是空串：`TelegramChat.sendMessage` 走 sendMedia 时正文就是 caption，
- * 而 TG 不会给「没有正文」的消息挂网页预览，空串会直接退成 sendText（预览没了），
- * 所以留一个不可见字符当唯一载体。纯文本消息不经过这里，正文仍是用户自己的内容。
+ * 为什么不是空串：`TelegramChat.sendMessage` 见到 `params.media` 会改走 `client.sendMedia`，
+ * 正文就是 caption；网页预览必须挂在一条**非空**消息上，空串连预览一起没。
+ *
+ * **为什么不能是 U+200B（零宽空格）**：服务端把它当空白裁掉，`messages.sendMedia`
+ * 直接回 `400 MESSAGE_EMPTY`，整张卡片一条都没落地 —— 生产日志里 7 次
+ * （2026-11-29T05:01:11Z 合并转发、05:04:47Z 位置…）。卡片失败后昵称退回文字头，
+ * 于是用户看到「转发简报 / 位置」顶着 `🔴若木:`，而别的消息都有卡片。
+ * U+3164 是韩文填充符（Unicode 类别 Lo），任何 trim 都不会吃掉它，宽度又接近零。
  */
-export const HEADER_CARD_BODY = '\u200B'
+export const HEADER_CARD_BODY = '\u3164'
+
+/**
+ * Telegram 判「正文为空」：`messages.sendMedia` 带 `inputMediaWebpage` 时正文被裁空 →
+ * `400 MESSAGE_EMPTY`。mtcute 的 RpcError 把码放在 `text`、整句放在 `message`，两处都认。
+ */
+export function isEmptyBodyError(error: unknown): boolean {
+  if (!error)
+    return false
+  const text = [
+    String((error as any)?.text ?? ''),
+    String((error as any)?.message ?? ''),
+  ].join(' ')
+  return /MESSAGE_EMPTY/i.test(text)
+}
 
 /**
  * 合并转发的取内容预算。超过就不等了：正文保持空，渲染成 `[转发消息]`，
@@ -295,41 +323,73 @@ function normalizeUsername(raw: unknown): string {
 }
 
 /**
- * QQ 里 @ 了本实例 → 转发到 TG 时追加的**真提及**。
+ * 把 owner 身份值解析成 **TG** user id。
  *
- * Q2TG 的做法（`main/src/services/ForwardService.ts:591-595`）：在正文末尾追加
- * `@<bot 用户名>`，Telegram 会把纯文本里的 `@username` 自动解析成 mention 实体，
- * 被提及的账号才会收到推送。
+ * 平台命名空间不许自己剥：`tg:u:123` 和 `qq:u:123` 只差三个字母，剥错就把一个 QQ 号
+ * 当成 TG id 去提及陌生人。归一化统一交给 env-kit 的 `normalizeUserIdentity`
+ * （`packages/core/env-kit/src/admin-identity.ts`），本函数只补一层「命名空间必须是 tg、
+ * 裸值按 tg 解释」的判断（和 `admin-access.ts` 的 `scopeIdentity` 同一口径）。
  *
- * 这里**不拼 HTML/Markdown**：mtcute 走 entities 而不是 parseMode，拼 `<b>@x</b>`
- * 只会把标签原样发出去。
- *
- * 兜底顺序：bot 自己的 username（`tgBot.me.username`）→ 所有者用户会话的 username
- * （`tgUserBot.me.username`，即 pair 的 TG 所有者；pair 记录上若带 owner 字段也认）
- * → 纯文本 `（@了你）`。
+ * 测试里 `@napgram/env-kit` 常被半 mock（只桩 `env`/`flags`）：拿不到函数时判为未配置，
+ * 宁可退化成 `@username` 文本提及，也不在这里手搓第二套前缀解析。
  */
-export function resolveSelfMentionSuffix(instance: any, pair: any, content: MessageContent[]): string {
-  const selfUin = resolveSelfQqUin(instance)
-  if (!selfUin || !Array.isArray(content))
-    return ''
-  if (!content.some(item => isSelfAtSegment(item, selfUin)))
-    return ''
+function toTelegramUserId(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '')
+    return undefined
+  if (typeof normalizeUserIdentity !== 'function')
+    return undefined
+  const normalized = normalizeUserIdentity(value as any) // 'tg:123' | 'qq:123' | '123'
+  if (!normalized || normalized.startsWith('qq:'))
+    return undefined
+  const localId = normalized.startsWith('tg:') ? normalized.slice(3) : normalized
+  if (!/^\d+$/.test(localId))
+    return undefined
+  const userId = Number(localId)
+  return Number.isSafeInteger(userId) && userId > 0 ? userId : undefined
+}
 
-  const botUsername = normalizeUsername(instance?.tgBot?.me?.username)
-  if (botUsername)
-    return `@${botUsername}`
+/**
+ * 「@ 本实例」在 TG 侧指向的人：**pair 的 TG 所有者本人**，绝不是转发机器人。
+ *
+ * id 来源（先到先得）：
+ * 1. `instance.tgUserBot.me.id` —— 个人模式下登录的那个用户会话就是所有者本人，最可靠；
+ * 2. `instance.owner` —— 实例记录里的 TG 账号 id（`admin-access.ts`：owner 是 TG id，
+ *    裸值按 tg 命名空间解释），可能是 `tg:u:123` 形态，统一走 `normalizeUserIdentity`；
+ * 3. `pair.ownerTgId` —— `ForwardPairRecord` 里没有这个字段（pair 只存 tgChatId/threadId），
+ *    部署侧若给 pair 补了 owner 也认。
+ */
+export function resolveOwnerTgId(instance: any, pair: any): number | undefined {
+  return toTelegramUserId(instance?.tgUserBot?.me?.id)
+    ?? toTelegramUserId(instance?.owner)
+    ?? toTelegramUserId(pair?.ownerTgId)
+}
 
-  const ownerUsername = normalizeUsername(
-    instance?.tgUserBot?.me?.username
-    ?? pair?.tgOwnerUsername
-    ?? pair?.ownerUsername
-    ?? pair?.tgUsername,
-  )
-  if (ownerUsername)
-    return `@${ownerUsername}`
+/**
+ * QQ 里 @ 了本实例 → TG 侧**原地**换成的提及目标。
+ *
+ * 以前的实现是在正文**末尾追加** `@<bot 用户名>`（Q2TG `ForwardService.ts:591-595` 的做法），
+ * 落到真实群里就是用户截图那一幕：`@Mzdyl 666 @ml_qq2tg_bot` —— 位置跑到末尾，而且 @ 的是
+ * 机器人账号本身，不是所有者。现在改成「原位置的 at 段换成指向所有者的提及」：
+ *
+ * - 有 username → 文本 `@owner` + `messageEntityMention`（真提及，会推送）；
+ * - 只有 id → 文本保留 QQ 原文（`@Mzdyl`）+ `messageEntityMentionName`（text_mention，
+ *   TL 里按 id 指人，显示什么由正文决定）；
+ * - 两样都没有 → 返回 undefined，调用方保留 `@Mzdyl` 原文，一个实体都不加。
+ *
+ * 注意：**绝不回退到 `tgBot.me.username`** —— 那正是「@ 到机器人」这个 bug 的来源。
+ */
+export function resolveOwnerAtMention(instance: any, pair: any): SelfAtMentionTarget | undefined {
+  const username = normalizeUsername(instance?.tgUserBot?.me?.username)
+    || normalizeUsername(pair?.tgOwnerUsername)
+    || normalizeUsername(pair?.ownerUsername)
+    || normalizeUsername(pair?.tgUsername)
+  const userId = resolveOwnerTgId(instance, pair)
 
-  // 所有 username 都拿不到：@ 不出实体，至少让人看懂「这条是在叫你」
-  return '（@了你）'
+  if (username)
+    return { text: `@${username}`, userId }
+  if (userId)
+    return { text: '', userId }
+  return undefined
 }
 
 export class TelegramSender {
@@ -358,9 +418,24 @@ export class TelegramSender {
     // 只看 chat.type 会把好友会话误判成群，于是又冒出「发来一张图片」的卡片。
     const isFriendPair = String((pair as any)?.qqChatType ?? '').toLowerCase() === 'private'
     const isPrivateTarget = isFriendPair || this.isPrivateChat(chat)
-    // QQ 里有人 @ 本实例 → 末尾追加一个**真提及**（Q2TG 同款），TG 才会推通知。
-    // 好友配对（DM）里没有「群里 @ 你」这回事，Q2TG 也只在非私聊时追加（ForwardService.ts:591 `!event.dm`）。
-    const selfMentionSuffix = isPrivateTarget ? '' : resolveSelfMentionSuffix(this.instance, pair, msg.content)
+    // QQ 里有人 @ 本实例 → **原地**把那段 at 换成指向 TG 所有者的提及（不是末尾追加，
+    // 也不能 @ 机器人账号 —— 见 resolveOwnerAtMention）。
+    // 好友配对（DM）里没有「群里 @ 你」这回事，保持 QQ 原文（Q2TG 也只在非私聊时处理）。
+    const selfUin = resolveSelfQqUin(this.instance)
+    const selfAtMention = isPrivateTarget ? undefined : resolveOwnerAtMention(this.instance, pair)
+    /**
+     * at 段渲染：只有「@ 本账号」换成占位符（`wrapSelfAtMention`），
+     * @全体 / @别人 原样输出（`@全体成员` / `@名字`），一个字都不动。
+     * 占位符的落地在 `sendTextChunked`（文本 + entities）和 `takeCaption`（纯文本）里。
+     */
+    const renderSegment = (content: MessageContent): string => {
+      if (selfAtMention && content.type === 'at' && isSelfAtSegment(content, selfUin))
+        return wrapSelfAtMention(this.contentRenderer(content))
+      return this.contentRenderer(content)
+    }
+    /** caption / 合并转发简报只能带纯文本：占位符在这里就落成 `@owner`，不带走任何实体 */
+    const toPlainMentionText = (text: string): string =>
+      selfAtMention ? materializeSelfAtMention(text, selfAtMention).text : text
     const showQQToTGNickname = nicknameMode[0] === '1' && !isPrivateTarget
     // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
     // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
@@ -435,7 +510,9 @@ export class TelegramSender {
      */
     const takeCaption = async (): Promise<string> => {
       await sendHeaderCard()
-      const body = textParts.join(' ').trim()
+      // caption 走不了 entities（mtcute 媒体 caption 这条路径这里只传字符串），
+      // 所以「@ 我」的占位符在这里落成 `@owner` 纯文本，位置保持不变
+      const body = toPlainMentionText(textParts.join(' ').trim())
       const label = takeFallbackLabel()
       textParts = []
       richHeaderUrl = undefined
@@ -460,7 +537,9 @@ export class TelegramSender {
         return
       const { text: out, params } = this.richHeaderBuilder.applyRichHeader(text, richHeader)
       const body = typeof out === 'string' ? out : String((out as any)?.text ?? '')
-      const sent = await this.sendTextChunked(chat, body, params, replyTo)
+      // 占位符 → `@owner` + entities 在 sendTextChunked 里做：**必须**等文本定型
+      // （富头 unescape 过一遍、超长会切段）之后再算 offset，否则实体会指到半句话上。
+      const sent = await this.sendTextChunked(chat, body, params, replyTo, selfAtMention)
       if (sent)
         lastSent = sent
     }
@@ -477,7 +556,7 @@ export class TelegramSender {
      * caption / 正文里」的唯一真相，不依赖某个分支记得清变量。
      * 失败隔离：卡片发不出去只 warn，昵称退回文字头，媒体照发（绝不让身份信息一起消失）。
      *
-     * 正文：只放**用户自己的正文**，没有正文就放 `HEADER_CARD_BODY`（零宽空格）。
+     * 正文：只放**用户自己的正文**，没有正文就放 `HEADER_CARD_BODY`（不可见占位符）。
      * 以前这里是 `body || label`：任何「正文为空」的消息（空的 content、空文本段、
      * 只剩被吃掉的 reply 段）都会把 `🔴昵称:` 写成卡片那条的正文 —— 卡片（网页预览）在上、
      * 这行正文在下，就是用户截图那个重复。身份已经在卡片里，正文只需要一个不可见载体。
@@ -491,13 +570,30 @@ export class TelegramSender {
         return false
       headerCardTried = true
       richHeaderUrl = undefined
-      try {
-        await sendPlainText(body || HEADER_CARD_BODY, card)
+      /** 卡片落地后昵称就归卡片所有：清掉 `pendingLabel`，后面任何正文都不许再写一遍 */
+      const deliver = async (caption: string): Promise<boolean> => {
+        await sendPlainText(caption, card)
         headerCardDelivered = true
         pendingLabel = ''
         return true
       }
+      try {
+        return await deliver(body || HEADER_CARD_BODY)
+      }
       catch (e) {
+        // 不可见正文被服务端裁空（`MESSAGE_EMPTY`）时这张卡是**整条**发不出去的：
+        // 合并转发 / 位置 / 纯媒体这些正文本来就空的消息就只剩文字头。再试一次可见昵称，
+        // 宁可多一行昵称，也不让身份整条消失。
+        if (!body && isEmptyBodyError(e)) {
+          this.logger.warn(e, '[Forward] 昵称卡片的占位正文被判为空（MESSAGE_EMPTY），改用可见昵称重试一次')
+          try {
+            return await deliver(`${senderLabel}:`)
+          }
+          catch (e2) {
+            this.logger.warn(e2, '[Forward] 昵称卡片重试仍失败，昵称退回文字头（caption / 正文），媒体继续发送')
+            return false
+          }
+        }
         // 卡片没落地 → `pendingLabel` 原样留着，昵称退回文字头（caption / 正文 / 简报）
         this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回文字头（caption / 正文），媒体继续发送')
         return false
@@ -578,7 +674,7 @@ export class TelegramSender {
       switch (content.type) {
         case 'reply':
           if (!replyToMsgId) {
-            textParts.push(this.contentRenderer(content))
+            textParts.push(renderSegment(content))
           }
           break
 
@@ -592,7 +688,7 @@ export class TelegramSender {
 
           // 文本不再抢在媒体前面单发：它并进本条消息里媒体的 caption，
           // 由 invert 保证「文字在上、图片在下」，整条只占 1 个气泡。
-          textParts.push(this.contentRenderer(content))
+          textParts.push(renderSegment(content))
           break
 
         case 'image':
@@ -610,7 +706,7 @@ export class TelegramSender {
           const stickerSrc = (content as any).data?.file || (content as any).data?.url
           if (!stickerSrc) {
             // 没有媒体源（NapCat 只给了 emoji/summary）时退回文本，别让整条消息消失
-            textParts.push(this.contentRenderer(content))
+            textParts.push(renderSegment(content))
             break
           }
           if (mediaBatch.length > 0) {
@@ -635,7 +731,9 @@ export class TelegramSender {
           if (mediaBatch.length > 0) {
             await flushPending()
           }
-          // 合并转发同样走卡片头：卡片 1 条 + 简报（带按钮）1 条，简报里不再有 `🔴昵称:`
+          // 合并转发和其他消息**同一条卡片路径**：卡片 1 条（身份）+ 简报 1 条（带「📃查看」）。
+          // 卡片必须排在简报前面，而且必须真的落地 —— 否则昵称会以 `🔴昵称:` 的文字头
+          // 顶上简报（用户截图），这一条消息就成了唯一「没有卡片」的异类。
           const caption = await takeCaption()
           lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '')) || lastSent
           break
@@ -645,7 +743,10 @@ export class TelegramSender {
           if (mediaBatch.length > 0) {
             await flushPending()
           }
-          // 位置卡片支持 caption + invert（文字在上、地图在下）；身份同理走卡片
+          // 位置：**头部在前**。`takeCaption()` 会先把昵称卡片单独发一条（await 在参数位置
+          // 求值，串行落地，所以卡片一定排在地图之前），正文再跟着地图走：
+          //   卡片 1 条（身份） → 位置 1 条（caption = 用户正文 + 高德回链）
+          // 卡片落地后 caption 里不会再有 `🔴昵称:`，地图那条只剩用户自己的话和高德回链。
           lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, await takeCaption())) || lastSent
           break
 
@@ -663,15 +764,10 @@ export class TelegramSender {
           break
 
         default:
-          textParts.push(this.contentRenderer(content))
+          textParts.push(renderSegment(content))
           break
       }
     }
-
-    // 「@ 我」的提及落在正文末尾（Q2TG 也是追加在最后）：@全体成员和 @别人 根本不会算到这里，
-    // 所以它们的文本仍是原来的 `@全体成员` / `@名字`，不会多出一次提及通知。
-    if (selfMentionSuffix)
-      textParts.push(selfMentionSuffix)
 
     // 收尾：剩下的媒体/文本一次发完
     await flushPending()
@@ -794,8 +890,58 @@ export class TelegramSender {
     text: string,
     baseParams: any = {},
     replyTo?: number,
+    atMention?: SelfAtMentionTarget,
   ): Promise<any> {
+    // QQ 表情转发的形态：正文只有 `[/坚强]`，贴纸帖链接交给 `params.media` 的 webpage
+    // 描述符（`TelegramChat.sendMessage` → `sendMedia` → TL `inputMediaWebPage`，服务端
+    // 标 `manual` 预览，**正文里不需要出现 URL**），TG 渲染出一张「QQ 表情」卡，
+    // 点开就是那个表情本体。以前这里是反的：正文贴裸链接 + `disableWebPreview: true`
+    // 把卡关掉，用户只看到一条不能看的 `https://t.me/qq_face/266`。
+    const split = separateQqFaceLink(text)
+    const faceParams: any = {}
+    // 正文永远取摘掉链接后的版本（即使这条链接不出卡：它留在正文里只是一条噪音）
+    text = split.body
+    // `baseParams.media` 非空 = 昵称卡片（富头）已经占掉本条消息唯一的预览位：
+    // 再挂一张卡只会盖掉昵称，链接放回正文也出不了卡，所以那种情况直接不显示链接。
+    if (split.link) {
+      if (!baseParams?.media) {
+        if (text.length <= FACE_PREVIEW_CAPTION_LIMIT) {
+          // required:false → TL 的 `optional`：抓不到预览也不回 WEBPAGE_NOT_FOUND，消息照发
+          faceParams.media = { type: 'webpage', url: split.link, required: false }
+          faceParams.invert = true // 正文在上、卡片在下
+        }
+        else {
+          // `TelegramChat.sendMessage` 只在 caption ≤1000 字符时才走 sendMedia；长正文只能
+          // 把链接放回**首段**，让 TG 从可见 URL 自己抓卡片（续段关预览，不会出第二张卡）
+          text = `${split.link}\n${text}`
+        }
+      }
+    }
+
+    // 「@ 我」的占位符落成真文本 + 真实体：**必须**等文本彻底定型之后再算 offset
+    // （上面的表情链接调整、富头 unescape、紧接着的切段都会改长度）。
+    // mtcute 走 entities 而不是 parseMode：`chat.sendMessage` 的入参是
+    // `InputText = string | { text, entities }`
+    // （@mtcute/core/highlevel/types/misc/send-text.d.ts → types/misc/entities.d.ts）。
+    const mention = atMention
+      ? materializeSelfAtMention(text, atMention)
+      : { text, entities: [] as TelegramMentionEntity[] }
+    text = mention.text
+
     const chunks = splitTelegramText(text)
+    // 实体跟着段走：段内 offset 从 0 重新计。被切点劈开的（理论上切点正好落在 `@name` 中间）
+    // 直接丢 —— 那段的文本仍然是 `@name`，客户端照样会认成提及。
+    const chunkEntities: TelegramMentionEntity[][] = []
+    let chunkStart = 0
+    for (const chunk of chunks) {
+      const chunkEnd = chunkStart + chunk.length
+      chunkEntities.push(
+        mention.entities
+          .filter(entity => entity.offset >= chunkStart && entity.offset + entity.length <= chunkEnd)
+          .map(entity => ({ ...entity, offset: entity.offset - chunkStart })),
+      )
+      chunkStart = chunkEnd
+    }
     if (chunks.length > 1) {
       this.logger.info(
         `[Forward][QQ->TG] 文本 ${text.length} 字符超过单条上限 ${TELEGRAM_TEXT_LIMIT}，切 ${chunks.length} 段串行发送`,
@@ -804,19 +950,13 @@ export class TelegramSender {
     let last: any = null
     for (let i = 0; i < chunks.length; i++) {
       const params: any = i === 0
-        ? { ...telegramSend.applyTelegramReplyTo(baseParams, replyTo) }
+        ? { ...telegramSend.applyTelegramReplyTo(baseParams, replyTo), ...faceParams }
         : { disableWebPreview: true }
-      // 首条链接是 QQ 表情帖（`[/坚强] https://t.me/qq_face/266`）时关掉网页预览：
-      // 不关的话 TG 会按说明帖的 `og:description` 生成「Telegram / QQ 表情 / 349: /坚强」
-      // 那张大卡片，用户看到的是「一行字 + 一张卡」而不是一个可点的表情标记。
-      //
-      // 字段名必须是 mtcute 的 `disableWebPreview`（send-text.js 里映射成 TL 的 `noWebpage`）。
-      // Bot API 那套写法 `linkPreview: { disable: true }` 在这条路径上是未知字段，会被
-      // 静默忽略 —— 预览卡照出，就是这个 bug 的根。首条链接是真链接时就别动，那张卡用户要看。
-      if (startsWithQqFaceLink(chunks[i]))
-        params.disableWebPreview = true
+      // 只有带提及的那一段才发 `{ text, entities }`，其余仍是纯字符串
+      const entities = chunkEntities[i] ?? []
+      const payload: any = entities.length ? { text: chunks[i], entities } : chunks[i]
       try {
-        const sent = await chat.sendMessage(chunks[i], params)
+        const sent = await chat.sendMessage(payload, params)
         if (sent)
           last = sent
       }

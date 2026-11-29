@@ -101,18 +101,52 @@ const BARE_URL_RE = /https?:\/\/\S+/g
 /** 一条 t.me/qq_face 帖子链接（`?single`、锚点之类只影响尾巴，不参与判定）。 */
 const QQ_FACE_POST_URL_RE = /^https?:\/\/t\.me\/qq_face\/\d+/i
 
+/** 正文里的表情链接**连同它前面的分隔空白**，一次摘掉才不会留下双空格。 */
+const QQ_FACE_LINK_WITH_GAP_RE = /[ \t]*(https?:\/\/t\.me\/qq_face\/\d+\S*)/gi
+
+export interface SplitQqFaceLink {
+  /** 摘掉全部表情链接后的正文（`[/坚强] [/贴贴]`） */
+  body: string
+  /** 第一条表情链接：发送层把它变成预览卡；没有卡可用时为 undefined */
+  link?: string
+}
+
 /**
- * 这条文本的**第一个**链接是不是 qq_face 表情帖。
+ * 把正文里的 qq_face 表情链接**摘出来**，交给发送层做成预览卡。
  *
- * 用来决定「要不要为它关掉 TG 的链接预览」：TG 只给**第一条**链接生成预览卡，
- * 所以一条「[/坚强] https://t.me/qq_face/266」的消息，卡片里全是说明帖的
- * `og:description`（`349: /坚强`）—— 一行字 + 一张大卡，正是用户截图里那张丑卡。
- * 首条链接是真链接（`https://example.com/x ... [/坚强] ...`）时不动，
- * 用户本来就想要那张卡。
+ * 为什么不直接留在正文里：mtcute 0.32 的 `sendText` 只有 `disableWebPreview` 一个开关
+ * （send-text.js → TL 的 `noWebpage`），想「正文只有 `[/坚强]`、卡片是那张贴纸」就只能走
+ * `TelegramChat.sendMessage` 认识的 `params.media` webpage 描述符（→ TL `inputMediaWebPage`，
+ * 服务端标 `manual` 预览，正文里不需要出现 URL）。正文里留裸链接的结果用户已经截图抱怨过：
+ * 一条不能看的 `https://t.me/qq_face/266`。
+ *
+ * 三条规则：
+ * 1. 一条消息只留**第一条**表情链接 —— Telegram 一条消息只出一张预览卡，第 2、3 个表情
+ *    再挂链接纯属噪音，名字留在正文就够；
+ * 2. 正文里已经有用户自己的链接 → 表情链接全部摘掉且**不出卡**：那张唯一的卡要留给用户的
+ *    链接（`https://example.com/x 然后 [/坚强]`），表情链接既抢不到卡又只剩噪音；
+ * 3. 摘完正文为空（整条消息就是一条裸链接）→ 原样返回，别把消息掏空。
  */
-export function startsWithQqFaceLink(text: string): boolean {
-  const first = typeof text === 'string' ? text.match(BARE_URL_RE)?.[0] : undefined
-  return first ? QQ_FACE_POST_URL_RE.test(first) : false
+export function separateQqFaceLink(text: string): SplitQqFaceLink {
+  if (typeof text !== 'string' || !text.includes('qq_face/'))
+    return { body: text }
+
+  let faceLink: string | undefined
+  let hasOtherLink = false
+  for (const url of text.match(BARE_URL_RE) ?? []) {
+    if (!QQ_FACE_POST_URL_RE.test(url))
+      hasOtherLink = true
+    else if (faceLink === undefined)
+      faceLink = url
+  }
+  if (faceLink === undefined)
+    return { body: text }
+
+  const body = text.replace(QQ_FACE_LINK_WITH_GAP_RE, '').trimEnd()
+  if (!body.trim())
+    return { body: text }
+
+  return hasOtherLink ? { body } : { body, link: faceLink }
 }
 
 /**
@@ -120,8 +154,9 @@ export function startsWithQqFaceLink(text: string): boolean {
  *
  * QQ 侧的名字自带斜杠（`/惊讶`），直接发出去在 TG 里像一条打坏的斜杠命令，
  * 所以统一套上方括号（对齐 Q2TG 的 `[/惊讶]` 观感）；命中 t.me/qq_face 频道映射时
- * 再附上贴纸帖直链（链接在发送层按 `startsWithQqFaceLink` 关掉预览），
- * 于是用户在 TG 里看到的是一个可点的 `[/坚强]`，而不是「一段字 + 一张预览卡」。
+ * 再附上**贴纸帖**直链。这里保留链接是为了让这段文本单独看也是完整信息，
+ * 发送层 `sendTextChunked` 会用 `separateQqFaceLink()` 把它摘出来做成预览卡
+ * （卡片 = 贴纸帖，点开就能看到那个表情），正文最终只剩 `[/坚强]`。
  *
  * 名字查不到时**只丢名字、不丢链接**：NapCat 的 face 段可能既没有 `faceText`
  * 又落在名称表之外（老版本上报的新表情），这种 id 只要频道里有贴纸帖，
@@ -148,6 +183,97 @@ function renderQQFace(data: any): string {
   const label = name.startsWith('[') && name.endsWith(']') ? name : `[${name}]`
 
   return link ? `${label} ${link}` : label
+}
+
+/**
+ * 「@ 本实例」在 TG 侧的**原地占位符**（私用区字符包住 QQ 里的原写法）。
+ *
+ * at 段必须留在**原来的位置**（用户要的是「把那个 @ 换成 @ 我的 TG 账号」，不是末尾追加），
+ * 但渲染的那一刻还不知道整条正文的最终形态：`textParts.join(' ')` 会插空格、昵称文字头会
+ * 往前拼一行、超长会切段——每一处都在改长度，提前算好 offset 必然漂移。
+ * 所以先渲染成 `\uE000@Mzdyl\uE001` 这一对不可见包边，等**最终文本**定型、真要发出去的那一刻
+ * 再 `materializeSelfAtMention()` 换成 `@owner` 并就地算出实体的 offset/length（UTF-16 码元）。
+ *
+ * 私用区字符在正常 QQ 正文里不会出现；万一哪个出口忘了落成真文本，`\uE001` 也保证
+ * 那段原文还能被找回来，不会整段消失。
+ */
+export const SELF_AT_MENTION_OPEN = '\uE000'
+export const SELF_AT_MENTION_CLOSE = '\uE001'
+
+/** 把 QQ 里渲染出来的 `@名字` 包成占位符，位置信息随文本走 */
+export function wrapSelfAtMention(original: string): string {
+  return `${SELF_AT_MENTION_OPEN}${original}${SELF_AT_MENTION_CLOSE}`
+}
+
+/**
+ * 「@ 本实例」要指向的 TG 账号。
+ *
+ * - `text` 非空 = 拿得到 username，渲染成 `@username` 文本提及（`messageEntityMention`）；
+ * - `text` 为空 + `userId` 有值 = 只知道 id，保留 QQ 原文但挂 `messageEntityMentionName`
+ *   （TL 里的 text_mention，显示的是原文、点下去是这个 TG 账号）；
+ * - 两者都空 = 压根没配置 owner，调用方保留 QQ 原文，不加任何实体。
+ */
+export interface SelfAtMentionTarget {
+  text: string
+  userId?: number
+}
+
+/** mtcute 的 `TextWithEntities.entities` 元素（TL 结构，见 @mtcute/core tl/index.d.ts）。 */
+export interface TelegramMentionEntity {
+  _: 'messageEntityMention' | 'messageEntityMentionName'
+  offset: number
+  length: number
+  userId?: number
+}
+
+/**
+ * 把占位符落成真文本，并给出配套的 mention 实体。
+ *
+ * 实体走 **entities 而不是 parseMode**：mtcute 的 `chat.sendMessage` 入参是
+ * `InputText = string | { text, entities }`（`@mtcute/core/highlevel/types/misc/send-text.d.ts`
+ * → `types/misc/entities.d.ts`），拼 `<b>@x</b>` 只会把标签原样发出去。
+ *
+ * offset/length 用的是 **UTF-16 码元**（TL 的 `api/entities#entity-length` 定义），
+ * 正好等于 JS 的 `string.length`，所以这里直接数 `out.length`。
+ */
+export function materializeSelfAtMention(
+  text: string,
+  target?: SelfAtMentionTarget,
+): { text: string, entities: TelegramMentionEntity[] } {
+  if (!target || !text || !text.includes(SELF_AT_MENTION_OPEN))
+    return { text, entities: [] }
+
+  let out = ''
+  const entities: TelegramMentionEntity[] = []
+  let cursor = 0
+  while (cursor < text.length) {
+    const open = text.indexOf(SELF_AT_MENTION_OPEN, cursor)
+    if (open < 0) {
+      out += text.slice(cursor)
+      break
+    }
+    out += text.slice(cursor, open)
+    const close = text.indexOf(SELF_AT_MENTION_CLOSE, open + 1)
+    const original = text.slice(open + 1, close < 0 ? text.length : close)
+    const replacement = target.text || original
+    const offset = out.length
+    out += replacement
+    if (replacement) {
+      if (target.text) {
+        entities.push({ _: 'messageEntityMention', offset, length: replacement.length })
+      }
+      else if (target.userId) {
+        entities.push({
+          _: 'messageEntityMentionName',
+          offset,
+          length: replacement.length,
+          userId: target.userId,
+        })
+      }
+    }
+    cursor = close < 0 ? text.length : close + 1
+  }
+  return { text: out, entities }
 }
 
 /**
