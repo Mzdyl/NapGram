@@ -230,7 +230,8 @@ export async function bootstrap(options: BootstrapOptions = {}) {
    * 手工编排的退出顺序（`createGracefulShutdown` 只负责幂等、日志和看门狗）：
    *
    *   1. 停止接收 —— 先关门，否则 NapCat / TG 还在推消息，drain 永远等不到 0
-   *   2. 排空在途消息 ≤5s —— 还在写的库操作不能被打断
+   *   2. 排空在途消息 ≤2s —— 还在写的库操作不能被打断（每步另有 1s 超时护栏，
+   *      所以这一步显式给了 `SHUTDOWN_DRAIN_TIMEOUT_MS + 200ms` 的自己的超时）
    *   3. 关 Web（不再接受新请求）
    *   4. 停插件运行时
    *   5. 停实例：`Instance.stop()` → `ConnectionSupervisor.disposeRuntimeResources()`
@@ -257,6 +258,8 @@ export async function bootstrap(options: BootstrapOptions = {}) {
     },
     {
       name: 'drain-in-flight',
+      // drain 自己会等满 2s，必须比默认的 1s 单步超时宽，否则排空还没结束就被砍断。
+      timeoutMs: SHUTDOWN_DRAIN_TIMEOUT_MS + 200,
       run: async () => {
         const drained = await inFlightTracker.drain(SHUTDOWN_DRAIN_TIMEOUT_MS)
         if (!drained) {
