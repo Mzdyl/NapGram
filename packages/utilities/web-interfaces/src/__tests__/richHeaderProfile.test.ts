@@ -49,16 +49,62 @@ describe('loadRichHeaderView 缓存', () => {
     expect(client.getGroupMemberInfo).toHaveBeenCalledTimes(2)
   })
 
-  it('失败的那次不进缓存（下一次仍然会重试）', async () => {
+  /**
+   * 线上事故：`get_group_member_info` 抛错时旧实现整个 view 变成 null，
+   * 页面退化成"只有 QQ 号"的兜底页 → Telegram 不出卡片。
+   * 现在成员 RPC 怎么坏都只降级，陌生人资料照样把卡撑起来。
+   */
+  it('成员 RPC 抛错时降级成陌生人资料，而不是整体失败', async () => {
     const boom = mock(async (): Promise<any> => {
       throw new Error('napcat down')
     })
     const client = createClient({ getGroupMemberInfo: boom })
 
-    await expect(loadRichHeaderView(client, { chatType: 'group', roomId: '1', userId: '2' })).rejects.toThrow('napcat down')
-    await expect(loadRichHeaderView(client, { chatType: 'group', roomId: '1', userId: '2' })).rejects.toThrow('napcat down')
+    const view = await loadRichHeaderView(client, { chatType: 'group', roomId: '123456', userId: '789' })
 
-    expect(boom).toHaveBeenCalledTimes(2)
+    expect(boom).toHaveBeenCalledTimes(1)
+    expect(view.degraded).toBe(true)
+    expect(view.profileSource).toBe('stranger')
+    expect(view.displayName).toBe('群昵称')
+    expect(view.roleLabel).toBe('成员')
+  })
+
+  it('成员 RPC 返回空（退群/Bot 不在群）时也用陌生人资料出卡，并在有 callApi 时探原始错误', async () => {
+    const callApi = mock(async (): Promise<any> => null)
+    const client = createClient({
+      getGroupMemberInfo: mock(async (): Promise<any> => null),
+      callApi,
+    })
+
+    const view = await loadRichHeaderView(client, { chatType: 'group', roomId: '924225889', userId: '1020864007' })
+
+    expect(callApi).toHaveBeenCalledWith('get_group_member_info', { group_id: '924225889', user_id: '1020864007' })
+    expect(view.degraded).toBe(true)
+    expect(view.displayName).toBe('群昵称')
+  })
+
+  it('没有 pair（roomId 为空）时只查陌生人资料，也仍然出 view', async () => {
+    const client = createClient()
+
+    const view = await loadRichHeaderView(client, { chatType: 'stranger', roomId: '', userId: '1020864007' })
+
+    expect(client.getGroupMemberInfo).toHaveBeenCalledTimes(0)
+    expect(client.getFriendInfo).toHaveBeenCalledTimes(0)
+    expect(view.chatType).toBe('stranger')
+    expect(view.displayName).toBe('群昵称')
+    expect(view.identityLabel).toBe('QQ 用户')
+  })
+
+  it('资料全缺时 displayName 是「QQ用户」而不是 QQ 号', async () => {
+    const client = createClient({
+      getGroupMemberInfo: mock(async (): Promise<any> => null),
+      getUserInfo: mock(async (): Promise<any> => null),
+    })
+
+    const view = await loadRichHeaderView(client, { chatType: 'group', roomId: '123456', userId: '1020864007' })
+
+    expect(view.displayName).toBe('QQ用户')
+    expect(view.profileSource).toBe('none')
   })
 })
 

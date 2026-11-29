@@ -9,24 +9,48 @@
  *
  * 这里按 `qqChatType` 分流：私聊分支**绝不触碰任何群接口**，只用好友资料。
  * 该模块是纯函数 + 结构化接口，不引入 web 运行时依赖，便于单测。
+ *
+ * 第二处回归（"卡片彻底不渲染"）：群 pair 的 `get_group_member_info` 返回空时
+ * （人已退群、Bot 不在群里、apiKey 指向的群号过期……）旧实现直接 `return null`，
+ * 路由回退到只有 `og:title=<QQ号>` 的兜底页 —— 没有 description / site_name，
+ * Telegram 于是**根本不生成网页预览**。现在任何分支都只降级、不减信息：
+ *
+ * ```
+ * group/channel: get_group_member_info → get_stranger_info 兜底
+ * private:       get_friend_info        → get_stranger_info 兜底
+ * 无 pair:       直接 get_stranger_info（apiKey 失效时仍能出卡）
+ * ```
+ *
+ * 并且**永远返回一个 view**（昵称取不到就写「QQ用户」），失败原因带着 RPC 名写进日志。
  */
 
+import { getLogger } from '@napgram/logger-kit'
 import { TTLCache } from './web-cache.js'
 
-export type RichHeaderChatType = 'group' | 'private' | 'channel'
+const logger = getLogger('Rich Header Profile')
 
-/** 资料卡需要的最小 QQ 客户端能力（结构类型，避免依赖 @napgram/qq-client）。 */
+export type RichHeaderChatType = 'group' | 'private' | 'channel' | 'stranger'
+
+/**
+ * 资料卡需要的最小 QQ 客户端能力（结构类型，避免依赖 @napgram/qq-client）。
+ *
+ * 全部方法都是可选的：不同适配器暴露的 RPC 集合不一样（例如官方机器人适配器
+ * 根本没有群成员接口），缺能力时按"取不到"降级，而不是抛错。
+ * `callApi` 只用于诊断：适配器会把 NapCat 的错误吞成 `null`，出错时用它探一次原始
+ * 错误码，日志里才说得清是"没这个人"还是"RPC 挂了"。
+ */
 export interface RichHeaderProfileClient {
-  getGroupMemberInfo: (groupId: string, userId: string) => Promise<any>
-  getFriendInfo: (uin: string) => Promise<{ id: string, name: string } | null>
-  getUserInfo: (userId: string) => Promise<any>
+  getGroupMemberInfo?: (groupId: string, userId: string) => Promise<any>
+  getFriendInfo?: (uin: string) => Promise<{ id: string, name: string } | null>
+  getUserInfo?: (userId: string) => Promise<any>
+  callApi?: (method: string, params?: any) => Promise<any>
 }
 
 export interface RichHeaderProfileInput {
-  /** pair 上的 `qqChatType`，缺省按群处理。 */
+  /** pair 上的 `qqChatType`，缺省按群处理；`stranger` 表示没有 pair、只能查陌生人资料。 */
   chatType: unknown
-  /** pair 上的 `qqRoomId`：群号或好友 QQ 号。 */
-  roomId: string
+  /** pair 上的 `qqRoomId`：群号或好友 QQ 号。没有 pair 时留空。 */
+  roomId?: string | null
   /** 目标用户 QQ 号。 */
   userId: string
 }
@@ -34,6 +58,12 @@ export interface RichHeaderProfileInput {
 export interface RichHeaderView {
   chatType: RichHeaderChatType
   isPrivate: boolean
+  /** 这次资料是从哪一层取到的：群成员 / 好友 / 陌生人资料。 */
+  profileSource: 'member' | 'friend' | 'stranger' | 'none'
+  /** 只拿到陌生人资料（成员 RPC 空/失败）时为 true：页面照出，日志要说得清。 */
+  degraded: boolean
+  /** 会话 id（群号 / 好友 QQ 号 / 空），渲染层用它写「群 123456」。 */
+  roomId: string
   memberInfo: any | null
   strangerInfo: any | null
   friendInfo: { id?: string, name?: string } | null
@@ -57,6 +87,9 @@ export interface RichHeaderView {
   regTimestamp: number
 }
 
+/** 资料全缺时的展示名：**绝不**把 QQ 号当名字（Telegram 会认为页面没有内容）。 */
+export const RICH_HEADER_ANONYMOUS_NAME = 'QQ用户'
+
 /**
  * 群成员身份 → 中文文案。
  *
@@ -78,9 +111,18 @@ export function richHeaderRoleLabel(role: unknown): string {
   }
 }
 
-/** 与仓库其它位置保持一致的 chatType 归一化：非 private/channel 一律视为 group。 */
+/** 与仓库其它位置保持一致的 chatType 归一化：非 private/channel/stranger 一律视为 group。 */
 export function normalizeRichHeaderChatType(value: unknown): RichHeaderChatType {
-  return value === 'private' ? 'private' : value === 'channel' ? 'channel' : 'group'
+  switch (String(value ?? '').trim().toLowerCase()) {
+    case 'private':
+      return 'private'
+    case 'channel':
+      return 'channel'
+    case 'stranger':
+      return 'stranger'
+    default:
+      return 'group'
+  }
 }
 
 function pickText(...values: unknown[]): string {
@@ -111,6 +153,41 @@ function formatBirthday(strangerInfo: any): string {
   return parts.map(it => (typeof it === 'number' ? it : '')).join('/')
 }
 
+/** 错误描述：`Error` 只有 message 有用，retcode 类错误会挂在 `code`/`retcode` 上。 */
+export function describeRichHeaderError(error: unknown): string {
+  if (!error) return 'empty'
+  if (typeof error === 'string') return error
+  const anyError = error as any
+  const code = anyError?.retcode ?? anyError?.code ?? anyError?.status
+  const message = anyError?.message ?? String(error)
+  return code === undefined || code === null ? message : `${message} (code=${code})`
+}
+
+/**
+ * 打一次原始 RPC 拿 NapCat 的真实错误。
+ *
+ * 为什么需要：`NapCatAdapter.getGroupMemberInfo` 把异常吞成 `null`，日志里只剩
+ * "No profile for userId"，看不出是 retcode 1200（参数错）还是连接断了。
+ * 只在**失败路径**上探测，命中缓存后一轮 60 秒最多一次。
+ */
+async function explainMemberRpcFailure(
+  client: RichHeaderProfileClient,
+  roomId: string,
+  userId: string,
+): Promise<void> {
+  if (typeof client.callApi !== 'function') return
+  try {
+    const raw = await client.callApi('get_group_member_info', { group_id: roomId, user_id: userId })
+    const summary = raw === undefined || raw === null
+      ? 'null'
+      : JSON.stringify(raw).slice(0, 200)
+    logger.warn(`[richHeader] get_group_member_info(group_id=${roomId}, user_id=${userId}) returned empty (raw=${summary})`)
+  }
+  catch (error) {
+    logger.warn(`[richHeader] get_group_member_info(group_id=${roomId}, user_id=${userId}) failed: ${describeRichHeaderError(error)}`)
+  }
+}
+
 /**
  * 每个 `(chatType, roomId, userId)` 的结果缓存 60 秒。
  *
@@ -124,7 +201,7 @@ const VIEW_TTL_MS = 60_000
 /** 成员资料 / 陌生人资料的 TTL：1 小时。群名片、等级这类字段本来就变得很慢。 */
 const PROFILE_TTL_MS = 3_600_000
 
-const viewCache = new TTLCache<string, Promise<RichHeaderView | null>>(VIEW_TTL_MS)
+const viewCache = new TTLCache<string, Promise<RichHeaderView>>(VIEW_TTL_MS)
 const memberInfoCache = new TTLCache<string, any>(PROFILE_TTL_MS)
 const strangerInfoCache = new TTLCache<string, any>(PROFILE_TTL_MS)
 
@@ -146,6 +223,11 @@ async function getCachedMemberInfo(client: RichHeaderProfileClient, roomId: stri
   if (cached !== undefined)
     return cached
 
+  if (typeof client.getGroupMemberInfo !== 'function') {
+    logger.warn('[richHeader] get_group_member_info unavailable on this qq client (no method)')
+    return null
+  }
+
   const info = await client.getGroupMemberInfo(roomId, userId)
   if (info)
     memberInfoCache.set(key, info)
@@ -158,13 +240,30 @@ async function getCachedStrangerInfo(client: RichHeaderProfileClient, userId: st
   if (cached !== undefined)
     return cached
 
+  if (typeof client.getUserInfo !== 'function')
+    return null
+
   try {
     const info = await client.getUserInfo(userId)
     if (info)
       strangerInfoCache.set(userId, info)
     return info
   }
-  catch {
+  catch (error) {
+    logger.warn(`[richHeader] get_stranger_info(user_id=${userId}) failed: ${describeRichHeaderError(error)}`)
+    return null
+  }
+}
+
+/** 好友资料：失败/缺能力都降级成 `null`（好友资料是 `get_stranger_info` 的包装）。 */
+async function getFriendInfoSafe(client: RichHeaderProfileClient, userId: string): Promise<{ id?: string, name?: string } | null> {
+  if (typeof client.getFriendInfo !== 'function')
+    return null
+  try {
+    return await client.getFriendInfo(userId)
+  }
+  catch (error) {
+    logger.warn(`[richHeader] get_stranger_info(friend uin=${userId}) failed: ${describeRichHeaderError(error)}`)
     return null
   }
 }
@@ -172,22 +271,25 @@ async function getCachedStrangerInfo(client: RichHeaderProfileClient, userId: st
 /**
  * 读取资料卡所需的 QQ 资料（带缓存）。
  *
- * 60 秒内同一 `(chatType, roomId, userId)` 直接复用上一次的结果（连 `null`
- * 一起缓存：资料全缺的用户也不该被反复打 QQ RPC）；并发的重复请求共享同一个
- * Promise，失败的那次不进缓存。
+ * 60 秒内同一 `(chatType, roomId, userId)` 直接复用上一次的结果（连"资料全缺"的
+ * 降级结果一起缓存：资料全缺的用户也不该被反复打 QQ RPC）；并发的重复请求共享
+ * 同一个 Promise，意外抛出的那次不进缓存。
  */
 export async function loadRichHeaderView(
   client: RichHeaderProfileClient,
   input: RichHeaderProfileInput,
-): Promise<RichHeaderView | null> {
-  const chatType = normalizeRichHeaderChatType(input.chatType)
-  const key = richHeaderCacheKey(chatType, input.roomId, input.userId)
+): Promise<RichHeaderView> {
+  const roomId = pickText(input.roomId)
+  const rawChatType = normalizeRichHeaderChatType(input.chatType)
+  // 没有会话 id 就没有群/好友可查，只能走陌生人资料。
+  const chatType: RichHeaderChatType = roomId ? rawChatType : 'stranger'
+  const key = richHeaderCacheKey(chatType, roomId, input.userId)
 
   const cached = viewCache.get(key)
   if (cached)
     return cached
 
-  const pending = fetchRichHeaderView(client, input, chatType).catch((error) => {
+  const pending = fetchRichHeaderView(client, { ...input, roomId }, chatType).catch((error) => {
     viewCache.delete(key)
     throw error
   })
@@ -196,60 +298,97 @@ export async function loadRichHeaderView(
 }
 
 /**
+ * 没有 pair（apiKey 失效 / 旧链接 / 实例没加载）时的资料卡：只查陌生人资料。
+ *
+ * 这正是线上 `Pair not found for apiKey=...` 的兜底：拿不到会话上下文，
+ * 但 QQ 号本身足以查昵称/QID，页面该有的 OG 标签一个不少。
+ */
+export async function loadRichHeaderStrangerView(
+  client: RichHeaderProfileClient,
+  userId: string,
+): Promise<RichHeaderView> {
+  return loadRichHeaderView(client, { chatType: 'stranger', roomId: '', userId })
+}
+
+/**
  * 真正打 QQ RPC 的那一层（无缓存）。
  *
- * - `private`：只调用 `get_stranger_info`（好友资料）与好友信息，**不调用群成员接口**；
- * - `group` / `channel`：保持原有行为（群成员信息 + 陌生人资料）。
+ * - `private`：`get_friend_info` + `get_stranger_info`，**不调用群成员接口**；
+ * - `group` / `channel`：`get_group_member_info` + `get_stranger_info`；
+ * - `stranger`：只有 `get_stranger_info`。
  *
- * 调用失败直接抛出，由路由层回退到简单卡片；群成员信息为空时返回 `null`。
+ * 群成员信息为空/抛错时**不再整体失败**：降级成陌生人资料继续出卡（`degraded`），
+ * 并把 RPC 名 + 错误写进日志。任何分支都返回 view。
  */
 async function fetchRichHeaderView(
   client: RichHeaderProfileClient,
   input: RichHeaderProfileInput,
   chatType: RichHeaderChatType,
-): Promise<RichHeaderView | null> {
+): Promise<RichHeaderView> {
   const isPrivate = chatType === 'private'
-  const { roomId, userId } = input
+  const isStrangerOnly = chatType === 'stranger'
+  const roomId = pickText(input.roomId)
+  const { userId } = input
 
   let memberInfo: any = null
-  if (!isPrivate) {
-    memberInfo = await getCachedMemberInfo(client, roomId, userId)
-    if (!memberInfo) return null
+  let degraded = false
+  if (!isPrivate && !isStrangerOnly) {
+    try {
+      memberInfo = await getCachedMemberInfo(client, roomId, userId)
+    }
+    catch (error) {
+      // 适配器把 retcode 吞成 null 是一种失败，抛出来是另一种，两种都只降级不致命。
+      logger.warn(`[richHeader] get_group_member_info(group_id=${roomId}, user_id=${userId}) threw: ${describeRichHeaderError(error)}`)
+      memberInfo = null
+    }
+
+    if (!memberInfo) {
+      degraded = true
+      logger.warn(
+        `[richHeader] No member profile for userId=${userId} (chatType=${chatType}, roomId=${roomId}); `
+        + 'falling back to get_stranger_info so the page still renders a preview',
+      )
+      await explainMemberRpcFailure(client, roomId, userId)
+    }
   }
 
   // 私聊：好友没有群成员信息，改用好友资料；好友资料拿不到时才补陌生人信息。
-  let friendInfo: { id?: string, name?: string } | null = null
-  if (isPrivate) {
-    friendInfo = await client.getFriendInfo(userId)
-  }
+  const friendInfo = isPrivate ? await getFriendInfoSafe(client, userId) : null
 
   const strangerInfo = await getCachedStrangerInfo(client, userId)
 
-  const displayName = pickText(
-    memberInfo?.card,
-    memberInfo?.nickname,
-    friendInfo?.name,
-    strangerInfo?.nickname,
-    userId,
-  )
-
-  // 私聊连好友昵称都拿不到时，让路由回退到简单卡片（而不是渲染一个只有 QQ 号的空卡）。
-  if (isPrivate && !pickText(friendInfo?.name, strangerInfo?.nickname)) return null
-
   const card = pickText(memberInfo?.card)
   const nickname = pickText(memberInfo?.nickname, friendInfo?.name, strangerInfo?.nickname)
+  const displayName = pickText(card, memberInfo?.nickname, friendInfo?.name, strangerInfo?.nickname)
+    || RICH_HEADER_ANONYMOUS_NAME
+
   const title = pickText(memberInfo?.title)
   const role = pickText(memberInfo?.role)
   // 私聊没有身份的概念（徽章写「好友」）；群/频道一律走中文化，绝不回显英文枚举。
-  const roleLabel = isPrivate ? '' : richHeaderRoleLabel(role)
-  const badgeText = isPrivate ? '好友' : pickText(title, roleLabel)
-  const badgeClass = isPrivate
+  const roleLabel = isPrivate || isStrangerOnly ? '' : richHeaderRoleLabel(role)
+  const badgeText = isPrivate
+    ? '好友'
+    : isStrangerOnly
+      ? 'QQ 用户'
+      : pickText(title, roleLabel)
+  const badgeClass = isPrivate || isStrangerOnly
     ? 'badge badge-member'
     : `badge badge-${role || 'member'}${title ? ' badge-hasTitle' : ''}`
+
+  const profileSource = memberInfo
+    ? 'member'
+    : isPrivate && friendInfo?.name
+      ? 'friend'
+      : strangerInfo
+        ? 'stranger'
+        : 'none'
 
   return {
     chatType,
     isPrivate,
+    profileSource,
+    degraded,
+    roomId,
     memberInfo,
     strangerInfo,
     friendInfo,
@@ -261,7 +400,7 @@ async function fetchRichHeaderView(
     roleLabel,
     badgeText,
     badgeClass,
-    identityLabel: isPrivate ? '好友' : '群成员',
+    identityLabel: isPrivate ? '好友' : isStrangerOnly ? 'QQ 用户' : '群成员',
     joinTime: pickNumber(memberInfo?.join_time),
     lastSentTime: pickNumber(memberInfo?.last_sent_time),
     qid: pickText(strangerInfo?.qid),
