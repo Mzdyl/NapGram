@@ -1186,10 +1186,10 @@ export class TelegramSender {
         const spoiler = !animated && (content as any).data.isSpoiler === true
         const base = parsePath(normalized.fileName).name || 'image'
 
-        // photo 档预检：超 10MB / 极端比例时 TG 必拒，别再白传一次整图，直接进 document 档。
+        // photo 档预检：超 10MB / 极端比例时 TG 必拒，别再白传一次整图（下一档是 animation / document）。
         const photoSkipReason = describePhotoBudgetSkip(normalized.data)
         if (photoSkipReason)
-          this.logger.warn(`[Forward] 跳过 photo 档，直接按 document 发送：${photoSkipReason}（QQ msg ${qqMsgId || ''}）`)
+          this.logger.warn(`[Forward] photo 档预检不通过，跳过：${photoSkipReason}（QQ msg ${qqMsgId || ''}）`)
 
         // ① 动图：GIF / 动图 webp → MP4，再按 mtcute 的 video + isAnimated 发（= Telegram 的 animation）
         const buildAnimationMedia = async () => {

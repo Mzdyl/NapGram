@@ -1,9 +1,17 @@
 import { runtimeFileIO } from '../bun-file-io.js'
-import { getLogger, temp } from '../shared-runtime.js'
+import { env, getLogger, temp } from '../shared-runtime.js'
 import { runFfmpegGated } from './ffmpeg-gate.js'
 import convertWithFfmpeg from './convertWithFfmpeg.js'
 
 const logger = getLogger('AnimationConverter')
+
+const joinPath = (...parts: string[]) => parts.filter(Boolean).join('/').replaceAll(/\/+/g, '/')
+
+/** 产物缓存目录：与 `convert.ts` 的 gif/png 缓存同一个 `CACHE_DIR`（sweeper 按 mtime 统一回收）。 */
+function cacheDir(): string | undefined {
+  const dir = (env as { CACHE_DIR?: string } | undefined)?.CACHE_DIR
+  return typeof dir === 'string' && dir.length > 0 ? dir : undefined
+}
 
 /**
  * Telegram 的「动图（GIF）」在 mtcute 0.32.7 里没有独立的 media 类型：
@@ -102,23 +110,90 @@ export function parseAnimationMeta(data: Uint8Array): AnimationMeta | undefined 
   return parseGifMeta(data) ?? parseWebpMeta(data)
 }
 
+export interface AnimationToMp4Options {
+  /**
+   * 稳定缓存键（`mediaCacheKey('qq-gif', …)` 那一套）。给了就把产物落
+   * `CACHE_DIR/<key>.mp4`，命中**直接复用、不再跑 ffmpeg**。
+   *
+   * 键必须由调用方按「源的稳定身份」算（QQ 侧是 NapCat 的 file 名 / TG 侧是 fileId）；
+   * 拿不到稳定键就不传 —— 一次性键写进 CACHE_DIR 只会让它单调增长。
+   */
+  cacheKey?: string
+}
+
+/** 读缓存产物；不存在 / 读到空 / 读失败一律当未命中（缓存永远不是失败点）。 */
+async function readCachedMp4(cachePath: string): Promise<Uint8Array | undefined> {
+  try {
+    const bytes = new Uint8Array(await runtimeFileIO.readBytes(cachePath))
+    return bytes.length > 0 ? bytes : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
+/**
+ * 把 mp4 落到缓存：先写 staging 再 rename（进程中途退出不会留下一个「永远命中」的半截文件）。
+ * 写缓存失败只记日志 —— 本次发送已经拿到了字节，不该因为缓存失败而失败。
+ */
+async function storeCachedMp4(dir: string, cachePath: string, data: Uint8Array): Promise<boolean> {
+  const staging = `${cachePath}.part-${Math.random().toString(16).slice(2)}`
+  try {
+    await runtimeFileIO.mkdir(dir, { recursive: true })
+    await runtimeFileIO.write(staging, data)
+    await runtimeFileIO.rename(staging, cachePath)
+    return true
+  }
+  catch (err) {
+    try {
+      await runtimeFileIO.remove(staging, { force: true })
+    }
+    catch {}
+    logger.debug(err, `[animation] mp4 cache write failed for ${cachePath}`)
+    return false
+  }
+}
+
 /**
  * 动图字节（GIF / 动图 WebP）→ Telegram 能内联播放的 MP4。
  *
  * TG 对 animation 的要求：容器 MP4、H.264、yuv420p、无音轨。GIF 直接塞过去
  * 会被服务端当 document（客户端也不播），所以这里统一转码。
+ *
+ * 缓存：mtcute 没有 animation 类型，这条 ffmpeg 链路是绕不开的（全链路最重的一段：
+ * 解码 + libx264 全量编码）。同一个动图被连发 N 次就该只转一次 —— 给了 `cacheKey`
+ * 就复用 `CACHE_DIR/<key>.mp4`，**缓存产物不删**（清理交给 `shared/media/tempSweeper.ts`
+ * 的 mtime TTL）；没给键就维持原行为：临时文件用完即删。
  */
-export async function toTelegramAnimationMp4(source: Uint8Array | string): Promise<TelegramAnimationMedia> {
+export async function toTelegramAnimationMp4(
+  source: Uint8Array | string,
+  options: AnimationToMp4Options = {},
+): Promise<TelegramAnimationMedia> {
+  const buffer = typeof source === 'string'
+    ? new Uint8Array(await runtimeFileIO.readBytes(source))
+    : new Uint8Array(source)
+  if (buffer.length === 0)
+    throw new Error('animation: empty source')
+
+  // 尺寸/时长只取决于**源**容器头，命中缓存时也一样（不必再解析 mp4）
+  const meta = parseAnimationMeta(buffer) ?? { width: 0, height: 0, duration: 1 }
+  if (!meta.width || !meta.height)
+    logger.warn('[animation] cannot read source dimensions, animation will be sent without width/height')
+
+  const dir = cacheDir()
+  const cachePath = dir && options.cacheKey ? joinPath(dir, `${options.cacheKey}.mp4`) : undefined
+  if (cachePath) {
+    const cached = await readCachedMp4(cachePath)
+    if (cached) {
+      logger.debug(`[animation] cache hit (${cached.length}B, 0 ffmpeg): ${cachePath}`)
+      return { data: cached, mime: 'video/mp4', ...meta }
+    }
+  }
+
   const input = await temp.createTempFile({ postfix: '.gif' })
   const output = await temp.createTempFile({ postfix: '.mp4' })
 
   try {
-    const buffer = typeof source === 'string'
-      ? new Uint8Array(await runtimeFileIO.readBytes(source))
-      : new Uint8Array(source)
-    if (buffer.length === 0)
-      throw new Error('animation: empty source')
-
     await runtimeFileIO.write(input.path, buffer)
     logger.debug(`[animation] converting ${buffer.length}B → mp4`)
 
@@ -148,9 +223,9 @@ export async function toTelegramAnimationMp4(source: Uint8Array | string): Promi
     if (mp4.length === 0)
       throw new Error('animation: ffmpeg produced an empty mp4')
 
-    const meta = parseAnimationMeta(buffer) ?? { width: 0, height: 0, duration: 1 }
-    if (!meta.width || !meta.height)
-      logger.warn('[animation] cannot read source dimensions, animation will be sent without width/height')
+    // 落缓存是 best-effort：失败只记日志，绝不影响本次发送
+    if (cachePath && dir)
+      await storeCachedMp4(dir, cachePath, mp4)
 
     logger.debug(`[animation] mp4 ready: ${mp4.length}B ${meta.width}x${meta.height} ${meta.duration}s`)
     return { data: mp4, mime: 'video/mp4', ...meta }
@@ -160,6 +235,7 @@ export async function toTelegramAnimationMp4(source: Uint8Array | string): Promi
     throw e
   }
   finally {
+    // 临时文件用完即删；**缓存产物不在这里删**（它在 CACHE_DIR，由 sweeper 按 TTL 回收）
     await input.cleanup()
     await output.cleanup()
   }

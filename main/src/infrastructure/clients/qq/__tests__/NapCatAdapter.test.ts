@@ -532,6 +532,31 @@ describe('napCatAdapter', () => {
       expect(onPoke).toHaveBeenCalledWith('60', '60', '70')
     })
 
+    it('should pass the QQ poke action text through as a 4th meta arg', () => {
+      const onPoke = mock()
+      adapter.on('poke', onPoke)
+      // QQ 的自定义动作（「拍了拍」）藏在 raw_info 的 nor 串里
+      triggerClientEvent('notice.notify.poke', {
+        group_id: 50,
+        user_id: 60,
+        target_id: 70,
+        sub_type: 'poke',
+        raw_info: [{ type: 'nor', str: '  ' }, { type: 'nor', str: '拍了拍' }],
+      })
+      expect(onPoke).toHaveBeenCalledWith('50', '60', '70', { subType: 'poke', action: '拍了拍' })
+
+      // poke_name 直给的实现也要认
+      triggerClientEvent('notice.notify.poke', { user_id: 60, target_id: 70, poke_name: '抱了抱' })
+      expect(onPoke).toHaveBeenLastCalledWith('60', '60', '70', { subType: '', action: '抱了抱' })
+
+      // 什么动作信息都没有：保持 3 参数形状（老监听器不受影响）
+      onPoke.mockClear()
+      triggerClientEvent('notice.notify.poke', { group_id: 50, user_id: 61, target_id: 71, sub_type: 'poke' })
+      expect(onPoke).toHaveBeenCalledTimes(1)
+      expect(onPoke.mock.calls[0]).toHaveLength(4)
+      expect(onPoke.mock.calls[0][3]).toEqual({ subType: 'poke', action: '' })
+    })
+
     it('should handle input status notices', () => {
       const onInputStatus = mock()
       adapter.on('input.status', onInputStatus)

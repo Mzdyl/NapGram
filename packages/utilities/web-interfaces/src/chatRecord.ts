@@ -63,7 +63,26 @@ export interface ChatRecordMessage {
   time: number
   text: string
   images: string[]
+  /**
+   * 可点链接（目前只有内层合并转发）。
+   *
+   * `text` 里同时保留了 {@link NESTED_FORWARD_LABEL} 的死文本（给不走 JS 的消费方 /
+   * 字符串断言用），页面渲染时用链接替掉那段文字 —— 否则同一行会出现两次。
+   */
+  links?: ChatRecordMessageLink[]
 }
+
+export interface ChatRecordMessageLink {
+  label: string
+  /** 站内相对链接：同一查看页换个 uuid */
+  url: string
+}
+
+/** 内层（嵌套）合并转发在记录页的链接文字 */
+export const NESTED_FORWARD_LABEL = '[嵌套转发消息]'
+
+/** 一次最多解析这么多个内层 resId，防止一段转发里塞几百个 json 卡打爆数据库 */
+const MAX_NESTED_FORWARD_LOOKUPS = 20
 
 function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === 'object' && value !== null
@@ -176,12 +195,75 @@ export function createRateLimiter(max: number, windowMs: number) {
   }
 }
 
+export interface NormalizeForwardOptions {
+  /** 内层合并转发的 resId → `ForwardMultiple.id`（uuid）。查不到就退化成死文本 */
+  resolveForwardUuid?: (resId: string) => string | undefined
+}
+
+/** 站内私聊/群里的查看页链接，和 TG 按钮指向的是同一个页面 */
+function nestedForwardLink(uuid: string): ChatRecordMessageLink {
+  return { label: NESTED_FORWARD_LABEL, url: `/chatRecord?uuid=${encodeURIComponent(uuid)}` }
+}
+
+/**
+ * 从一段里挖出「内层合并转发」的句柄。
+ *
+ * 两种形状都要认：
+ *  - 线上 QQ 的 json 段：`data` 是 JSON 字符串，解析出 `{ type: 'forward', resId }`；
+ *  - 我方 `processNestedForward` 改写后的形状：`{ type: 'forward', uuid }`（uuid 已落库）。
+ * 其余 json 卡一律返回 null（别把普通卡片的 `uuid` 字段当转发）。
+ */
+function extractNestedForward(segment: Record<string, any>, payload: Record<string, any>): { uuid: string, resId: string } | null {
+  const sources: Record<string, any>[] = []
+  const parsed = parseJsonPayload(payload.data)
+  if (isRecord(parsed))
+    sources.push(parsed)
+  sources.push(payload, segment)
+
+  const pick = (keys: string[]): string => {
+    for (const source of sources) {
+      for (const key of keys) {
+        const value = source?.[key]
+        if (typeof value === 'string' && value.trim())
+          return value.trim()
+      }
+    }
+    return ''
+  }
+
+  const uuid = pick(['uuid'])
+  const resId = pick(['resId', 'resid', 'res_id'])
+  if (!uuid && !resId)
+    return null
+  return { uuid, resId }
+}
+
+/** `payload.data` 可能是 JSON 字符串，也可能已经是对象 */
+function parseJsonPayload(raw: unknown): unknown {
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    if (!text.startsWith('{'))
+      return null
+    try {
+      return JSON.parse(text)
+    }
+    catch {
+      return null
+    }
+  }
+  return isRecord(raw) ? raw : null
+}
+
 /**
  * 把 `get_forward_msg` 的节点（`ForwardMessage`：`{ user_id, nickname, time, message }`）
  * 归一成查看页能直接渲染的形状。图片只保留可用的 URL —— NapCatAdapter 在
  * `getForwardMsg` 里已经做过一次媒体补全，拿不到 URL 的图片退化成 `[图片]`。
+ *
+ * 内层合并转发（转发里再套转发）以前只剩一句死文本 `[转发消息]`，`processNestedForward`
+ * 明明已经把 uuid 写进 JSON 了却没被用上；现在按 uuid（或 resId 反查到的 uuid）给一条
+ * 可点链接 `[嵌套转发消息] → /chatRecord?uuid=...`。
  */
-export function normalizeForwardNodes(nodes: unknown): ChatRecordMessage[] {
+export function normalizeForwardNodes(nodes: unknown, options: NormalizeForwardOptions = {}): ChatRecordMessage[] {
   if (!Array.isArray(nodes))
     return []
 
@@ -198,6 +280,7 @@ export function normalizeForwardNodes(nodes: unknown): ChatRecordMessage[] {
 
     const texts: string[] = []
     const images: string[] = []
+    const links: ChatRecordMessageLink[] = []
 
     for (const segment of segments) {
       if (typeof segment === 'string') {
@@ -243,13 +326,33 @@ export function normalizeForwardNodes(nodes: unknown): ChatRecordMessage[] {
         case 'file':
           texts.push(`[文件${payload.name ? `: ${payload.name}` : ''}]`)
           break
-        case 'forward':
-          texts.push('[转发消息]')
+        case 'forward': {
+          // 内层合并转发：能拿到 uuid（落库过）就给可点链接，拿不到才退回死文本
+          const nested = extractNestedForward(segment, payload)
+          const uuid = nested?.uuid || (nested?.resId ? options.resolveForwardUuid?.(nested.resId) ?? '' : '')
+          if (uuid) {
+            texts.push(NESTED_FORWARD_LABEL)
+            links.push(nestedForwardLink(uuid))
+          }
+          else {
+            texts.push('[转发消息]')
+          }
           break
+        }
         case 'json':
-        case 'markdown':
+        case 'markdown': {
+          const parsed = parseJsonPayload(payload.data)
+          const isForwardCard = isRecord(parsed) && String(parsed.type ?? '').toLowerCase() === 'forward'
+          const nested = isForwardCard ? extractNestedForward(segment, payload) : null
+          const uuid = nested?.uuid || (nested?.resId ? options.resolveForwardUuid?.(nested.resId) ?? '' : '')
+          if (uuid) {
+            texts.push(NESTED_FORWARD_LABEL)
+            links.push(nestedForwardLink(uuid))
+            break
+          }
           texts.push('[卡片消息]')
           break
+        }
         default:
           if (typeof payload.text === 'string' && payload.text.trim())
             texts.push(payload.text)
@@ -272,6 +375,7 @@ export function normalizeForwardNodes(nodes: unknown): ChatRecordMessage[] {
       time: Number(node.time) > 0 ? Number(node.time) * 1000 : Date.now(),
       text,
       images,
+      ...(links.length > 0 ? { links } : {}),
     })
   })
 
@@ -308,6 +412,51 @@ export async function resolveForwardInstanceId(entry: any): Promise<number | nul
  * 失效统一返回 `[]`（异常在适配器内部被吞掉），所以空数组必须当成“取不到”而不是
  * “没有内容”，给页面一个 `reason` 去显示「内容已过期或无法获取」。
  */
+/**
+ * 把这一页里出现的**内层**合并转发 resId 一次性翻成 uuid（`ForwardMultiple.id`）。
+ *
+ * `processNestedForward` 在转发时已经为内层 resId 插了一行，所以这里基本都能命中；
+ * 命不中（比如内层是订阅前的老转发）就返回空的解析器，页面退化成 `[转发消息]` 死文本。
+ * 查询失败只 warn 不抛：翻不出 uuid 不该让整页 500。
+ */
+async function resolveNestedForwardUuids(nodes: unknown): Promise<NormalizeForwardOptions> {
+  const resIds = new Set<string>()
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    if (!isRecord(node))
+      continue
+    const segments = Array.isArray(node.message)
+      ? node.message
+      : Array.isArray(node.content)
+        ? node.content
+        : []
+    for (const segment of segments) {
+      if (!isRecord(segment))
+        continue
+      const payload: Record<string, any> = isRecord(segment.data) ? segment.data : segment
+      const nested = extractNestedForward(segment, payload)
+      if (nested?.resId)
+        resIds.add(nested.resId)
+    }
+  }
+
+  const index = new Map<string, string>()
+  for (const resId of [...resIds].slice(0, MAX_NESTED_FORWARD_LOOKUPS)) {
+    try {
+      const row = await db.query.forwardMultiple.findFirst({
+        where: eq(schema.forwardMultiple.resId, resId),
+      })
+      const uuid = String((row as any)?.id ?? '').trim()
+      if (uuid)
+        index.set(resId, uuid)
+    }
+    catch (error) {
+      logger.warn(error, `[ChatRecord] failed to resolve nested forward resId=${resId}`)
+    }
+  }
+
+  return { resolveForwardUuid: resId => index.get(resId) }
+}
+
 async function loadForwardMessages(
   entry: any,
   instance: any,
@@ -330,7 +479,7 @@ async function loadForwardMessages(
       entry.fileName || undefined,
       { timeoutMs: FETCH_TIMEOUT_MS },
     )
-    const messages = normalizeForwardNodes(nodes)
+    const messages = normalizeForwardNodes(nodes, await resolveNestedForwardUuids(nodes))
     if (messages.length > 0) {
       forwardViewCache.set(entry.id, messages)
       return { messages }
@@ -390,6 +539,7 @@ body{background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMa
 .time{margin-left:auto;font-size:11px;color:var(--hint);white-space:nowrap}
 .text{margin-top:6px;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;font-size:15px}
 .text.muted{color:var(--hint)}
+.forward-link{display:inline-block;margin-top:6px;color:var(--link);font-size:14px;text-decoration:none;border-bottom:1px dashed currentColor;word-break:break-all}
 .pic{display:block;max-width:100%;max-height:60vh;border-radius:10px;margin-top:8px;background:#0001;cursor:zoom-in}
 </style>
 </head>
@@ -550,12 +700,30 @@ body{background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMa
     head.appendChild(time);
     card.appendChild(head);
 
-    if (message.text) {
+    var links = Array.isArray(message.links) ? message.links : [];
+    // 链接文字在 text 里也有一份（给不走 JS 的消费方），渲染时从正文里摘掉，避免重复两遍
+    var displayText = String(message.text || '');
+    links.forEach(function (link) {
+      if (link && typeof link.label === 'string' && link.label) displayText = displayText.split(link.label).join('');
+    });
+    displayText = displayText.trim();
+
+    if (displayText) {
       var text = document.createElement('div');
       text.className = 'text';
-      text.textContent = message.text;
+      text.textContent = displayText;
       card.appendChild(text);
     }
+
+    // 内层合并转发：链到同一个查看页，只换 uuid（服务端已 encodeURIComponent）
+    links.forEach(function (link) {
+      if (!link || typeof link.url !== 'string' || link.url.indexOf('/chatRecord?uuid=') !== 0) return;
+      var anchor = document.createElement('a');
+      anchor.className = 'forward-link';
+      anchor.href = link.url;
+      anchor.textContent = String(link.label || '[嵌套转发消息]');
+      card.appendChild(anchor);
+    });
 
     (message.images || []).forEach(function (url) {
       card.appendChild(renderImage(url));

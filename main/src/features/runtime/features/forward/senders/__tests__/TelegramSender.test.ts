@@ -763,6 +763,30 @@ describe('telegramSender', () => {
     expect(warnSpy.mock.calls.some(call => String(call[0]).includes('宽高比'))).toBe(true)
   })
 
+  it('skips the photo tier when width + height exceeds 10000', async () => {
+    const sender = new TelegramSender(mockInstance)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+    const onePixel = Uint8Array.from(atob(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    ), char => char.charCodeAt(0))
+    const tall = new Transformer(onePixel)
+    // 501 x 9600：比例 19.2（未越界），但 w+h = 10101 > 10000
+    tall.resize(501, 9600)
+    const tallPng = new Uint8Array(await tall.png())
+    const msg: any = {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'image', data: { file: 'tall.png' } }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('tall.png')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: tallPng, fileName: 'tall.png', fileMime: 'image/png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    expect(mockChat.client.sendMedia.mock.calls.map(call => call[1].type)).toEqual(['document'])
+    expect(warnSpy.mock.calls.some(call => String(call[0]).includes('宽+高'))).toBe(true)
+  })
+
   it('keeps the photo tier when dimensions cannot be read', async () => {
     const sender = new TelegramSender(mockInstance)
     const msg: any = {

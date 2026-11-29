@@ -209,6 +209,9 @@ function readMediaField<T>(pick: () => T, fallback: T): T {
   }
 }
 
+/** 投票选项最多列这么多行：再多就不是一条 TG/QQ 正文了，截断后报总数 */
+const POLL_OPTION_LIMIT = 10
+
 /**
  * 「这条媒体搬不过去」时的可读占位文案。
  *
@@ -229,13 +232,25 @@ export function describeUnreadableMedia(media: any): string {
       const name = parts.length > 1 && parts.every(part => /^[\u4E00-\u9FFF]/.test(part))
         ? parts.join('')
         : parts.join(' ')
-      return name ? `[名片] ${name}` : '[名片]'
+      // 电话是名片里最有用的一行（Q2TG `ForwardService.ts:851-857` 也打）：有就带上
+      const phone = asText(readMediaField(() => media.phoneNumber, ''))
+      const head = name ? `[名片] ${name}` : '[名片]'
+      return phone ? `${head}\n电话：${phone}` : head
     }
     case 'poll': {
       const question = asText(readMediaField(() => media.question, ''))
-      const count = readMediaField(() => media.answers?.length ?? 0, 0)
+      const answers = readMediaField(() => media.answers, [] as any[])
+      const options = (Array.isArray(answers) ? answers : [])
+        .map(answer => asText(readMediaField(() => answer?.text, '')))
+        .filter(Boolean)
       const label = question ? `[投票] ${question}` : '[投票]'
-      return count > 0 ? `${label}（${count} 个选项）` : label
+      // 只给「N 个选项」等于把投票内容整个丢掉（Q2TG `ForwardService.ts:844-850` 全文列出）。
+      // 选项太多会撑爆一条消息，超过 10 项截断并报总数。
+      if (options.length === 0)
+        return label
+      const lines = options.slice(0, POLL_OPTION_LIMIT).map((option, index) => `${index + 1}. ${option}`)
+      const truncated = options.length > POLL_OPTION_LIMIT ? `\n…共 ${options.length} 项` : ''
+      return `${label}\n${lines.join('\n')}${truncated}`
     }
     case 'paid':
       return '[付费媒体]'
@@ -341,6 +356,10 @@ export class MessageConverter {
             data: {
               file: media,
               duration: media.duration,
+              // 下载闸门的判据（prepareMediaForQQ 在取字节前读它）：mtcute 的 Video 继承
+              // RawDocument/FileLocation，fileSize 就是 document 的原始字节数；不带下去
+              // 就只剩「先下载再看」这一条路，200MB 的视频会先整段落盘再被丢弃。
+              size: media.fileSize,
               ...spoilerField,
             },
           })

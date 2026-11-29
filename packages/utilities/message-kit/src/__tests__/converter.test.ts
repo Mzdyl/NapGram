@@ -188,6 +188,7 @@ describe('messageConverter', () => {
       media: {
         type: 'video',
         duration: 42,
+        fileSize: 123456,
       },
       sender: { id: 4, displayName: 'User' },
       chat: { id: 5, type: 'group', title: 'Chat' },
@@ -202,6 +203,8 @@ describe('messageConverter', () => {
         data: {
           file: tgMsg.media,
           duration: 42,
+          // 下载闸门（TG→QQ 视频 200MB）靠这个字段，不能丢
+          size: 123456,
         },
       },
     ])
@@ -1185,19 +1188,41 @@ describe('fromTelegram 的媒体存在性（不得产出空 content）', () => {
       .join('|')
   }
 
-  it('contact → [名片] 姓名', () => {
+  it('contact → [名片] 姓名（有电话就带上，Q2TG 同款）', () => {
     const converter = new MessageConverter()
     expect(placeholderText(converter, { type: 'contact', firstName: '张', lastName: '三' })).toBe('[名片] 张三')
     expect(placeholderText(converter, { type: 'contact', firstName: '', lastName: '' })).toBe('[名片]')
+    expect(placeholderText(converter, {
+      type: 'contact',
+      firstName: '张',
+      lastName: '三',
+      phoneNumber: '+86 138 0000 0000',
+    })).toBe('[名片] 张三\n电话：+86 138 0000 0000')
+    // 只有电话没有名字：电话也不许丢
+    expect(placeholderText(converter, { type: 'contact', phoneNumber: '110' })).toBe('[名片]\n电话：110')
   })
 
-  it('poll → [投票] 问题（N 个选项）', () => {
+  it('poll → 逐行列出选项（只给数量等于丢内容）', () => {
     const converter = new MessageConverter()
     expect(placeholderText(converter, {
       type: 'poll',
       question: '今天吃什么',
       answers: [{ text: '火锅' }, { text: '面条' }, { text: '沙拉' }],
-    })).toBe('[投票] 今天吃什么（3 个选项）')
+    })).toBe('[投票] 今天吃什么\n1. 火锅\n2. 面条\n3. 沙拉')
+    // 没有选项时保持一行标签
+    expect(placeholderText(converter, { type: 'poll', question: '有没有' })).toBe('[投票] 有没有')
+    expect(placeholderText(converter, { type: 'poll', answers: [{ text: 'A' }] })).toBe('[投票]\n1. A')
+  })
+
+  it('poll → 超过 10 个选项截断并报总数', () => {
+    const converter = new MessageConverter()
+    const answers = Array.from({ length: 13 }, (_, index) => ({ text: `选项${index + 1}` }))
+    const text = placeholderText(converter, { type: 'poll', question: '选一个', answers })
+
+    expect(text.startsWith('[投票] 选一个\n1. 选项1\n')).toBe(true)
+    expect(text).toContain('10. 选项10')
+    expect(text).not.toContain('11. 选项11')
+    expect(text.endsWith('\n…共 13 项')).toBe(true)
   })
 
   it('paid → [付费媒体]', () => {

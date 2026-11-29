@@ -128,6 +128,56 @@ describe('normalizeForwardNodes', () => {
     expect(normalizeForwardNodes(null)).toEqual([])
     expect(normalizeForwardNodes([{ message: [] }])[0].text).toBe('[空消息]')
   })
+
+  it('内层合并转发（processNestedForward 改写过的 uuid）输出可点链接', () => {
+    const messages = normalizeForwardNodes([
+      {
+        user_id: 10001,
+        nickname: '张三',
+        time: 1_700_000_000,
+        seq: 1,
+        message: [
+          { type: 'text', text: '看这个' },
+          { type: 'forward', data: JSON.stringify({ type: 'forward', uuid: 'uuid-9f3c' }) },
+        ],
+      },
+    ])
+
+    expect(messages[0].text).toBe('看这个[嵌套转发消息]')
+    expect(messages[0].links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-9f3c' }])
+  })
+
+  it('线上 QQ 的内层 json(resId) 用解析器翻成 uuid，翻不出来才退化成死文本', () => {
+    const jsonNode = (resId: string) => [{
+      user_id: 10001,
+      nickname: '张三',
+      time: 1_700_000_000,
+      seq: 1,
+      message: [{ type: 'json', data: JSON.stringify({ app: 'com.tencent.multimsg', meta: {}, type: 'forward', resId }) }],
+    }]
+
+    const resolved = normalizeForwardNodes(jsonNode('res-abc'), {
+      resolveForwardUuid: resId => (resId === 'res-abc' ? 'uuid-abc' : undefined),
+    })
+    expect(resolved[0].text).toBe('[嵌套转发消息]')
+    expect(resolved[0].links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-abc' }])
+
+    const unresolved = normalizeForwardNodes(jsonNode('res-abc'))
+    expect(unresolved[0].text).toBe('[卡片消息]')
+    expect(unresolved[0].links).toBeUndefined()
+  })
+
+  it('普通 json 卡片（不是 forward）不带链接', () => {
+    const messages = normalizeForwardNodes([{
+      user_id: 10001,
+      nickname: '张三',
+      time: 1_700_000_000,
+      message: [{ type: 'json', data: JSON.stringify({ app: 'com.tencent.miniapp', uuid: 'not-a-forward' }) }],
+    }])
+
+    expect(messages[0].text).toBe('[卡片消息]')
+    expect(messages[0].links).toBeUndefined()
+  })
 })
 
 describe('GET /api/forward/:uuid', () => {
@@ -182,6 +232,33 @@ describe('GET /api/forward/:uuid', () => {
 
     expect(response.statusCode).toBe(404)
     expect(response.json().success).toBe(false)
+  })
+
+  it('内层合并转发的 resId 翻成 uuid，响应里给出可点链接（不再只有死文本）', async () => {
+    state.entry = { ...state.entry, id: 'uuid-nested', resId: 'res-outer' }
+    const getForwardMsg = mock(async () => [
+      {
+        user_id: 10001,
+        nickname: '张三',
+        time: 1_700_000_000,
+        seq: 1,
+        message: [{ type: 'json', data: JSON.stringify({ type: 'forward', resId: 'res-inner' }) }],
+      },
+    ])
+    state.instance = { qqClient: { getForwardMsg } }
+    // 第一条 findFirst 查记录本身，后面那条查内层转发行
+    ;(findFirstMock as any).mockImplementation(async (args: any) =>
+      args?.where?.right === 'res-inner' ? { id: 'uuid-inner' } : state.entry,
+    )
+
+    const app = await createApp()
+    const response = await app.inject({ method: 'GET', url: '/api/forward/uuid-nested' })
+    await app.close()
+
+    const message = response.json().data.messages[0]
+    expect(message.text).toBe('[嵌套转发消息]')
+    expect(message.links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-inner' }])
+    ;(findFirstMock as any).mockImplementation(async () => state.entry)
   })
 
   it('NapCat 取不到时真的调用了 getForwardMsg，并返回 reason=content-unavailable', async () => {
@@ -360,7 +437,10 @@ describe('XSS 回归：消息内容只当数据', () => {
     expect(page.body).not.toContain('onerror=alert(1)')
     // 昵称 / 正文一律走 textContent
     expect(page.body).toContain('who.textContent = name')
-    expect(page.body).toContain('text.textContent = message.text')
+    expect(page.body).toContain('text.textContent = displayText')
+    // 内层转发链接也用 textContent + 白名单 href（只认本站 /chatRecord?uuid=）
+    expect(page.body).toContain('anchor.textContent = String(link.label')
+    expect(page.body).toContain("link.url.indexOf('/chatRecord?uuid=') !== 0")
     expect(page.body).not.toContain('innerHTML')
     expect(page.body).not.toContain('insertAdjacentHTML')
     expect(page.body).not.toContain('document.write')

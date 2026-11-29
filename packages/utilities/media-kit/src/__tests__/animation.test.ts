@@ -36,6 +36,7 @@ function createTempFile(options?: { postfix?: string }) {
 mock.module('../bun-file-io.js', () => ({ runtimeFileIO: fileIO }))
 
 mock.module('../shared-runtime.js', () => ({
+  env: { CACHE_DIR: '/cache', DATA_DIR: '/data' },
   getLogger: mock(() => logger),
   temp: { createTempFile, file: createTempFile },
 }))
