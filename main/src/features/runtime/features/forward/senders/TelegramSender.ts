@@ -178,6 +178,70 @@ function forwardElemToContent(segment: unknown): MessageContent | null {
   }
 }
 
+/**
+ * 「一次 Telegram API 调用」的重试器。由 ForwardFeature 注入（即 `executeTelegramSendWithRetry`，
+ * 只认 FLOOD_WAIT，最多 3 次）。
+ */
+export type TelegramCallRetry = <T>(call: () => Promise<T>) => Promise<T>
+
+/** `chat.client.*` 里每个方法各自就是一次 TG API 调用，失败即整体没落地 → 可以单独重放。 */
+const RETRYABLE_CLIENT_CALLS = new Set(['sendMedia', 'sendMediaGroup'])
+const FLOOD_RETRY_WRAPPED = Symbol.for('napgram.telegramChatFloodRetry')
+
+/**
+ * 把 FLOOD_WAIT 重试的**边界**收窄到「一次 API 调用」：只重放失败的那一次
+ * `chat.sendMessage` / `chat.client.sendMedia` / `chat.client.sendMediaGroup`。
+ *
+ * 为什么必须收窄：以前重试包在 `sendToTelegram` 外面，等于把整条 QQ 消息重跑一遍。
+ * 而卡片状态（`headerCardTried` / `headerCardDelivered`）是**每次调用**的局部变量，
+ * 重跑时又回到 false → 再发一张昵称卡；相册 / 语音 / 位置这些已经有回执的出口也会重发。
+ * 触发面是「卡片成功后某个出口抛 FLOOD_WAIT」：溢出文本、`[语音, 文本]` 的第二段、
+ * dice / location（后两者在 MediaSender 里没有 try/catch）。
+ *
+ * 现在这些出口的失败只影响自己那一次调用：重试回到同一个 await 点，宿主循环的
+ * `headerCardTried` / `mediaBatch` / `lastSent` 全都还是原来那份状态，卡片一条消息最多一张。
+ *
+ * 安全性：只重放 FLOOD_WAIT —— 服务端**拒绝**了这次请求、什么都没落地，重发不会多出消息；
+ * 「可能已经落地」的失败（网络超时等）仍然原样抛出，不由这里重试。
+ *
+ * 其它属性/方法原样转发，函数一律 bind 到**真实对象**上（`this` 不被 Proxy 换掉，
+ * mtcute 包装类的私有字段才不会炸）。返回的 facade 可重复套用（有幂等标记）。
+ */
+export function withFloodWaitRetry(chat: any, retry: TelegramCallRetry): any {
+  if (!chat || typeof chat !== 'object' || chat[FLOOD_RETRY_WRAPPED])
+    return chat
+
+  const retryingSendMessage = (...args: any[]) =>
+    retry(() => chat.sendMessage.apply(chat, args))
+
+  const rawClient = chat.client
+  const client = rawClient && typeof rawClient === 'object'
+    ? new Proxy(rawClient, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target)
+          if (typeof value !== 'function')
+            return value
+          if (typeof prop === 'string' && RETRYABLE_CLIENT_CALLS.has(prop))
+            return (...args: any[]) => retry(() => value.apply(target, args))
+          return value.bind(target)
+        },
+      })
+    : rawClient
+
+  return new Proxy(chat, {
+    get(target, prop) {
+      if (prop === FLOOD_RETRY_WRAPPED)
+        return true
+      if (prop === 'client')
+        return client
+      if (prop === 'sendMessage' && typeof target.sendMessage === 'function')
+        return retryingSendMessage
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
 export class TelegramSender {
   private readonly logger = getLogger('ForwardFeature')
   private readonly audioConverter: AudioConverter

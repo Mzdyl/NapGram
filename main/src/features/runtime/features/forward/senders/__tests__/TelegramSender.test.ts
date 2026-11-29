@@ -3,7 +3,7 @@ import { db } from '@napgram/db-kit'
 import { env } from '@napgram/env-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { forwardColorEmoji } from '../../utils/emoji.js'
-import { TelegramSender } from '../TelegramSender.js'
+import { TelegramSender, withFloodWaitRetry } from '../TelegramSender.js'
 
 mock.module('@napgram/db-kit', () => ({
   db: {
@@ -2023,5 +2023,150 @@ describe('telegramSender / 头部统一：卡片 + 内容，永远没有文字�
 
     expect(chat.sendMessage).toHaveBeenCalledTimes(2)
     expect(String(chat.sendMessage.mock.calls[1][0])).toBe(`${label()}\nhello`)
+  })
+})
+
+/**
+ * FLOOD_WAIT 重试的边界（C1：重试曾经把整条 `sendToTelegram` 重跑，卡片是局部状态，
+ * 所以重跑就会再发一张昵称卡、并把已落地的相册/语音/位置重发一遍）。
+ *
+ * 现在重试下沉到「一次 API 调用」：只重放失败的那一次 sendMessage / sendMedia /
+ * sendMediaGroup（`withFloodWaitRetry`）。下面每条都用真实 `sendToTelegram` 跑，
+ * 只把 transport 套一层与 ForwardFeature 同形状的 retry（不 sleep）。
+ */
+describe('telegramSender / FLOOD_WAIT 只重放失败的那一次调用（卡片不重发）', () => {
+  const pngBytes = Uint8Array.from(atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  ), char => char.charCodeAt(0))
+
+  const instance = { id: 1, flags: 0, tgBot: { downloadMedia: mock() } } as any
+  const groupPair = { id: 1, flags: 0, qqChatType: 'group' } as any
+  const mode = '10'
+  const label = () => `${forwardColorEmoji('q1')}QQUser:`
+
+  /** 与 ForwardFeature.executeTelegramSendWithRetry 同形状：只重试 FLOOD_WAIT，最多 3 次 */
+  const retryOnFlood = async <T>(call: () => Promise<T>): Promise<T> => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await call()
+      }
+      catch (error) {
+        const message = String((error as any)?.message ?? error)
+        if (!/FLOOD_WAIT[_\s]?(\d+)/i.test(message) || attempt >= 3)
+          throw error
+      }
+    }
+  }
+
+  let chat: any
+  let sender: TelegramSender
+
+  const send = async (content: any[], withRetry = true) => {
+    const target = withRetry ? withFloodWaitRetry(chat, retryOnFlood) : chat
+    return await sender.sendToTelegram(target, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content,
+    } as any, groupPair, undefined, mode)
+  }
+
+  const floodOnce = () =>
+    chat.client.sendMedia.mockImplementationOnce(() => Promise.reject(new Error('FLOOD_WAIT_2')))
+
+  beforeEach(() => {
+    chat = {
+      id: 100,
+      sendMessage: mock().mockResolvedValue({ id: 1 }),
+      client: {
+        sendMedia: mock().mockResolvedValue({ id: 2 }),
+        sendMediaGroup: mock().mockResolvedValue([{ id: 3 }]),
+      },
+    }
+    sender = new TelegramSender(instance)
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue(pngBytes)
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: pngBytes, fileName: 'a.png' })
+    spyOn((sender as any).fileNormalizer, 'isGifMedia').mockReturnValue(false)
+    spyOn((sender as any).fileNormalizer, 'ensureTelegramPhotoCompatible').mockImplementation(async (input: any) => input)
+  })
+
+  it('① 卡片成功、媒体第一次抛 FLOOD_WAIT：只重试媒体，卡片仍然只有 1 张', async () => {
+    floodOnce()
+
+    await send([{ type: 'image', data: { file: pngBytes } }])
+
+    // 卡片：只发一次（以前重跑整条消息会变成 2 张）
+    expect(chat.sendMessage).toHaveBeenCalledTimes(1)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(label())
+    // 媒体：失败 1 次 + 重试 1 次
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    // 重试的是同一个形态（photo），不是降级成 document
+    expect(chat.client.sendMedia.mock.calls[1][1]).toEqual(expect.objectContaining({ type: 'photo' }))
+    // 没有整条重跑 → 相册那一路没有被 second pass 再发一次
+    expect(chat.client.sendMediaGroup).not.toHaveBeenCalled()
+  })
+
+  it('① 对照组：不套重试时媒体 FLOOD_WAIT 走降级链（证明上面测到的是重试，不是降级）', async () => {
+    floodOnce()
+
+    await send([{ type: 'image', data: { file: pngBytes } }], false)
+
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(chat.client.sendMedia.mock.calls[1][1]).toEqual(expect.objectContaining({ type: 'document' }))
+  })
+
+  it('② dice 抛 FLOOD_WAIT：只重试骰子，卡片仍然只有 1 张', async () => {
+    floodOnce()
+
+    await send([{ type: 'dice', data: { emoji: '🎲' } }])
+
+    expect(chat.sendMessage).toHaveBeenCalledTimes(1)
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(chat.client.sendMedia.mock.calls[1][1]).toEqual({ type: 'dice', emoji: '🎲' })
+  })
+
+  it('② location 抛 FLOOD_WAIT：只重试位置，卡片仍然只有 1 张', async () => {
+    floodOnce()
+
+    await send([{ type: 'location', data: { latitude: 1, longitude: 2 } }])
+
+    expect(chat.sendMessage).toHaveBeenCalledTimes(1)
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(chat.client.sendMedia.mock.calls[1][1]).toEqual(expect.objectContaining({ type: 'geo' }))
+  })
+
+  it('③ caption 溢出的那段文本抛 FLOOD_WAIT：只重发文本，媒体不重发', async () => {
+    const longText = 'A'.repeat(1200)
+    chat.sendMessage
+      .mockResolvedValueOnce({ id: 1 }) // 卡片
+      .mockRejectedValueOnce(new Error('FLOOD_WAIT_1')) // 溢出文本第一次
+      .mockResolvedValue({ id: 2 })
+
+    await send([
+      { type: 'text', data: { text: longText } },
+      { type: 'image', data: { file: pngBytes } },
+    ])
+
+    // 媒体（相册/图片）只发一次：溢出文本的重试没有把整条消息带回去重跑
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
+    expect(chat.client.sendMediaGroup).not.toHaveBeenCalled()
+    // 卡片 + 溢出文本（失败）+ 溢出文本（重试）
+    expect(chat.sendMessage).toHaveBeenCalledTimes(3)
+    expect(String(chat.sendMessage.mock.calls[0][0])).toBe(label())
+    expect(String(chat.sendMessage.mock.calls[2][0])).toBe(String(chat.sendMessage.mock.calls[1][0]))
+  })
+
+  it('③ 对照组：[语音, 文本] 的第二段抛 FLOOD_WAIT，语音不会被重发', async () => {
+    spyOn((sender as any).audioConverter, 'prepareVoiceMedia').mockResolvedValue({ type: 'voice', file: pngBytes })
+    chat.sendMessage
+      .mockResolvedValueOnce({ id: 1 }) // 卡片
+      .mockRejectedValueOnce(new Error('FLOOD_WAIT_1')) // 正文第一次
+      .mockResolvedValue({ id: 2 })
+
+    await send([
+      { type: 'audio', data: { file: pngBytes } },
+      { type: 'text', data: { text: 'after voice' } },
+    ])
+
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
+    expect(chat.sendMessage).toHaveBeenCalledTimes(3)
   })
 })

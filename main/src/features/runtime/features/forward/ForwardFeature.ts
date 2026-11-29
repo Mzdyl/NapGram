@@ -20,7 +20,7 @@ import { findPairByQQWithChatType, findPairByTGWithChatType } from '../commands/
 import { MediaGroupHandler } from './handlers/MediaGroupHandler.js'
 import { classifySendFailure, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
 import { ForwardMediaPreparer } from './senders/MediaPreparer.js'
-import { TelegramSender } from './senders/TelegramSender.js'
+import { TelegramSender, withFloodWaitRetry } from './senders/TelegramSender.js'
 import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
 import { GroupMetaSyncService } from './services/GroupMetaSyncService.js'
 import { ForwardMapper } from './services/MessageMapper.js'
@@ -505,6 +505,19 @@ export class ForwardFeature {
     return null
   }
 
+  /**
+   * FLOOD_WAIT 重试的**边界 = 一次 Telegram API 调用**，不是一整条 QQ 消息。
+   *
+   * 以前这里包的是整条 `sendToTelegram`，重试 = 把整条消息重跑一遍：卡片状态
+   * （`headerCardTried` / `headerCardDelivered`）是那次调用的局部变量，重跑时又是 false，
+   * 于是再发一张昵称卡；已经落地的相册 / 语音 / 位置也跟着重发。
+   * 现在只把「失败的那一次 sendMessage / sendMedia / sendMediaGroup」重放，
+   * 宿主循环的状态原地不动 → 一条 QQ 消息依然最多一张卡片。
+   */
+  private wrapTelegramChatWithFloodRetry(chat: any): any {
+    return withFloodWaitRetry(chat, step => this.executeTelegramSendWithRetry(step))
+  }
+
   private async executeTelegramSendWithRetry<T>(task: () => Promise<T>): Promise<T> {
     const maxAttempts = 3
     let attempt = 0
@@ -521,7 +534,7 @@ export class ForwardFeature {
         }
 
         const waitMs = (floodWaitSeconds * 1000) + FLOOD_WAIT_BUFFER_MS
-        logger.warn(`[Forward][QQ->TG] FLOOD_WAIT ${floodWaitSeconds}s, pausing queue for ${waitMs}ms (attempt ${attempt}/${maxAttempts})`)
+        logger.warn(`[Forward][QQ->TG] FLOOD_WAIT ${floodWaitSeconds}s, retrying the failed send call after ${waitMs}ms (attempt ${attempt}/${maxAttempts})`)
         await this.sleep(waitMs)
       }
     }
@@ -536,7 +549,9 @@ export class ForwardFeature {
       if (waitMs > 0)
         await this.sleep(waitMs)
 
-      const result = await this.executeTelegramSendWithRetry(task)
+      // 这里**不再**包 executeTelegramSendWithRetry：整条任务重跑会重复发卡片/媒体。
+      // 重试已经下沉到单次 API 调用，见 wrapTelegramChatWithFloodRetry。
+      const result = await task()
 
       const minIntervalMs = this.getMinSendIntervalMs()
       queue.nextAvailableAt = Date.now() + minIntervalMs
@@ -1052,9 +1067,12 @@ export class ForwardFeature {
 
       let sentMsg: any
       try {
+        // 重试下沉到单次 API 调用：FLOOD_WAIT 只重放失败的那一次发送，
+        // 卡片 / 相册 / 语音 / 位置不会被整条重跑（见 wrapTelegramChatWithFloodRetry）。
+        const retryingChat = this.wrapTelegramChatWithFloodRetry(chat)
         sentMsg = await this.enqueueTelegramSend(() =>
           this.telegramSender.sendToTelegram(
-            chat,
+            retryingChat,
             msg,
             pair,
             replyToMsgId ? Number(replyToMsgId) : undefined,

@@ -51,6 +51,10 @@ const telegramMessageHandlerMocks = (() => ({
   instances: [] as any[],
 }))()
 
+const telegramSenderMocks = (() => ({
+  wrapChat: mock((chat: any) => chat),
+}))()
+
 mock.module('@napgram/db-kit', async () => ({
     db: {
     execute: mock().mockResolvedValue({ rows: [], rowCount: 1 }),
@@ -164,6 +168,9 @@ mock.module('../senders/TelegramSender.js', () => ({
   TelegramSender: class {
     sendToTelegram = mock().mockResolvedValue({ id: 999 })
   },
+  // ForwardFeature 用它在传输层套「单次调用」的 FLOOD_WAIT 重试；mock 必须镜像真实导出，
+  // 否则模块链接阶段就会报 "Export named 'withFloodWaitRetry' not found"。
+  withFloodWaitRetry: (chat: any, retry: any) => telegramSenderMocks.wrapChat(chat, retry),
 }))
 
 mock.module('../services/MessageMapper.js', () => ({
@@ -1637,6 +1644,60 @@ describe('forwardFeature', () => {
       const task = mock().mockRejectedValue(new Error('Network error'))
       await expect(exec(task)).rejects.toThrow('Network error')
       expect(task).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  /* ---- 重试边界：单次 API 调用，不是整条消息 ---- */
+  describe('FLOOD_WAIT 重试边界（只重放失败的那一次调用）', () => {
+    it('enqueueTelegramSend 不再整条重跑：任务只执行一次', async () => {
+      const { feature } = buildFeature()
+      spyOn(feature as any, 'sleep').mockResolvedValue(undefined)
+      const task = mock().mockRejectedValue(new Error('FLOOD_WAIT_5'))
+
+      await expect((feature as any).enqueueTelegramSend(task)).rejects.toThrow('FLOOD_WAIT_5')
+      // 以前这里会被 executeTelegramSendWithRetry 重跑 3 次 → 整条消息（卡片/相册）重发 3 遍
+      expect(task).toHaveBeenCalledTimes(1)
+    })
+
+    it('wrapTelegramChatWithFloodRetry 把「单次调用重试」交给 withFloodWaitRetry', async () => {
+      const { feature } = buildFeature()
+      spyOn(feature as any, 'sleep').mockResolvedValue(undefined)
+      const chat = { id: -100, sendMessage: mock() }
+      telegramSenderMocks.wrapChat.mockImplementation((target: any) => target)
+
+      const wrapped = (feature as any).wrapTelegramChatWithFloodRetry(chat)
+
+      expect(wrapped).toBe(chat)
+      expect(telegramSenderMocks.wrapChat).toHaveBeenCalledTimes(1)
+      expect(telegramSenderMocks.wrapChat.mock.calls[0][0]).toBe(chat)
+
+      // 传下去的 retry 就是 executeTelegramSendWithRetry：FLOOD_WAIT 会重试，其它错误直接抛
+      const retry = telegramSenderMocks.wrapChat.mock.calls[0][1]
+      const floodTask = mock()
+        .mockRejectedValueOnce(new Error('FLOOD_WAIT_3'))
+        .mockResolvedValue({ id: 7 })
+      await expect(retry(floodTask)).resolves.toEqual({ id: 7 })
+      expect(floodTask).toHaveBeenCalledTimes(2)
+
+      const brokenTask = mock().mockRejectedValue(new Error('NETWORK_TIMEOUT'))
+      await expect(retry(brokenTask)).rejects.toThrow('NETWORK_TIMEOUT')
+      expect(brokenTask).toHaveBeenCalledTimes(1)
+    })
+
+    it('handleQQMessage 用套了重试的 chat 调 sendToTelegram', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient } = buildFeature()
+      const wrappedMarker = { id: -100, marker: 'wrapped' }
+      telegramSenderMocks.wrapChat.mockImplementation(() => wrappedMarker)
+
+      qqClient.emit('message', createQqMessage({ id: 'wrapped-chat-1' }))
+      await waitFor(() => {
+        expect(feature.telegramSender.sendToTelegram).toHaveBeenCalled()
+      })
+
+      // 真正发消息的 chat 必须是套过重试的那一个（不是裸 chat）
+      expect(feature.telegramSender.sendToTelegram.mock.calls[0][0]).toBe(wrappedMarker)
     })
   })
 
