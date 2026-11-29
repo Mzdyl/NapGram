@@ -5,6 +5,7 @@ import type { CommandsFeature } from '../commands/CommandsFeature.js'
 import type { MediaFeatureSource } from './senders/mediaSource.js'
 import flags from '../../../../domain/constants/flags.js'
 import { recordFailure } from '../../../../shared/utils/failureLog.js'
+import { ensureNonEmptyContent } from '../../../../shared/utils/emptyContentFallback.js'
 import { bunEnv } from '../../../../shared/utils/runtime.js'
 import { inFlightTracker } from '../../../../shared/utils/inFlight.js'
 import { messageConverter } from '@napgram/message-kit'
@@ -1348,6 +1349,25 @@ export class ForwardFeature {
         catch (e) {
           logger.warn(`Invalid ignoreRegex for pair ${pair.id}: ${pair.ignoreRegex}`, e)
         }
+      }
+
+      // 空 content 兜底：一个段都没有时**绝不**把空消息交给发送层 —— 那边只会发一张
+      // 昵称卡片（正文 `[发送了消息]`），用户看到的就是「空壳」。
+      // 现场成因是 NapCat 整条丢掉不支持的元件（QQ 红包 = `ElementType.WALLET = 9`，
+      // `message: []` / `raw_message: ""`，`get_msg` 也补不回来，见
+      // `shared/utils/emptyContentFallback.ts` 的注释）。正常路径下转换器已经补过文案，
+      // 这里是**最后一道网**：转换器属于 `@napgram/message-kit` 的 dist，包没重编译时
+      // 只有这里能兜住，也顺手兜住其它适配器。
+      const emptyContentFallback = ensureNonEmptyContent(msg)
+      if (emptyContentFallback) {
+        logger.warn(
+          {
+            qqMsgId: String(msg.id ?? ''),
+            qqRoomId: String(msg.chat?.id ?? ''),
+            fallbackText: emptyContentFallback,
+          },
+          `[Forward][QQ->TG] 空 content（元素被 NapCat 丢弃），补一条占位文案发送：${emptyContentFallback}`,
+        )
       }
 
       // 填充 @ 提及的展示名称：优先群名片，其次昵称，最后 QQ 号

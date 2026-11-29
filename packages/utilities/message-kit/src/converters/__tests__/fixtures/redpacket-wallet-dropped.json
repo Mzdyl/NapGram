@@ -1,0 +1,22 @@
+{
+  "self_id": 993794095,
+  "user_id": 1020864007,
+  "time": 1795930243,
+  "message_id": 533998329,
+  "message_seq": 533998329,
+  "real_id": 533998329,
+  "message_type": "group",
+  "sender": {
+    "user_id": 1020864007,
+    "nickname": "若木",
+    "card": "",
+    "role": "member"
+  },
+  "raw_message": "",
+  "font": 14,
+  "sub_type": "normal",
+  "message": [],
+  "message_format": "array",
+  "post_type": "message",
+  "group_id": 1018676581
+}

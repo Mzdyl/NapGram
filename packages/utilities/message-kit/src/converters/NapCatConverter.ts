@@ -28,6 +28,16 @@ const CARD_TITLE_LIMIT = 40
  */
 const CQ_TAG = /\[CQ:([\w.-]+)((?:,[^\]]*)?)\]/g
 
+/**
+ * NapCat **整条丢掉元素**时的兜底文案（`message: []`，见 `fromNapCat` 的最后一道网）。
+ *
+ * 现场只有一个实例：QQ 红包 = `ElementType.WALLET (9)`，NapCat 只打一行
+ * `[未实现 (ElementType = 9)]`，`get_msg` / `get_group_msg_history` 回的都是空结构，
+ * 所以金额、祝福语、发件人都拿不到。文案里**必须**把「金额不可见」写出来 ——
+ * 光写 `[红包]` 会让用户以为桥接把金额吞了，实际是 QQ 端元素没被解析。
+ */
+const DROPPED_ELEMENT_TEXT = '[红包] 恭喜发财（NapCat 未解析的钱包元素，金额不可见）'
+
 /** CQ 段类型 → 可读标签。**只用于渲染占位**，不会造出真实媒体段。 */
 const CQ_TYPE_LABELS: Record<string, string> = {
   text: '文本',
@@ -210,6 +220,28 @@ export class NapCatConverter extends BaseConverter {
         'NapCat message produced no content segments; using fallback text',
       )
       content.push(this.textSegment(`[消息] 未识别的消息类型: ${uniqueTypes.join(',')}`))
+    }
+
+    // 最后一道网之二：段数组**整条为空**（`message: []`）。
+    //
+    // 这不是「用户发了个空消息」——QQ 客户端根本发不出空消息。真实成因是 NapCat 把
+    // 整个元素**丢掉**了：QQ 红包（`ElementType.WALLET = 9`）在 NapCat 侧只留一行
+    // `[未实现 (ElementType = 9)]`，OneBot 层推给我们的 `message` 就是 `[]`、
+    // `raw_message` 是空串，金额 / 祝福语 / 发件人一个字段都没有。
+    // 实测（2026-11-29 真机，群 1018676581）`get_msg` 与 `get_group_msg_history`
+    // 对同一条 id 回的是**完全一样的空结构** —— 桥接侧取不到任何补充数据，
+    // 真正的修复只能在 NapCat 侧补 `walletElement` 分支。
+    //
+    // 我们能做的是「不让它变成空壳」：空 content 到发送侧 = 一条只有昵称卡片的消息，
+    // 用户连「有个红包」都不知道。这里给一句可读、可检索的文案。
+    // 只认**显式空数组**：`undefined` / 空白 CQ 字符串属于畸形输入，交给上游的
+    // 转发层兜底（`ForwardFeature` 的 `ensureNonEmptyContent`），不在这里瞎猜。
+    if (content.length === 0 && Array.isArray(napCatMsg.message) && napCatMsg.message.length === 0) {
+      this.logger.warn(
+        { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type },
+        'NapCat message arrived with an empty segment array (element dropped, e.g. ElementType.WALLET); using red-packet fallback text',
+      )
+      content.push(this.textSegment(DROPPED_ELEMENT_TEXT))
     }
 
     // 接龙：整条消息换成 `[接龙] 主题 / 1. 张三 … / 共 N 人`。

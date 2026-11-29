@@ -268,11 +268,15 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   })
 
   // ── 8. 剩下的「正文为空」：以前会退化成 `🔴昵称:`，再往后是零宽字符（被判空）───
-  it('空消息（一个段都没转出来）：卡片正文是 `[发送了消息]`，不是昵称', async () => {
+  it('空消息（`message: []`，NapCat 把元素整条丢掉 = QQ 红包）：卡片正文是 `[红包] …`，不是昵称', async () => {
+    // 这条输入现在**不再**产出空 content：转换层对「显式空段数组」补了 `[红包]` 兜底文案
+    // （见 message-kit 的 `DROPPED_ELEMENT_TEXT`），因为真实链路上空数组只来自
+    // `ElementType.WALLET` 被丢弃。这里要守的仍然是不变量：1 个气泡、昵称只在卡片上。
     await send([])
 
     expect(bubbles()).toBe(1)
-    expect(cardBody()).toBe('[发送了消息]')
+    expect(cardBody()).toContain('[红包]')
+    expect(cardBody()).not.toContain('🔴')
     expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
     expectNoLabelAnywhere()
   })

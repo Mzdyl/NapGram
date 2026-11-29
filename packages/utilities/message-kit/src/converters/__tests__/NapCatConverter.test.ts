@@ -530,10 +530,55 @@ describe('napCatConverter', () => {
       expect(content.map(item => item.data.text)).toEqual(['hi', 'there'])
     })
 
-    it('an empty array produces no content at all (no garbage line)', () => {
-      expect(convert([])).toHaveLength(0)
+    it('an empty array still yields one visible placeholder (never an empty bubble)', () => {
+      // 以前这里返回空数组，理由是「空数组 = 没话可说」。但真实链路上空数组只有一种成因：
+      // NapCat 把整个元素丢掉了（QQ 红包 = `ElementType.WALLET = 9`），见
+      // `fixtures/redpacket-wallet-dropped.json`。空 content 到发送侧 = 一条只剩昵称
+      // 卡片的空壳，所以现在必须给一条可见文案。
+      expect(convert([])).toHaveLength(1)
+      expect(String(convert([])[0].data.text)).toContain('[红包]')
+      // 非数组的畸形输入（空白 CQ 串 / undefined）不在这里瞎猜，交给转发层兜底
       expect(convert('   ')).toHaveLength(0)
       expect(convert(undefined)).toHaveLength(0)
+    })
+  })
+
+  // 真实报文（2026-11-29 真机，群 1018676581，`message_id` 533998329 / 418192458）：
+  // QQ 红包到 NapCat 只剩一行 `[未实现 (ElementType = 9)]`（`ElementType.WALLET`），
+  // OneBot 层推给我们的 `message` 是 `[]`、`raw_message` 是 `""`，金额 / 祝福语全丢。
+  // `get_msg` 与 `get_group_msg_history` 对同一个 id 回的是完全一样的空结构 ——
+  // 桥接侧补不回来，但**绝不能**把空 content 交给发送层（那边会发成一张空卡片）。
+  describe('wallet element dropped by NapCat (message: [])', () => {
+    it('renders one readable `[红包]` placeholder instead of empty content', () => {
+      const text = fixtureTextOf('redpacket-wallet-dropped.json')
+
+      expect(text.startsWith('[红包]')).toBe(true)
+      // 金额不可见这件事必须说出来，否则用户会以为桥接把金额吞了
+      expect(text).toContain('金额不可见')
+    })
+
+    it('keeps sender / chat / timestamp intact so the message is still attributable', () => {
+      const converter = new NapCatConverter()
+      const result = converter.fromNapCat(loadFixture('redpacket-wallet-dropped.json'))
+
+      expect(result.id).toBe('533998329')
+      expect(result.sender).toEqual({ id: '1020864007', name: '若木', avatar: undefined })
+      expect(result.chat).toEqual({ id: '1018676581', type: 'group', name: undefined })
+      expect(result.timestamp).toBe(1795930243000)
+    })
+
+    it('does not invent a red packet for malformed inputs (blank string)', () => {
+      // 只有**显式空数组**才等于「有消息、元素被丢掉」；畸形输入留给转发层兜底
+      const converter = new NapCatConverter()
+      const blank = converter.fromNapCat({
+        message_id: 22,
+        message_type: 'group',
+        time: 1,
+        group_id: 1,
+        sender: { user_id: 1, nickname: 'N' },
+        message: '   ',
+      } as any)
+      expect(blank.content).toHaveLength(0)
     })
   })
 

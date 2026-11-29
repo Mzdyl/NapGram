@@ -525,6 +525,47 @@ describe('forwardFeature', () => {
       expect(qqClient.sendMessage).toHaveBeenCalledTimes(1)
     })
 
+    // 真实报文：群 1018676581 的 QQ 红包 533998329 / 418192458。NapCat 把
+    // `ElementType.WALLET (9)` 整个丢掉，OneBot 层给的 `message` 是 `[]`、
+    // `raw_message` 是 `""`，`get_msg` 回同样的空结构 —— 转换器补了文案，但
+    // `@napgram/message-kit` 吃的是 dist，这里必须自己兜住，否则又只剩一张昵称卡片。
+    it('空 content（QQ 红包被 NapCat 丢弃）时补一条 `[红包]` 文案并真的发出去', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient } = buildFeature()
+      const send = (feature as any).telegramSender.sendToTelegram
+
+      qqClient.emit('message', createQqMessage({ id: '533998329', content: [] }))
+
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+      const sent = send.mock.calls[0][1]
+      expect(sent.content).toHaveLength(1)
+      expect(String(sent.content[0].data.text)).toContain('[红包]')
+      // 兜底文案必须落到日志里（线上要能按 messageId 反查是哪种元素丢了）
+      expect(loggerMocks.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ qqMsgId: '533998329' }),
+        expect.stringContaining('空 content'),
+      )
+      // 发得出去，就不该再触发「消息内容为空，未发送」的 QQ 侧提示
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
+    })
+
+    it('content 缺失（畸形适配器）时补通用文案，绝不让发送层拿到空消息', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient } = buildFeature()
+      const send = (feature as any).telegramSender.sendToTelegram
+
+      qqClient.emit('message', createQqMessage({ id: 'no-content-1', content: undefined as any }))
+
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+      const sent = send.mock.calls[0][1]
+      expect(sent.content).toHaveLength(1)
+      // 连「是红包」都不知道时不许硬说红包
+      expect(String(sent.content[0].data.text)).not.toContain('[红包]')
+      expect(String(sent.content[0].data.text)).toContain('[消息]')
+    })
+
     it('skips self QQ messages', async () => {
       const { qqClient } = buildFeature()
       qqClient.emit('message', createQqMessage({ sender: { id: '88888', name: 'Self' } }))
