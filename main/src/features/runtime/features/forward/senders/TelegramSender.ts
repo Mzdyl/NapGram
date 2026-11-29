@@ -20,7 +20,7 @@ import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { formatSenderLabel } from '../utils/emoji.js'
 import { formatForwardBrief } from '../utils/forwardBrief.js'
-import { isTextTooLongError, materializeSelfAtMention, renderContent, separateQqFaceLink, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
+import { describeHeaderCardBody, isTextTooLongError, materializeSelfAtMention, renderContent, separateQqFaceLink, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
 import { MediaSender } from './MediaSender.js'
@@ -35,34 +35,21 @@ const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳',
 const TG_CAPTION_MAX_LENGTH = 1024
 
 /**
- * 昵称卡片那条消息的**正文**：Hangul Filler（U+3164，渲染为空白，但是一个**字母**）。
+ * 昵称卡片那条消息的正文：由 `describeHeaderCardBody(msg.content)` 给一句**可见**的话
+ * （`[发送了图片]` / `[转发了消息]` …，见 forward/utils/render.ts）。
  *
- * 为什么不是昵称：卡片本身就是身份（小字站点名 + 大字昵称 + 方头像），再把 `🔴昵称:`
- * 当正文写一遍，Telegram 会渲染成「预览卡在上、`🔴昵称:` 在下」——用户截图里的重复。
- * 为什么不是空串：`TelegramChat.sendMessage` 见到 `params.media` 会改走 `client.sendMedia`，
- * 正文就是 caption；网页预览必须挂在一条**非空**消息上，空串连预览一起没。
+ * 历史（别再走回去）：`U+200B` 零宽空格 → `U+3164` Hangul Filler 两版都被 Telegram 判空，
+ * 线上实测 `400 MESSAGE_EMPTY`（2026-11-29T13:30:44Z，QQ 报文 `"message": []`，
+ * 卡片正文就是那个不可见字符）。
  *
- * **为什么不能是 U+200B（零宽空格）**：服务端把它当空白裁掉，`messages.sendMedia`
- * 直接回 `400 MESSAGE_EMPTY`，整张卡片一条都没落地 —— 生产日志里 7 次
- * （2026-11-29T05:01:11Z 合并转发、05:04:47Z 位置…）。卡片失败后昵称退回文字头，
- * 于是用户看到「转发简报 / 位置」顶着 `🔴若木:`，而别的消息都有卡片。
- * U+3164 是韩文填充符（Unicode 类别 Lo），任何 trim 都不会吃掉它，宽度又接近零。
+ * 逐层查过之后，判空发生在**服务端**，不是我们自己的代码：
+ *   - mtcute 不 trim 纯字符串正文：`_normalizeInputText` 对 string 直接 `return [input, undefined]`
+ *     （normalize-text.js:20-25），只有 `{text, entities}` 才走 `trimStart()/trimEnd()`（同文件 :47-56）；
+ *   - 就算走 JS 的 `trim()`，六个候选（U+200B/U+3164/U+2800/U+00AD/U+2063/U+115F）实测
+ *     裁剪后长度都还是 1，NFKC 也不改它们 —— 所以「换个更隐蔽的字符就能过」这条推理站不住；
+ *   - 结论：Telegram 对「整条正文没有任何可见字形」有自己的判据，不可见字符一律算空。
+ *     因此正文必须是用户**看得见**的字。
  */
-export const HEADER_CARD_BODY = '\u3164'
-
-/**
- * Telegram 判「正文为空」：`messages.sendMedia` 带 `inputMediaWebpage` 时正文被裁空 →
- * `400 MESSAGE_EMPTY`。mtcute 的 RpcError 把码放在 `text`、整句放在 `message`，两处都认。
- */
-export function isEmptyBodyError(error: unknown): boolean {
-  if (!error)
-    return false
-  const text = [
-    String((error as any)?.text ?? ''),
-    String((error as any)?.message ?? ''),
-  ].join(' ')
-  return /MESSAGE_EMPTY/i.test(text)
-}
 
 /**
  * 合并转发的取内容预算。超过就不等了：正文保持空，渲染成 `[转发消息]`，
@@ -549,10 +536,14 @@ export class TelegramSender {
      * caption / 正文里」的唯一真相，不依赖某个分支记得清变量。
      * 失败隔离：卡片发不出去只 warn，昵称退回文字头，媒体照发（绝不让身份信息一起消失）。
      *
-     * 正文：只放**用户自己的正文**，没有正文就放 `HEADER_CARD_BODY`（不可见占位符）。
+     * 正文：**用户自己的正文**；用户这条消息没有可见文字时，用 `describeHeaderCardBody()`
+     * 按内容类型给一句人话（`[发送了图片]` / `[转发了消息]` …）。
      * 以前这里是 `body || label`：任何「正文为空」的消息（空的 content、空文本段、
      * 只剩被吃掉的 reply 段）都会把 `🔴昵称:` 写成卡片那条的正文 —— 卡片（网页预览）在上、
-     * 这行正文在下，就是用户截图那个重复。身份已经在卡片里，正文只需要一个不可见载体。
+     * 这行正文在下，就是用户截图那个重复。
+     * 上一版又改用不可见字符（U+200B → U+3164）当占位，两版都被 Telegram 判空
+     * （`messages.sendMedia` 的 caption 裁完是空串 → `400 MESSAGE_EMPTY`，卡片整条不落地）。
+     * 可见文案既不可能被判空，用户也不用猜「这条为什么只有一张卡」。
      *
      * @param body 卡片那条消息要带的正文字（纯文本消息把自己的正文挂上来；带媒体时留空）
      * @returns 卡片是否落地 —— false 时调用方按「昵称退回文字头」处理，本函数不碰正文
@@ -571,22 +562,9 @@ export class TelegramSender {
         return true
       }
       try {
-        return await deliver(body || HEADER_CARD_BODY)
+        return await deliver(body || describeHeaderCardBody(msg.content))
       }
       catch (e) {
-        // 不可见正文被服务端裁空（`MESSAGE_EMPTY`）时这张卡是**整条**发不出去的：
-        // 合并转发 / 位置 / 纯媒体这些正文本来就空的消息就只剩文字头。再试一次可见昵称，
-        // 宁可多一行昵称，也不让身份整条消失。
-        if (!body && isEmptyBodyError(e)) {
-          this.logger.warn(e, '[Forward] 昵称卡片的占位正文被判为空（MESSAGE_EMPTY），改用可见昵称重试一次')
-          try {
-            return await deliver(`${senderLabel}:`)
-          }
-          catch (e2) {
-            this.logger.warn(e2, '[Forward] 昵称卡片重试仍失败，昵称退回文字头（caption / 正文），媒体继续发送')
-            return false
-          }
-        }
         // 卡片没落地 → `pendingLabel` 原样留着，昵称退回文字头（caption / 正文 / 简报）
         this.logger.warn(e, '[Forward] 昵称卡片发送失败，昵称退回文字头（caption / 正文），媒体继续发送')
         return false
@@ -618,8 +596,9 @@ export class TelegramSender {
         }
         textParts = []
         // 纯文本：卡片就挂在这一条上（正文在上、预览卡在下）→ 总共 1 个气泡。
-        // 正文为空（空 content / 空文本段）时卡片那条的正文是零宽字符：昵称已经在卡片里，
-        // 绝不写成正文（那正是「卡片 + `🔴昵称:`」的重复）。
+        // 正文为空（空 content / 空文本段）时卡片那条的正文是**可见的类型文案**
+        // （`[发送了图片]` / `[发送了消息]` …）：昵称已经在卡片里，绝不写成正文
+        // （那正是「卡片 + `🔴昵称:`」的重复），也不再赌不可见字符（会被 Telegram 判空）。
         if (richHeaderUrl && pendingLabel && await sendHeaderCard(body))
           return
         // 到这里只有两种情形：压根没有卡片（没配 WEB_ENDPOINT / 富头被关掉），
@@ -885,29 +864,25 @@ export class TelegramSender {
     replyTo?: number,
     atMention?: SelfAtMentionTarget,
   ): Promise<any> {
-    // QQ 表情转发的形态：正文只有 `[/坚强]`，贴纸帖链接交给 `params.media` 的 webpage
-    // 描述符（`TelegramChat.sendMessage` → `sendMedia` → TL `inputMediaWebPage`，服务端
-    // 标 `manual` 预览，**正文里不需要出现 URL**），TG 渲染出一张「QQ 表情」卡，
-    // 点开就是那个表情本体。以前这里是反的：正文贴裸链接 + `disableWebPreview: true`
-    // 把卡关掉，用户只看到一条不能看的 `https://t.me/qq_face/266`。
+    // QQ 表情转发的形态：正文 `[/坚强]` + 一条**可见的** `t.me/qq_face/<贴纸帖>`。
+    // 上一版把链接藏进 `params.media` web-page 描述符（`TelegramChat.sendMessage` 认，
+    // chat.ts:22-30 → `client.sendMedia` → TL `inputMediaWebPage{optional:!required}`），
+    // 结果是一条预览都没出：`optional:true` 的语义是「服务端抓不到就静默丢掉」，
+    // 卡片就随着那次 `messages.sendMedia` 一起消失，只剩光秃秃的 `[/吃糖]`。
+    // 现在让 URL 留在正文里（`disableWebPreview` 不传 → TL `noWebpage:false`），
+    // 由 Telegram 自己抓 og:image 出图卡 —— 这是唯一被线上验证过能出卡的路子。
     const split = separateQqFaceLink(text)
-    const faceParams: any = {}
-    // 正文永远取摘掉链接后的版本（即使这条链接不出卡：它留在正文里只是一条噪音）
+    // 正文永远取摘掉链接后的版本，链接最后统一追加到**本条消息的末尾**（只留第一条）
     text = split.body
-    // `baseParams.media` 非空 = 昵称卡片（富头）已经占掉本条消息唯一的预览位：
-    // 再挂一张卡只会盖掉昵称，链接放回正文也出不了卡，所以那种情况直接不显示链接。
-    if (split.link) {
-      if (!baseParams?.media) {
-        if (text.length <= FACE_PREVIEW_CAPTION_LIMIT) {
-          // required:false → TL 的 `optional`：抓不到预览也不回 WEBPAGE_NOT_FOUND，消息照发
-          faceParams.media = { type: 'webpage', url: split.link, required: false }
-          faceParams.invert = true // 正文在上、卡片在下
-        }
-        else {
-          // `TelegramChat.sendMessage` 只在 caption ≤1000 字符时才走 sendMedia；长正文只能
-          // 把链接放回**首段**，让 TG 从可见 URL 自己抓卡片（续段关预览，不会出第二张卡）
-          text = `${split.link}\n${text}`
-        }
+    let faceLink = split.link
+    if (faceLink) {
+      // `baseParams.media` 非空 = 昵称卡片（富头）已经占掉本条消息唯一的预览位。
+      // 一条消息只能有一张预览卡，链接放回去既抢不到卡又只是一行噪音 → 不显示。
+      if (baseParams?.media) {
+        faceLink = undefined
+      }
+      else {
+        text = text ? `${text}\n${faceLink}` : faceLink
       }
     }
 
@@ -941,10 +916,13 @@ export class TelegramSender {
       )
     }
     let last: any = null
+    // 表情链接所在的那一段：预览必须开着（TG 从可见 URL 自己抓卡）。
+    // 第 2 段以后默认关预览 —— 否则每段都可能抓出第二张卡。
+    const faceChunk = faceLink ? chunks.findIndex(chunk => chunk.includes(faceLink!)) : -1
     for (let i = 0; i < chunks.length; i++) {
       const params: any = i === 0
-        ? { ...telegramSend.applyTelegramReplyTo(baseParams, replyTo), ...faceParams }
-        : { disableWebPreview: true }
+        ? { ...telegramSend.applyTelegramReplyTo(baseParams, replyTo) }
+        : (i === faceChunk ? {} : { disableWebPreview: true })
       // 只有带提及的那一段才发 `{ text, entities }`，其余仍是纯字符串
       const entities = chunkEntities[i] ?? []
       const payload: any = entities.length ? { text: chunks[i], entities } : chunks[i]

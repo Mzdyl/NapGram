@@ -117,11 +117,11 @@ export interface SplitQqFaceLink {
  * 为什么必须是可见文字（不能再赌不可见字符）：
  * - `TelegramChat.sendMessage` 见到 `params.media` 就走 `client.sendMedia`，正文成了 caption，
  *   服务端对「只有空白/不可见字符」的 caption 直接回 `400 MESSAGE_EMPTY`（线上日志实测：
- *   U+200B 与 U+3164 两版都整条卡片落地失败）；
- * - U+3164 的 Unicode 兼容分解是 `<compat> 0020`（HANGUL FILLER → SPACE），任何 NFKC
- *   归一化都会把它变成普通空格再被 trim 掉，所以「类别是 Lo、JS 的 trim 吃不掉」根本
- *   保不住它 —— 服务端那一层不是 JS 的 trim。
- * 换成一句可见的话，既不可能是空串，也不会被归一化吃掉，用户还看得懂。
+ *   U+200B 与 U+3164 两版都整条卡片落地失败，2026-11-29T13:30:44Z）；
+ * - 本地实测（bun）：六个候选 U+200B/U+3164/U+2800/U+00AD/U+2063/U+115F 经 JS `trim()`
+ *   与 `NFKC` 都不会变空 —— 也就是说「换一个 Unicode 类别更安全的不可见字符」推断不出
+ *   服务端会不会放行，只能靠线上试，而线上两次都是 400。别再把消息落地赌在不可见字符上。
+ * 换成一句可见的话（含字母/标点，任何裁剪逻辑都裁不掉），用户还看得懂。
  *
  * 口径：取**第一个非文本段**的类型（`[发送了图片]` 而不是 `[发送了消息]`）；
  * 纯文本消息由调用方把用户正文当卡片正文，返回值只在这条消息「没有可见文字」时才用到。
@@ -133,7 +133,10 @@ export function describeHeaderCardBody(content: MessageContent[] | undefined): s
     const data: any = (item as any)?.data ?? {}
     switch (type) {
       case 'image': {
-        const animated = data.isAnimated === true || data.isAnimated === 'true'
+        // `isAnimated` 只有部分适配器会标；NapCat 的普通 gif 图片没有这个字段，
+        // 所以再按文件名兜一次（`.gif` 就是动图，卡片正文不该写「图片」）。
+        const name = String(data.file ?? data.url ?? data.fileName ?? '')
+        const animated = data.isAnimated === true || data.isAnimated === 'true' || /\.gif(?:$|[?#])/i.test(name)
         return animated ? '[发送了动图]' : '[发送了图片]'
       }
       case 'video': {

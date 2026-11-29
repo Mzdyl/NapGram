@@ -2,7 +2,7 @@ import { bytesFromUtf8 } from '../../../../../../shared/utils/binary.js'
 import { messageConverter } from '@napgram/message-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { forwardColorEmoji } from '../../utils/emoji.js'
-import { HEADER_CARD_BODY, TelegramSender } from '../TelegramSender.js'
+import { TelegramSender } from '../TelegramSender.js'
 
 mock.module('@napgram/db-kit', () => ({
   db: {
@@ -124,7 +124,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('位置（venue）：卡片 + 地图，地图 caption 里没有昵称（只有高德回链）', async () => {
     await send([{ type: 'location', data: { lat: 31.2, lng: 121.4, title: '人民广场', address: '黄浦区' } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了地址]')
     const media = chat.client.sendMedia.mock.calls[0][1]
     expect(media).toEqual(expect.objectContaining({ type: 'venue' }))
     // 发 TG 的坐标是 WGS-84（不再等于 QQ 给的 GCJ 值）
@@ -142,7 +142,8 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
       { type: 'image', data: { file: pngBytes } },
     ])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    // `json` 地图卡被转换层折成 location 段 → 卡片正文说「地址」，预览图照发
+    expect(cardBody()).toBe('[发送了地址]')
     expect(chat.client.sendMedia.mock.calls.length + chat.client.sendMediaGroup.mock.calls.length).toBeGreaterThan(0)
     expectNoLabelAnywhere()
   })
@@ -153,7 +154,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
       { type: 'location', data: { lat: 31.2, lng: 121.4, title: '人民广场' } },
     ])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了地址]')
     // 用户正文在上，高德回链在下（回链是位置消息的固定尾巴，不是昵称）
     const lines = String(chat.client.sendMedia.mock.calls[0][2].caption).split('\n')
     expect(lines[0]).toBe('我在这')
@@ -175,7 +176,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
 
       // 纯文本：卡片和正文同一条，正文是卡片文案本身，不是 `🔴昵称:`
       expect(bubbles()).toBe(1)
-      expect(cardBody()).not.toBe(HEADER_CARD_BODY)
+      // 纯文本卡片消息：正文是卡片文案本身，绝不可能是占位符
       expect(cardBody()).toMatch(/^\[(红包|转账|QQ音乐|分享|QQ小程序|卡片消息)\]/)
       expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
       expectNoLabelAnywhere()
@@ -186,7 +187,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('文件：卡片 + 文档，caption 为空', async () => {
     await send([{ type: 'file', data: { file: '/tmp/a.zip', name: 'a.zip', file_size: '123' } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了文件]')
     expect(chat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'document' }))
     expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
     expectNoLabelAnywhere()
@@ -196,7 +197,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('合并转发：卡片 + 简报，简报里没有昵称', async () => {
     await send([{ type: 'forward', data: { id: 'res1' } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[转发了消息]')
     // 卡片 1 条 + 简报 1 条：简报第一行是「转发的消息记录」，前面没有昵称
     expect(chat.sendMessage).toHaveBeenCalledTimes(2)
     expect(String(chat.sendMessage.mock.calls[1][0])).not.toContain('QQUser')
@@ -207,7 +208,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('骰子：卡片 + 骰子（没有 caption 通道），不补文字头', async () => {
     await send([{ type: 'dice', data: { emoji: '🎲', value: 3 } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了骰子]')
     expect(chat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({ type: 'dice' }))
     expectNoLabelAnywhere()
   })
@@ -215,7 +216,8 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('石头剪刀布（TG 不支持，退文本）：卡片 + 文案，文案里没有昵称', async () => {
     await send([{ type: 'rps', data: { result: 3 } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    // 转换层把 rps 折成 dice 段 → 卡片正文 `[发送了骰子]`，骰子本体没有 caption 通道
+    expect(cardBody()).toBe('[发送了骰子]')
     expect(String(chat.sendMessage.mock.calls[1][0])).toBe('发来一个石头剪刀布：✊ 石头')
     expectNoLabelAnywhere()
   })
@@ -224,7 +226,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('语音 + 文本：卡片 + 语音 + 独立的文本段，两段都没有昵称', async () => {
     await send([{ type: 'record', data: { file: '/tmp/a.amr' } }, { type: 'text', data: { text: '说完这句' } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了语音]')
     expect(chat.client.sendMedia.mock.calls[0][2].caption).toBeUndefined()
     expect(String(chat.sendMessage.mock.calls[1][0])).toBe('说完这句')
     expectNoLabelAnywhere()
@@ -233,7 +235,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   it('文本 + 语音：文字进语音 caption，只剩用户正文', async () => {
     await send([{ type: 'text', data: { text: '先说这句' } }, { type: 'record', data: { file: '/tmp/a.amr' } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了语音]')
     expect(chat.client.sendMedia.mock.calls[0][2].caption).toBe('先说这句')
     expectNoLabelAnywhere()
   })
@@ -246,7 +248,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
       { type: 'image', data: { file: pngBytes } },
     ])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了图片]')
     expect(chat.client.sendMediaGroup).toHaveBeenCalledTimes(1)
     for (const item of chat.client.sendMediaGroup.mock.calls[0][1])
       expect(String((item as any).caption ?? '')).toBe('')
@@ -260,25 +262,25 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
       { type: 'image', data: { file: pngBytes } },
     ])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了图片]')
     expect(String(chat.client.sendMediaGroup.mock.calls[0][1][0].caption)).toBe('图集')
     expectNoLabelAnywhere()
   })
 
-  // ── 8. 剩下的「正文为空」：以前卡片那条的正文会退化成 `🔴昵称:` ─────────────
-  it('空消息（一个段都没转出来）：卡片正文是零宽字符，不是昵称', async () => {
+  // ── 8. 剩下的「正文为空」：以前会退化成 `🔴昵称:`，再往后是零宽字符（被判空）───
+  it('空消息（一个段都没转出来）：卡片正文是 `[发送了消息]`，不是昵称', async () => {
     await send([])
 
     expect(bubbles()).toBe(1)
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了消息]')
     expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
     expectNoLabelAnywhere()
   })
 
-  it('空文本段：同样只发卡片（正文零宽），不把昵称写成正文', async () => {
+  it('空文本段：同样只发卡片（正文 `[发送了消息]`），不把昵称写成正文', async () => {
     await send([{ type: 'text', data: { text: '   ' } }])
 
-    expect(cardBody()).toBe(HEADER_CARD_BODY)
+    expect(cardBody()).toBe('[发送了消息]')
     expectNoLabelAnywhere()
   })
 
