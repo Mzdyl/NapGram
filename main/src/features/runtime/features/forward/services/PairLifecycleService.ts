@@ -227,6 +227,14 @@ export function describePermanentTgChatError(error: unknown): string | null {
  *  - 只置 `PAIR_INACTIVE_FLAG`，**不**顺手写 `DISABLE_FORWARD` / `DISABLE_TG2Q`：
  *    读不到会话是同步侧的事实，转发开关另有发送失败那套（`PAIR_DEGRADED_FLAG`），
  *    轮询不越权改全局开关。
+ *  - 只这一位就够：转发入口（`ForwardFeature.shouldSkipInactivePair`）两个方向 +
+ *    插件发送都读 `isPairInactive()`，失效配对不会再有发送动作。**刻意**不叠
+ *    `DISABLE_FORWARD`：
+ *      1. 重新绑定只需清一位 —— 叠了的话漏清一个位，配对就永久停在「半失效」；
+ *      2. {@link clearPairInactive} 的硬停用护栏会把 `DISABLE_FORWARD` 当「不可复活」，
+ *         于是同步侧自己标的失效反而清不掉，`isPairRebindable()` 也会判成要 `/unbind`；
+ *      3. 真正的硬收尾（QQ 群解散、bot 被踢）走 `PairLifecycleService` 的
+ *         `markFlags`（含这两个位），语义不混。
  *  - **不删配对、不动 `Message`**（用户删群只标记，数据保守）。
  *  - 内存里的配对记录先改：DB 写失败时下一轮也不会再去撞同一个死目标 ——
  *    这正是「6 个解散的群每半小时刷 20 条 CHANNEL_PRIVATE」的来源。

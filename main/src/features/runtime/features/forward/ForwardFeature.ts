@@ -26,7 +26,7 @@ import { GroupMetaSyncService } from './services/GroupMetaSyncService.js'
 import { ForwardMapper } from './services/MessageMapper.js'
 import { PersonalPairProvisioner } from './services/PersonalPairProvisioner.js'
 import { PersonalSyncService } from './services/PersonalSyncService.js'
-import { PairLifecycleService } from './services/PairLifecycleService.js'
+import { isPairInactive, PairLifecycleService } from './services/PairLifecycleService.js'
 import { getTgFolderService } from './services/TgFolderService.js'
 import { ReplyResolver } from './services/ReplyResolver.js'
 import { resolveQQFlashPlaceholder } from './utils/flashPlaceholder.js'
@@ -81,6 +81,12 @@ export class ForwardFeature {
   private processedMsgIds = new Set<string>()
   /** 「找不到配对 → 丢包」的累计次数，随每条 warn 一起打出去当指标。 */
   private tgNoPairDrops = 0
+  /**
+   * 「配对已失效（`PAIR_INACTIVE_FLAG`）→ 挡下」的累计次数，按方向分开。
+   * 失效是持久状态，这里应该快速涨到一个固定值然后停住；持续上涨说明配对在
+   * 标失效之后又被复活了，或者标记没落库（两条都值得看一眼）。
+   */
+  private readonly inactivePairSkips = { qq2tg: 0, tg2qq: 0, plugin: 0 }
   /** chatId → 上次提示时间（5 分钟窗口）。 */
   private readonly noPairHintedAt = new Map<string, number>()
   /** QQ→TG 发送失败时已经提示过的 pair（避免 TG 侧挂掉时被整段消息刷屏）。 */
@@ -197,6 +203,14 @@ export class ForwardFeature {
       threadId,
       qqRoomId: pair.qqRoomId,
     })
+
+    // 失效配对不再转发（同步侧已置 PAIR_INACTIVE_FLAG）：配对指向的 QQ 群/好友已不可用，
+    // 下游 `handleTGMessage` 只会失败。挡在转换 / 插件事件之前，失效配对不产生任何下游动作。
+    if (this.shouldSkipInactivePair('tg2qq', pair, {
+      tgMsgId: String(tgMsg.id),
+      threadId: threadId ? threadId.toString() : 'none',
+    }))
+      return
 
     // 其他 bot 的消息：**默认转发**（Q2TG 的默认值就是转发），只有 DISABLE_FORWARD_OTHER_BOT
     // 置位才丢。位掩码取 pair 与 instance 的并集，与 TelegramMessageHandler.useQQHeaderImage 同款。
@@ -585,6 +599,42 @@ export class ForwardFeature {
   }
 
   /**
+   * 失效配对的转发闸门：`PAIR_INACTIVE_FLAG` 置位的配对，两个方向都不再发。
+   *
+   * 这个位以前只有同步循环认（`PersonalSyncService` 跳过标题/头像轮询），
+   * 转发路径一个字都没看 —— 于是用户把 TG 群删掉之后，8 条已标记失效的配对
+   * 仍在为每条 QQ 消息撞一次 `CHANNEL_PRIVATE`，10 分钟刷 12 条 ERROR，
+   * 然后被静默丢掉。挡在这里之后，失效配对的主路径发送直接归零。
+   *
+   * 日志刻意只用 `debug`：标失效本身（`markPairInactive`）已经 warn 过一次，
+   * 这里每条消息再 warn 一遍就只是把「12 条 ERROR」换成「12 条 WARN」的噪音。
+   *
+   * @returns true = 已挡下（调用方应立即 return）
+   */
+  private shouldSkipInactivePair(
+    direction: 'qq2tg' | 'tg2qq' | 'plugin',
+    pair: { id?: number, flags?: number | null, tgChatId?: any } | null | undefined,
+    context: Record<string, unknown> = {},
+  ): boolean {
+    if (!isPairInactive(pair))
+      return false
+
+    const skippedTotal = (this.inactivePairSkips[direction] += 1)
+    const tgChatId = (pair as any)?.tgChatId
+    logger.debug(
+      {
+        pairId: (pair as any)?.id,
+        tgChatId: tgChatId?.toString?.() ?? tgChatId ?? context.tgChatId,
+        direction,
+        ...context,
+        skippedTotal,
+      },
+      `[Forward] skipped ${direction} message: pair is marked inactive (PAIR_INACTIVE_FLAG), rebind to resume`,
+    )
+    return true
+  }
+
+  /**
    * 获取指定 pair 的昵称模式配置
    * 优先使用 pair 的配置，若为 null 则使用环境变量默认值
    */
@@ -667,6 +717,16 @@ export class ForwardFeature {
     msg: UnifiedMessage,
     options: { threadId?: number, replyToMsgId?: number } = {},
   ) {
+    // 插件发送也走同一道失效闸门：这条路径自己造 pair（id: 0，flags 取实例的），
+    // 手上没有真实配对记录，所以按 chat id 回查一次；查到且已失效就别发了
+    // （插件回调是最容易被漏掉的一条发送路径，群里删了以后它照样在撞 CHANNEL_PRIVATE）。
+    const targetPair = await this.resolvePairForTgChat(chat, options.threadId)
+    if (this.shouldSkipInactivePair('plugin', targetPair, {
+      tgMsgId: String((msg as any)?.id ?? ''),
+      threadId: options.threadId ?? 'none',
+    }))
+      return undefined
+
     const pair = {
       id: 0,
       apiKey: '',
@@ -674,6 +734,31 @@ export class ForwardFeature {
       tgThreadId: options.threadId,
     }
     return await this.telegramSender.sendToTelegram(chat, msg, pair, options.replyToMsgId, '00')
+  }
+
+  /**
+   * 插件发送路径没有真实配对对象，只能按 TG chat id 回查。
+   *
+   * 查不到、或 chat 压根没有 id（老调用方自己传的裸对象）→ 返回 undefined，
+   * 保持旧行为（照发）：这道闸门只负责「明确已被标失效」的配对。
+   */
+  private async resolvePairForTgChat(chat: any, threadId?: number): Promise<ForwardPairRecord | undefined> {
+    const chatId = chat?.id
+    if (chatId === undefined || chatId === null)
+      return undefined
+    try {
+      const tgChatId = BigInt(chatId)
+      const tgThreadId = threadId === undefined || threadId === null ? undefined : BigInt(threadId)
+      const pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, tgThreadId, tgThreadId === undefined)
+      if (pair || !tgThreadId)
+        return pair
+      // 话题 key 没有配对上时按群级 key 再查一次（与 processTelegramMessage 同款回落）
+      return await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true)
+    }
+    catch (error) {
+      logger.debug({ error, chatId: String(chatId) }, '[Forward][Plugin] failed to look up the pair for the TG chat')
+      return undefined
+    }
   }
 
   private toPluginSegments(contents: MessageContent[], platform: 'qq' | 'tg'): MessageSegment[] {
@@ -996,6 +1081,15 @@ export class ForwardFeature {
         logger.debug(`No TG mapping for QQ chat ${msg.chat.id}`)
         return
       }
+
+      // 失效配对（同步侧已置 PAIR_INACTIVE_FLAG：TG 群被用户删掉 / bot 被踢）不再转发。
+      // 位置选在「拿到 pair 之后、任何发送之前」：缓存的 getChat、回复解析、置名的探测
+      // 全都不用跑 —— 目标已经不在了，那些 RPC 只会失败。
+      if (this.shouldSkipInactivePair('qq2tg', pair, {
+        qqRoomId: String(msg.chat.id),
+        qqMsgId: String(msg.id),
+      }))
+        return
 
       // Publish gateway event (doesn't affect forwarding)
       try {

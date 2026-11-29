@@ -359,6 +359,9 @@ let findPairByQQWithChatType: any
 let findPairByTGWithChatType: any
 let ForwardFeature: any
 let MessageUtils: any
+let PAIR_INACTIVE_FLAG: number
+let isPairInactive: (pair: any) => boolean
+let clearPairInactive: (pair: any) => Promise<boolean>
 
 beforeAll(async () => {
   ({ db, eq, schema } = await import('@napgram/db-kit'));
@@ -366,6 +369,7 @@ beforeAll(async () => {
   ({ findPairByQQWithChatType, findPairByTGWithChatType } = await import('../../commands/utils/ForwardPairChatType.js'));
   ({ ForwardFeature } = await import('../ForwardFeature.js'));
   ({ MessageUtils } = await import('../utils/MessageUtils.js'));
+  ({ PAIR_INACTIVE_FLAG, isPairInactive, clearPairInactive } = await import('../services/PairLifecycleService.js'));
 })
 
 describe('forwardFeature', () => {
@@ -2161,5 +2165,128 @@ describe('forwardFeature', () => {
         bunEnv.NODE_ENV = originalNodeEnv
       }
     }, 5000)
+  })
+
+  /* ---- 失效配对闸门：PAIR_INACTIVE_FLAG 置位后三个发送路径都必须停 ---- */
+  describe('inactive pair gate (PAIR_INACTIVE_FLAG)', () => {
+    function qqMessageHandler(qqClient: any): Function {
+      return qqClient.on.mock.calls.find((call: any[]) => call[0] === 'message')[1]
+    }
+
+    function tgMessageHandler(bot: any): Function {
+      return bot.addNewMessageEventHandler.mock.calls[0][0]
+    }
+
+    it('drops the QQ→TG send for an inactive pair and only logs at debug', async () => {
+      const pair = createPair({ flags: PAIR_INACTIVE_FLAG })
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+
+      await qqMessageHandler(qqClient)(createQqMessage({ id: 'inactive-1' }))
+
+      // 发送、chat 解析、性能指标都不该发生：目标已经不在了
+      expect((feature as any).telegramSender.sendToTelegram).not.toHaveBeenCalled()
+      expect(tgBot.getChat).not.toHaveBeenCalled()
+      expect(performanceMonitorMocks.recordMessage).not.toHaveBeenCalled()
+      // 只打 debug（每条一条 warn 又变成噪音），带 pairId / tgChatId / 累计次数
+      expect(loggerMocks.debug).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pairId: 10,
+          tgChatId: '-100400',
+          direction: 'qq2tg',
+          qqMsgId: 'inactive-1',
+          skippedTotal: 1,
+        }),
+        expect.stringContaining('pair is marked inactive'),
+      )
+      expect(loggerMocks.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('pair is marked inactive'),
+      )
+    })
+
+    it('still forwards a healthy pair', async () => {
+      const pair = createPair()
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+
+      await qqMessageHandler(qqClient)(createQqMessage({ id: 'healthy-1' }))
+
+      expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+      expect(loggerMocks.debug).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('pair is marked inactive'),
+      )
+    })
+
+    it('drops TG→QQ for an inactive pair without reaching the QQ handler', async () => {
+      const pair = createPair({ flags: PAIR_INACTIVE_FLAG })
+      findPairByTGWithChatType.mockResolvedValue(pair)
+      const { tgBot } = buildFeature()
+
+      await tgMessageHandler(tgBot)(createTgMessage({ id: 7001 }))
+
+      expect(telegramMessageHandlerMocks.instances.at(-1).handleTGMessage).not.toHaveBeenCalled()
+      expect(loggerMocks.debug).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pairId: 10,
+          tgChatId: '-100400',
+          direction: 'tg2qq',
+          tgMsgId: '7001',
+          skippedTotal: 1,
+        }),
+        expect.stringContaining('pair is marked inactive'),
+      )
+    })
+
+    it('drops plugin sends whose TG chat resolves to an inactive pair', async () => {
+      const pair = createPair({ flags: PAIR_INACTIVE_FLAG })
+      findPairByTGWithChatType.mockResolvedValue(pair)
+      const { feature } = buildFeature()
+
+      const result = await (feature as any).sendPluginMessageToTelegram(
+        { id: -100400, sendMessage: mock() },
+        createQqMessage({ id: 'plugin-inactive-1' }),
+      )
+
+      expect(result).toBeUndefined()
+      expect((feature as any).telegramSender.sendToTelegram).not.toHaveBeenCalled()
+      expect(loggerMocks.debug).toHaveBeenCalledWith(
+        expect.objectContaining({ pairId: 10, tgChatId: '-100400', direction: 'plugin', skippedTotal: 1 }),
+        expect.stringContaining('pair is marked inactive'),
+      )
+    })
+
+    it('keeps plugin sends working when the chat has no id or no pair', async () => {
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      const { feature } = buildFeature()
+
+      const result = await (feature as any).sendPluginMessageToTelegram(
+        { sendMessage: mock() },
+        createQqMessage({ id: 'plugin-healthy-1' }),
+      )
+
+      expect(result).toEqual({ id: 999 })
+      expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+    })
+
+    it('resumes forwarding after a rebind clears the bit', async () => {
+      const pair = createPair({ flags: PAIR_INACTIVE_FLAG })
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, qqClient, tgBot } = buildFeature()
+      tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 501 }) })
+
+      await qqMessageHandler(qqClient)(createQqMessage({ id: 'before-rebind' }))
+      expect((feature as any).telegramSender.sendToTelegram).not.toHaveBeenCalled()
+
+      // 重新绑定只需清这一位：markPairInactive 没有叠 DISABLE_FORWARD，
+      // 所以 clearPairInactive 的硬停用护栏不会把它判成「不可复活」。
+      await clearPairInactive(pair)
+      expect(isPairInactive(pair)).toBe(false)
+
+      await qqMessageHandler(qqClient)(createQqMessage({ id: 'after-rebind' }))
+      expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+    })
   })
 })
