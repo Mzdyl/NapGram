@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import { createHash, randomBytes } from 'node:crypto'
 import { ApiResponse, db, eq, getLogger, schema } from './web-deps.js'
 import { registerDualRoute } from './web-http.js'
 import { createMessageBridgeContext } from './runtime-context.js'
@@ -13,13 +14,15 @@ import { TTLCache } from './web-cache.js'
  * 都回退到管理后台首页），所以这里直接由服务端渲染一个独立页面，并暴露
  * `GET /api/forward/:uuid` 给页面取数。
  *
- * 与已有的 `GET /api/messages/merged/:uuid`（messages.ts）的关系：两者都按
- * `ForwardMultiple.id` 查 `resId` 再走 `qqClient.getForwardMsg`，但后者：
- *   ① 直接返回 QQ 原始节点数组，没有 `{ success, data }` 包装；
- *   ② 拿不到 QQ 客户端时直接 500；
- *   ③ 实例写死 0。
- * 查看页需要稳定的成功/空/待拉取三态，所以不复用那个接口，改为复用同一套
- * 「查表 + getForwardMsg」路径，并把结果归一成发送者 / 文本 / 图片 / 时间。
+ * 旧的 `GET /api/messages/merged/:uuid`（messages.ts）已删除：无鉴权、实例写死 0、
+ * 直接吐 QQ 原始节点。本模块按 `fromPair.instanceId` 取实例并归一化。
+ *
+ * 安全约束（凭据 URL 一旦泄漏就是公开可读的）：
+ *   ① 响应不出现 `resId`，也不出现任何 QQ 号 —— 发送者只给「进程内随机盐 + sha256
+ *      前 8 位」的分组键，够归组/取色，且无法反推；
+ *   ② 接口与页面都 `cache-control: no-store`，并按 IP 做 60s / 30 次的内存限流；
+ *   ③ 记录带 `createdAt` 时超过 30 天返回 410「记录已过期」；
+ *   ④ 图片只放行 https + QQ 图片域名白名单，其余退化成 `[图片]` 占位。
  */
 
 const logger = getLogger('ChatRecord')
@@ -27,8 +30,29 @@ const FETCH_TIMEOUT_MS = 8000
 /** resId 对应的内容不会再变，短 TTL 只用来挡住连续刷新 */
 const forwardViewCache = new TTLCache<string, ChatRecordMessage[]>(60_000)
 
+/** 记录存活期：超过（且记录带 createdAt 时）就当作过期凭据 */
+const RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** 公开凭据接口的兜底限流：单 IP 60 秒 30 次 */
+const RATE_LIMIT_WINDOW_MS = 60_000
+const RATE_LIMIT_MAX_REQUESTS = 30
+/**
+ * 发送者分组键的进程内随机盐：同一进程内稳定（同一人多条消息仍能归组），
+ * 换实例/重启后换盐，避免拿这 8 位哈希去离线撞 QQ 号字典。
+ */
+const SENDER_KEY_SALT = randomBytes(16).toString('hex')
+
+/** QQ 图片 / 头像只会来自这些域名（含子域），其它主机一律当占位处理 */
+const ALLOWED_IMAGE_HOSTS = [
+  'qpic.cn', // gchat.qpic.cn / p.qpic.cn / c2cpicdw.qpic.cn
+  'qlogo.cn', // q1.qlogo.cn 头像
+  'gtimg.cn', // 腾讯图床
+  'qq.com', // 主域
+  'qq.com.cn', // multimedia.nt.qq.com.cn
+] as const
+
 export interface ChatRecordMessage {
   id: string
+  /** 不可逆分组键（8 位十六进制），只用于前端归组 / 头像取色，**不是** QQ 号 */
   senderId: string
   senderName: string
   /** 毫秒时间戳（QQ 节点里是秒） */
@@ -41,15 +65,111 @@ function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === 'object' && value !== null
 }
 
-function toImageUrl(value: unknown): string {
-  const url = typeof value === 'string' ? value.trim() : ''
-  if (!url)
+/** 8 位稳定分组键：前端拿它归组 / 取色，反推不出 QQ 号 */
+export function toSenderKey(value: unknown): string {
+  const raw = String(value ?? '').trim()
+  if (!raw)
     return ''
-  if (url.startsWith('//'))
-    return `https:${url}`
-  if (/^(https?:|data:)/i.test(url))
-    return url
-  return ''
+  return createHash('sha256').update(`${SENDER_KEY_SALT}:${raw}`).digest('hex').slice(0, 8)
+}
+
+function isAllowedImageHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '')
+  if (!host)
+    return false
+  return ALLOWED_IMAGE_HOSTS.some(suffix => host === suffix || host.endsWith(`.${suffix}`))
+}
+
+/**
+ * 只接受 https + 白名单主机。`javascript:` / `data:` / 任意第三方主机
+ * 一律返回空串，由调用方退化成 `[图片]` 占位。
+ */
+export function toImageUrl(value: unknown): string {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (!raw)
+    return ''
+  const candidate = raw.startsWith('//') ? `https:${raw}` : raw
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  }
+  catch {
+    return ''
+  }
+  if (parsed.protocol !== 'https:')
+    return ''
+  if (!isAllowedImageHost(parsed.hostname))
+    return ''
+  return parsed.href
+}
+
+/** `raw_message` 永远是 CQ 码字符串（napcatConvert.ts），只在没有图片时兜底用 */
+function stripCqCodes(raw: string): string {
+  return raw.replace(/\[CQ:[^\]]*\]/g, '').trim()
+}
+
+/**
+ * `ForwardMultiple` 表没有 `createdAt` 列（schema 只有 id/resId/fileName/fromPairId），
+ * 所以只在记录真的带时间戳时判过期，取值兼容 Date / 秒 / 毫秒。
+ */
+export function isForwardRecordExpired(entry: any, now = Date.now()): boolean {
+  const raw = entry?.createdAt ?? entry?.created_at
+  if (raw === null || raw === undefined || raw === '')
+    return false
+
+  const ts = raw instanceof Date
+    ? raw.getTime()
+    : typeof raw === 'number'
+      ? (raw < 1e12 ? raw * 1000 : raw)
+      : typeof raw === 'string'
+        ? Date.parse(raw)
+        : Number.NaN
+
+  if (!Number.isFinite(ts))
+    return false
+  return now - ts > RECORD_TTL_MS
+}
+
+interface RateLimitBucket {
+  count: number
+  resetAt: number
+}
+
+/** 内存固定窗口限流：够挡住凭据 URL 的批量刷新，不引 @fastify/rate-limit */
+export function createRateLimiter(max: number, windowMs: number) {
+  const buckets = new Map<string, RateLimitBucket>()
+  /** 每隔一个窗口清一次过期桶；桶数异常增长时也强制清一次，避免被 IP 洪水撑爆内存 */
+  const MAX_BUCKETS = 10_000
+  let nextSweepAt = 0
+
+  const sweep = (now: number) => {
+    for (const [key, bucket] of buckets) {
+      if (bucket.resetAt <= now)
+        buckets.delete(key)
+    }
+    nextSweepAt = now + windowMs
+  }
+
+  return {
+    /** true = 放行 */
+    hit(key: string, now = Date.now()): boolean {
+      if (now >= nextSweepAt || buckets.size > MAX_BUCKETS)
+        sweep(now)
+
+      const bucket = buckets.get(key)
+      if (!bucket || bucket.resetAt <= now) {
+        buckets.set(key, { count: 1, resetAt: now + windowMs })
+        return true
+      }
+      if (bucket.count >= max)
+        return false
+      bucket.count += 1
+      return true
+    },
+    get size(): number {
+      return buckets.size
+    },
+  }
 }
 
 /**
@@ -133,13 +253,17 @@ export function normalizeForwardNodes(nodes: unknown): ChatRecordMessage[] {
       }
     }
 
-    const text = texts.join('').trim()
-      || (typeof node.raw_message === 'string' ? node.raw_message.trim() : '')
-      || (images.length === 0 ? '[空消息]' : '')
+    // 纯图片节点不能退到 `raw_message`（那是 CQ 码串），否则图片上方会多出一行
+    // `[CQ:image,file=...,url=...]`；占位符同理，只在没有图片时出现。
+    const joinedText = texts.join('').trim()
+    const fallbackText = typeof node.raw_message === 'string' ? stripCqCodes(node.raw_message) : ''
+    const text = images.length > 0
+      ? joinedText
+      : (joinedText || fallbackText || '[空消息]')
 
     out.push({
       id: String(node.seq ?? node.message_id ?? node.id ?? `node-${index}`),
-      senderId: String(node.user_id ?? node.senderId ?? ''),
+      senderId: toSenderKey(node.user_id ?? node.senderId ?? ''),
       senderName: String(node.nickname ?? node.userName ?? node.sender_name ?? '').trim(),
       time: Number(node.time) > 0 ? Number(node.time) * 1000 : Date.now(),
       text,
@@ -363,7 +487,7 @@ body{background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMa
 
     var avatar = document.createElement('span');
     avatar.className = 'avatar';
-    var name = message.senderName || ('QQ ' + (message.senderId || ''));
+    var name = message.senderName || 'QQ 用户';
     avatar.textContent = (name || '?').slice(0, 1);
     avatar.style.background = avatarColor(String(message.senderId || name));
 
@@ -421,7 +545,7 @@ body{background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMa
     }
 
     showLoading();
-    fetch('/api/forward/' + encodeURIComponent(uuid), { headers: { accept: 'application/json' } })
+    fetch('/api/forward/' + encodeURIComponent(uuid), { headers: { accept: 'application/json' }, cache: 'no-store' })
       .then(function (response) {
         return response.json().catch(function () { return null; }).then(function (body) {
           if (!response.ok || !body || body.success === false) {
@@ -451,8 +575,26 @@ body{background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMa
 
 export default async function (fastify: FastifyInstance) {
   const messageBridgeContext = createMessageBridgeContext(fastify)
+  const limiter = createRateLimiter(RATE_LIMIT_MAX_REQUESTS, RATE_LIMIT_WINDOW_MS)
+
+  /** 凭据 URL 是公开的，按 IP 做兜底限流；超限直接 429 + retry-after */
+  const allowRequest = (request: FastifyRequest, reply: FastifyReply): boolean => {
+    const key = String((request as any).ip ?? (request as any).socket?.remoteAddress ?? 'unknown')
+    if (limiter.hit(key))
+      return true
+
+    reply.header('retry-after', String(Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)))
+    reply.code(429).send(ApiResponse.error('请求过于频繁，请稍后再试'))
+    return false
+  }
 
   fastify.get('/api/forward/:uuid', async (request: FastifyRequest, reply: FastifyReply) => {
+    reply.header('cache-control', 'no-store')
+    reply.header('x-content-type-options', 'nosniff')
+
+    if (!allowRequest(request, reply))
+      return
+
     const { uuid } = request.params as { uuid?: string }
     const id = String(uuid ?? '').trim()
 
@@ -470,13 +612,17 @@ export default async function (fastify: FastifyInstance) {
         return reply.code(404).send(ApiResponse.error('Forward record not found'))
       }
 
+      if (isForwardRecordExpired(entry)) {
+        return reply.code(410).send(ApiResponse.error('记录已过期'))
+      }
+
       const instanceId = Number((entry as any).fromPair?.instanceId ?? 0)
       const instance = messageBridgeContext.getInstance(Number.isFinite(instanceId) ? instanceId : 0)
       const { messages, reason } = await loadForwardMessages(entry, instance)
 
+      // 不返回 resId；senderId 已是不可逆分组键
       return ApiResponse.success({
         id: entry.id,
-        resId: entry.resId,
         messages,
         needFetch: messages.length === 0,
         ...(reason ? { reason } : {}),
@@ -489,8 +635,12 @@ export default async function (fastify: FastifyInstance) {
   })
 
   const pageHandler = async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!allowRequest(request, reply))
+      return
+
     reply.header('content-type', 'text/html; charset=utf-8')
     reply.header('cache-control', 'no-store')
+    reply.header('x-content-type-options', 'nosniff')
     return renderPage()
   }
 
