@@ -40,11 +40,6 @@ export type RecallPluginConfig = {
   recallMediaMarker?: string
   /** 编辑失败或拿不到原文时补发的新消息文案，默认 `🗑️ 此消息已被撤回` */
   recallFallbackNotice?: string
-  /**
-   * @deprecated 编辑留痕现在整段划线，不再截断原文（截断等于删掉内容）。
-   * 保留该字段只为兼容旧配置，取值不再影响行为。
-   */
-  recallTombstoneQuoteLimit?: number
 }
 
 const DEFAULT_RECALL_CONFIG: Required<RecallPluginConfig> = {
@@ -52,7 +47,6 @@ const DEFAULT_RECALL_CONFIG: Required<RecallPluginConfig> = {
   recallTombstonePlaceholder: '此消息已删除',
   recallMediaMarker: '🗑️ 对方已撤回',
   recallFallbackNotice: '🗑️ 此消息已被撤回',
-  recallTombstoneQuoteLimit: 200,
 }
 
 type RecallQqClient = PluginQqClientLike & {
@@ -291,11 +285,6 @@ function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
     typeof value === 'string' && value.trim() ? value.trim() : fallback
   )
 
-  const quoteLimitRaw = Number(input.recallTombstoneQuoteLimit)
-  const quoteLimit = Number.isFinite(quoteLimitRaw) && quoteLimitRaw >= 0
-    ? Math.floor(quoteLimitRaw)
-    : DEFAULT_RECALL_CONFIG.recallTombstoneQuoteLimit
-
   return {
     recallTombstone: typeof input.recallTombstone === 'boolean'
       ? input.recallTombstone
@@ -303,7 +292,6 @@ function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
     recallTombstonePlaceholder: text(input.recallTombstonePlaceholder, DEFAULT_RECALL_CONFIG.recallTombstonePlaceholder),
     recallMediaMarker: text(input.recallMediaMarker, DEFAULT_RECALL_CONFIG.recallMediaMarker),
     recallFallbackNotice: text(input.recallFallbackNotice, DEFAULT_RECALL_CONFIG.recallFallbackNotice),
-    recallTombstoneQuoteLimit: quoteLimit,
   }
 }
 
