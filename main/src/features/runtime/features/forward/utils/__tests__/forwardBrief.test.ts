@@ -218,6 +218,31 @@ describe('formatForwardBrief - 卡片（红包 / 转账 / 小程序）', () => {
     expect(line.preview).toBe('恭喜发财')
   })
 
+  it('labels a B站 / QQ音乐 分享 card as [分享] / [QQ音乐], never [红包]', () => {
+    // 正文那边（message-kit `NapCatConverter`）已经按落地域名定性，简报必须同一档标签
+    const BILIBILI = JSON.stringify({
+      app: 'com.tencent.miniapp_01',
+      prompt: '[QQ小程序]《绝区零》挽昼EP | Triple Threat',
+      meta: { detail_1: { appid: '1109937557', title: '哔哩哔哩', qqdocurl: 'https://bili2233.cn/oeL9HMS?share_medium=android' } },
+    })
+    const QQ_MUSIC = JSON.stringify({
+      app: 'com.tencent.miniapp_01',
+      prompt: '[QQ小程序]周杰伦 - 晴天',
+      meta: { detail_1: { title: 'QQ音乐', qqdocurl: 'https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV' } },
+    })
+
+    const lines = normalizeForwardMessages([
+      { userName: '张三', segments: [{ type: 'json', data: { data: BILIBILI } }] },
+      { userName: '李四', segments: [{ type: 'json', data: { data: QQ_MUSIC } }] },
+    ])
+
+    expect(lines[0].preview.startsWith('[分享] ')).toBe(true)
+    expect(lines[1].preview.startsWith('[QQ音乐] ')).toBe(true)
+    for (const line of lines) {
+      expect(line.preview).not.toContain('红包')
+    }
+  })
+
   it('labels an xml card that upstream flattened into an empty text segment', () => {
     // `forwardElemToContent` 把 xml 节点映射成 `{ type:'text', data:{ text:'' } }`，
     // 正文那边是 `[红包] …`，简报这边至少要是 `[卡片消息]` 而不是 `[消息]`

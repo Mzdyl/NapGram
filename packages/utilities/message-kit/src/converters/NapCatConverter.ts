@@ -74,13 +74,19 @@ const SERVICE_ID_KINDS: Record<string, CardKind> = {
 const TRANSFER_COPY = /转账|收款|付款|点击收取|com\.tencent\.pay\.transfer|\btransfer\b/i
 
 /**
- * 红包（强特征）：**文案本身得像红包**才敢叫红包。
+ * 红包（硬证据）：`brief` / 标题里直接写了「红包」，或者 app 就是 QQ 钱包红包。
  *
  * 只靠 `serviceID` / `appid` 不算数 —— 真实事故就是这么来的：
  * B 站视频/音乐分享卡片 `appid=1109937557`（`title=哔哩哔哩`）曾被硬编码成红包，
  * 用户看到「[红包] 《绝区零》挽昼EP | Triple Threat」。appid 不是稳定标识。
  */
-const REDPACKET_COPY = /红包|恭喜发财|大吉大利|拆红包|手气最佳|手气王|redpacket|red_packet|redbag|hongbao|com\.tencent\.pay\.(?:redpacket|hongbao)/i
+const REDPACKET_COPY = /红包|redpacket|red_packet|redbag|hongbao|com\.tencent\.pay\.(?:redpacket|hongbao)/i
+
+/** 红包文案的软证据：「恭喜发财，大吉大利」这类贺词本身也出现在别的场景，得配钱包特征。 */
+const REDPACKET_COPY_HINT = /恭喜发财|大吉大利|拆红包|手气最佳|手气王|领取红包/
+
+/** 钱包卡片特征：`serviceID=146` 或 h5 钱包域名。软证据 + 它才等于「红包」。 */
+const WALLET_CARD_HINT = /serviceID\s*=\s*["']?146\b|qianbao\.qq\.com|com\.tencent\.pay\./i
 
 /** 音乐分享：QQ音乐 / 网易云 / 酷狗 / 酷我 的落地域名或品牌名。 */
 const MUSIC_SHARE_HINT = /qqmusic|y\.qq\.com|music\.163\.com|kugou|kuwo|QQ音乐|网易云音乐|酷狗音乐|酷我音乐/i
@@ -500,8 +506,10 @@ export class NapCatConverter extends BaseConverter {
       return 'transfer'
     }
 
-    // 2) 红包：文案得像红包（转账已在上面分走）
-    if (REDPACKET_COPY.test(haystack)) {
+    // 2) 红包：文案得像红包（转账已在上面分走）。
+    //    贺词（恭喜发财…）单看不算，得配上钱包卡片特征 —— 否则一条「恭喜发财」标题的
+    //    普通卡片就会被打成红包，又是一次错强标签。
+    if (REDPACKET_COPY.test(haystack) || (REDPACKET_COPY_HINT.test(haystack) && WALLET_CARD_HINT.test(haystack))) {
       return 'redpacket'
     }
 

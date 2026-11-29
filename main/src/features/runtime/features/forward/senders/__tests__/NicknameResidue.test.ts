@@ -157,7 +157,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
     ['红包（xml）', { type: 'xml', data: { data: '<?xml version="1.0"?><msg serviceID="146" brief="[QQ红包]恭喜发财" url="http://qianbao.qq.com"><item><title>恭喜发财，大吉大利</title></item></msg>' } }],
     ['红包（json）', { type: 'json', data: { data: '{"app":"com.tencent.troop.redpacket","prompt":"[QQ红包]恭喜发财","meta":{}}' } }],
     ['转账（xml）', { type: 'xml', data: { data: '<?xml version="1.0"?><msg serviceID="146" brief="转账 ￥90"><item><title>转账 90.00 元</title></item></msg>' } }],
-    ['小程序（json）', { type: 'json', data: { data: '{"app":"com.tencent.miniapp_01","meta":{"detail_1":{"title":"哔哩哔哩","desc":"一个视频","qqdocurl":"https://b23.tv/x"}}}' } }],
+    ['小程序（json）', { type: 'json', data: { data: '{"app":"com.tencent.miniapp_01","meta":{"detail_1":{"title":"哔哩哔哩","desc":"一个视频","qqdocurl":"https://m.q.qq.com/a/s/x"}}}' } }],
   ]
 
   for (const [name, segment] of cardCases) {
@@ -167,7 +167,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
       // 纯文本：卡片和正文同一条，正文是卡片文案本身，不是 `🔴昵称:`
       expect(bubbles()).toBe(1)
       expect(cardBody()).not.toBe(HEADER_CARD_BODY)
-      expect(cardBody()).toMatch(/^\[(红包|转账|QQ小程序)\]/)
+      expect(cardBody()).toMatch(/^\[(红包|转账|QQ音乐|分享|QQ小程序|卡片消息)\]/)
       expect(cardParams().media).toEqual(expect.objectContaining({ type: 'webpage', size: 'small' }))
       expectNoLabelAnywhere()
     })
