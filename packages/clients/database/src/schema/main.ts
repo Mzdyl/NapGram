@@ -190,6 +190,28 @@ export const forwardPair = pgTable('ForwardPair', {
     uniqueApiKey: uniqueIndex('ForwardPair_apiKey_key').on(t.apiKey),
 }));
 
+/**
+ * 「上次处理到哪一条」的水位。
+ *
+ * NapCat 的 WebSocket **不会回放**断开期间的事件，部署停机（进程不存在）窗口里
+ * 到达的 QQ 消息，只要不主动拉历史就永久丢了。这张表按 (实例, 聊天) 记一行：
+ * `lastMsgTime` = 最后一条**处理过**的消息时间（毫秒），`lastMsgId` = 同一条的 ID。
+ *
+ * 两个字段都要：只比时间戳会漏掉同一毫秒内的后续消息（QQ 的 `time` 只有秒精度，
+ * 我们存 `timestamp` 毫秒），只比 ID 又没法按「30 分钟回看窗口」截断。
+ */
+export const forwardCatchupCursor = pgTable('ForwardCatchupCursor', {
+    id: serial('id').primaryKey(),
+    instanceId: integer('instanceId').notNull().references(() => instance.id, { onDelete: 'cascade' }),
+    qqChatType: text('qqChatType').default('group').notNull(),
+    qqRoomId: bigint('qqRoomId', { mode: 'bigint' }).notNull(),
+    lastMsgTime: bigint('lastMsgTime', { mode: 'number' }).notNull(),
+    lastMsgId: text('lastMsgId'),
+    updatedAt: timestamp('updatedAt').defaultNow().notNull(),
+}, (t) => ({
+    uniqueChat: uniqueIndex('ForwardCatchupCursor_instanceId_qqChatType_qqRoomId_key').on(t.instanceId, t.qqChatType, t.qqRoomId),
+}));
+
 export const forwardPairRelations = relations(forwardPair, ({ one, many }) => ({
     instance: one(instance, {
         fields: [forwardPair.instanceId],
