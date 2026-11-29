@@ -136,17 +136,35 @@ export class ForwardFeature {
 
     const threadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any).raw || tgMsg)
 
-    // fallback 的语义：只有「这条消息带话题（topic）」时才禁用 chat 级兜底，
-    // 否则话题消息会落进绑在 general 上的那个配对里；普通群里的普通回复
-    // （replyTo.replyToMsgId 不算话题，见 telegramMessage.getTelegramThreadId）不禁用。
+    // 配对是**整群**绑定的：`ForwardMap.byTG` 的键只有两种 —— 群级 `<chatId>`
+    // （pair.tgThreadId 为空，绝大多数配对长这样）和刻意绑到某个话题的
+    // `<chatId>:<threadId>`。所以话题消息用 `<chatId>:<threadId>` 精确查必然 miss：
+    // 线上 `-1002417838700:4731` 就是这样被当成「无配对」丢掉的，而同群的 4735
+    // 因为 threadId=undefined 走的是群级 key，正常发出。
+    // 下面的回落只在「消息确实带话题」时才补一次群级 key；普通消息的精确键本来
+    // 就是群级 key，走不到那里。注意这是**键**的回落，跟「普通回复被误判成话题」
+    // 那个修复无关（那个修复是 telegramMessage.getTelegramThreadId 不看
+    // replyTo.replyToMsgId，别回退它）。
     const allowTgPairFallback = !threadId
+    const tgChatId = BigInt(tgMsg.chat.id)
 
-    const pair = await findPairByTGWithChatType(
-      this.forwardMap,
-      BigInt(tgMsg.chat.id),
-      threadId,
-      allowTgPairFallback,
-    )
+    let pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, threadId, allowTgPairFallback)
+    if (!pair && threadId) {
+      // topic key miss → 去掉 `:threadId` 的群级 key 再查一次
+      // （即 `ForwardMap.findByTG` 的 chat 级兜底，`byTG.get(String(chatId))`）。
+      pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true)
+      if (pair) {
+        logger.debug(
+          {
+            originalKey: `${tgMsg.chat.id}:${threadId}`,
+            fallbackKey: String(tgMsg.chat.id),
+            pairId: pair.id,
+            qqRoomId: String(pair.qqRoomId),
+          },
+          '[Forward][TG->QQ] topic key miss, fell back to the chat-level pair',
+        )
+      }
+    }
     if (!pair) {
       // 以前这里是 debug：默认 LOG_LEVEL=info 时，TG 用户以为发了、其实在
       // 「找不到配对」这一行就没了，服务端一个字都没有。改成 warn，并带上
@@ -162,6 +180,8 @@ export class ForwardFeature {
           senderId: sender.id !== undefined ? String(sender.id) : undefined,
           senderName: sender.displayName ?? sender.username ?? undefined,
           allowFallback: allowTgPairFallback,
+          // 话题消息在丢弃前已经试过群级 key 回落，日志里要能看出来
+          topicChatFallbackTried: Boolean(threadId),
           droppedTotal: this.tgNoPairDrops,
         },
         `[Forward][TG->QQ] no QQ pair for TG chat ${tgMsg.chat.id} (thread ${threadId ? threadId.toString() : 'none'}), message dropped`,
@@ -390,7 +410,16 @@ export class ForwardFeature {
     // 用取值函数而不是实例：core-media 与本插件的 attach 由事件总线并发派发，
     // 构造期 instance.mediaFeature 可能还没赋值（语音/视频取不到字节的根因）。
     private readonly mediaSource?: MediaFeatureSource,
-    private readonly commands?: CommandsFeature,
+    /**
+     * 已弃用，仅为调用点签名兼容保留（core-forward 仍按旧签名传第 5 个参数）。
+     *
+     * `/mode` 的定义搬进命令表（registry/CommandCatalog.ts）后，本类不再需要 CommandsFeature：
+     * 以前这里拿 `instance.commandsFeature` 的**值快照**去 `registerCommand`，而 core-forward
+     * 与 core-commands 是并发 attach 的 —— forward 先到就是 undefined，`/mode` 永远不注册。
+     * 现在执行体由本类的 `modeCommandHandler` 提供，CommandsFeature 在调用时经
+     * `instance.forwardFeature` 惰性解析，构造顺序不再影响注册。
+     */
+    _commands?: CommandsFeature,
   ) {
     const pairs = instance.forwardPairs
     const isForwardMap = pairs && typeof (pairs as any).findByQQ === 'function' && typeof (pairs as any).findByTG === 'function'
@@ -449,18 +478,6 @@ export class ForwardFeature {
     )
     this.setupListeners()
     logger.info('ForwardFeature ✓ 初始化完成')
-
-    // Register commands
-    if (this.commands) {
-      this.commands.registerCommand({
-        name: 'mode',
-        aliases: ['模式'],
-        description: '控制昵称显示和转发开关 (QQ->TG/TG->QQ)',
-        usage: '/mode <nickname|forward> <00|01|10|11>',
-        handler: this.handleModeCommand,
-        adminOnly: true,
-      })
-    }
   }
 
   private sleep(ms: number): Promise<void> {
@@ -1131,6 +1148,14 @@ export class ForwardFeature {
       await MessageUtils.replyTG(this.tgBot, chatId, '更新失败，请查看日志', threadId)
     }
   }
+
+  /**
+   * `/mode` 的执行体（命令定义在 registry/CommandCatalog.ts，名字/别名/描述/usage/权限都在表里）。
+   *
+   * 对外只暴露这一个入口：CommandsFeature 在**调用时**从 `instance.forwardFeature` 取它，
+   * 因此 core-forward / core-commands 谁先 attach 都不会把 `/mode` 丢在中间。
+   */
+  public readonly modeCommandHandler = this.handleModeCommand
 
   private renderContent(content: MessageContent): string {
     switch (content.type) {

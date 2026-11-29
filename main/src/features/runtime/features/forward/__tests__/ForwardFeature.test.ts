@@ -114,8 +114,13 @@ mock.module('../../../../../shared/utils/index.js', () => ({
   },
 }))
 
+/* ThreadIdExtractor 的返回值：默认“不是话题消息”，个别用例改成话题 id */
+const threadIdExtractorState = (() => ({
+  threadId: undefined as bigint | undefined,
+}))()
+
 mock.module('../../commands/services/ThreadIdExtractor.js', () => ({
-  ThreadIdExtractor: class { extractFromRaw() { return undefined } },
+  ThreadIdExtractor: class { extractFromRaw() { return threadIdExtractorState.threadId } },
 }))
 
 mock.module('../../commands/utils/ForwardPairChatType.js', () => ({
@@ -368,6 +373,7 @@ describe('forwardFeature', () => {
     personalPairProvisionerMocks.instances.length = 0
     mapperMocks.instances.length = 0
     telegramMessageHandlerMocks.instances.length = 0
+    threadIdExtractorState.threadId = undefined
   })
 
 
@@ -391,10 +397,14 @@ describe('forwardFeature', () => {
         .toThrow('Forward map is not initialized')
     })
 
-    it('registers mode command when commands feature is provided', () => {
+    it('does not register /mode itself and exposes the handler for CommandsFeature', () => {
+      // /mode 的定义在 registry/CommandCatalog.ts。以前这里用 instance.commandsFeature 的
+      // 值快照内联 registerCommand，core-forward 与 core-commands 并发 attach 时会静默丢失。
       const commands = { registerCommand: mock() }
-      buildFeature(createInstance(), createTgBot(), createQqClient())
-      // Without commands, no registration — just a smoke test
+      const feature = new ForwardFeature(createInstance(), createTgBot(), createQqClient(), undefined, commands as any)
+      expect(commands.registerCommand).not.toHaveBeenCalled()
+      // 执行体仍然在本类里；CommandsFeature 调用时经 instance.forwardFeature 解析
+      expect(typeof (feature as any).modeCommandHandler).toBe('function')
     })
   })
 
@@ -742,6 +752,105 @@ describe('forwardFeature', () => {
         expect.objectContaining({ chatId: '-100400', droppedTotal: 1 }),
         expect.stringContaining('no QQ pair'),
       )
+    })
+
+    /* ---- 话题（topic）消息：配对是整群绑定的，按 <chatId>:<threadId> 查必然 miss ---- */
+
+    it('delivers a topic message when the chat only has a chat-level pair', async () => {
+      const pair = createPair()
+      threadIdExtractorState.threadId = 4731n
+      // 只有群级 key：带 threadId 的精确查找 miss，回落查找（threadId=undefined）命中
+      findPairByTGWithChatType.mockImplementation(async (_map: any, _chatId: any, thread: any) => (
+        thread === undefined ? pair : undefined
+      ))
+      const { tgBot } = buildFeature()
+      const handler = getTgHandler(tgBot)
+
+      await handler(createTgMessage({ id: 9001, chat: { id: -1002417838700 } }))
+
+      // 1) 先用 `<chatId>:<threadId>` 精确查，再用去掉 threadId 的群级 key 回落
+      expect(findPairByTGWithChatType).toHaveBeenNthCalledWith(
+        1,
+        expect.anything(),
+        -1002417838700n,
+        4731n,
+        false,
+      )
+      expect(findPairByTGWithChatType).toHaveBeenNthCalledWith(
+        2,
+        expect.anything(),
+        -1002417838700n,
+        undefined,
+        true,
+      )
+      // 2) 回落命中 → 消息没被当成「无配对」丢掉，进了 TG→QQ 发送流程
+      expect(telegramMessageHandlerMocks.instances.at(-1).handleTGMessage).toHaveBeenCalledTimes(1)
+      expect(loggerMocks.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('no QQ pair'),
+      )
+      // 3) 回落命中打 debug，带原 key 与回落 key
+      expect(loggerMocks.debug).toHaveBeenCalledWith(
+        expect.objectContaining({
+          originalKey: '-1002417838700:4731',
+          fallbackKey: '-1002417838700',
+          pairId: pair.id,
+        }),
+        expect.stringContaining('fell back to the chat-level pair'),
+      )
+    })
+
+    it('still drops a topic message when neither the topic nor the chat is paired', async () => {
+      threadIdExtractorState.threadId = 4731n
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      const { tgBot } = buildFeature()
+      const handler = getTgHandler(tgBot)
+
+      await handler(createTgMessage({ id: 9002, chat: { id: -1002417838700 } }))
+
+      // 两次查找都 miss：精确 key + 群级 key
+      expect(findPairByTGWithChatType).toHaveBeenCalledTimes(2)
+      expect(telegramMessageHandlerMocks.instances.at(-1).handleTGMessage).not.toHaveBeenCalled()
+      expect(loggerMocks.debug).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('fell back to the chat-level pair'),
+      )
+      expect(loggerMocks.warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          chatId: '-1002417838700',
+          threadId: '4731',
+          msgId: '9002',
+          allowFallback: false,
+          topicChatFallbackTried: true,
+          droppedTotal: 1,
+        }),
+        expect.stringContaining('no QQ pair'),
+      )
+    })
+
+    it('keeps the plain-reply path unchanged when the message carries no topic', async () => {
+      const pair = createPair()
+      threadIdExtractorState.threadId = undefined
+      findPairByTGWithChatType.mockResolvedValue(pair)
+      const { tgBot } = buildFeature()
+      const handler = getTgHandler(tgBot)
+
+      await handler(createTgMessage({ id: 9003 }))
+
+      // 没有话题语义 → 只查一次，参数与修复前完全一致（allowFallback = !threadId = true）
+      expect(findPairByTGWithChatType).toHaveBeenCalledTimes(1)
+      expect(findPairByTGWithChatType).toHaveBeenCalledWith(
+        expect.anything(),
+        -100400n,
+        undefined,
+        true,
+      )
+      // 也不该出现「回落」的 debug
+      expect(loggerMocks.debug).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('fell back to the chat-level pair'),
+      )
+      expect(telegramMessageHandlerMocks.instances.at(-1).handleTGMessage).toHaveBeenCalledTimes(1)
     })
 
     /* ---- 无配对不再静默丢弃 ---- */
@@ -1642,14 +1751,14 @@ describe('forwardFeature', () => {
       return bot.addEditedMessageEventHandler.mock.calls[0][0]
     }
 
-    it('registers the mode command when a commands feature is provided', () => {
+    it('no longer registers /mode through the deprecated commands feature', () => {
       const commands = { registerCommand: mock() }
-      new ForwardFeature(createInstance(), createTgBot(), createQqClient(), undefined, commands)
-      expect(commands.registerCommand).toHaveBeenCalledWith(expect.objectContaining({
-        name: 'mode',
-        aliases: ['模式'],
-        adminOnly: true,
-      }))
+      // 第 5 个参数是为调用点签名兼容保留的弃用位：/mode 的定义已搬进
+      // CommandCatalog（binding: 'mode'），执行体是 modeCommandHandler，
+      // 由 CommandsFeature 在调用时惰性解析 —— 这里再 registerCommand 就是重复注册。
+      const feature = new ForwardFeature(createInstance(), createTgBot(), createQqClient(), undefined, commands)
+      expect(commands.registerCommand).not.toHaveBeenCalled()
+      expect(typeof (feature as any).modeCommandHandler).toBe('function')
     })
 
     it('ignores the bot\'s own TG messages before any mapping work', async () => {
