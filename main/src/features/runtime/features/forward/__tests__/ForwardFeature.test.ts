@@ -1353,6 +1353,8 @@ describe('forwardFeature', () => {
       const inst = createInstance({ workMode: 'personal' })
       const { feature } = buildFeature(inst)
       const getMode = (feature as any).getNicknameMode.bind(feature)
+      // '10' = QQ→TG rich header 开（TG 侧全显示成 bot，必须标原发言人）
+      //      / TG→QQ 文字头关（userbot 自己的号发消息，QQ 原生就显示本人）
       expect(getMode(createPair({ nicknameMode: null }))).toBe('10')
       expect(getMode(createPair({ nicknameMode: '01' }))).toBe('01')
     })

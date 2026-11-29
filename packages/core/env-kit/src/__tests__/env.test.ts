@@ -104,6 +104,9 @@ describe('env', () => {
     const env = (await import('../env.js')).default
 
     expect(env.SHOW_NICKNAME_MODE).toMatch(/^[01]{2}$/)
+    // 默认 '10'：`[0]` QQ→TG rich header 开（TG 侧要标原发言人），
+    // `[1]` TG→QQ 文字头关（userbot 自己的号发消息，QQ 原生就显示本人）
+    expect(env.SHOW_NICKNAME_MODE).toBe('10')
     expect(env.FORWARD_MODE).toMatch(/^[01]{2}$/)
   })
 

@@ -38,7 +38,7 @@ export interface SenderHeaderInput {
   /** 没有真实正文时的动作描述（「发来一张图片」）；有正文就传空 */
   actionText?: string
   /**
-   * 头像卡渲染器：`QQ_HEADER_IMAGE` 打开的群会话由调用方提供（见 renderHeaderImageSegment）。
+   * 头像卡渲染器：`QQ_HEADER_IMAGE` 置位的群会话由调用方提供（见 renderHeaderImageSegment）。
    * 不传 / 返回 undefined 都退回文字头。
    */
   renderHeaderImage?: (unified: UnifiedMessage) => Promise<SenderHeaderSegment | undefined>
@@ -94,19 +94,55 @@ export function shouldUseHeaderImage(pair: any, instance?: Instance): boolean {
   return ((pairFlags | instanceFlags) & flags.QQ_HEADER_IMAGE) !== 0
 }
 
-/** 取 TG 发送者头像；拿不到就是 undefined（头像头会退回文本头，不影响消息本身）。 */
-async function downloadSenderAvatar(unified: UnifiedMessage, instance?: Instance): Promise<Uint8Array | undefined> {
+/** 头像下载结果：拿不到时带上人类可读原因，进 warn 日志（用户排查「为什么是文字头」就看它）。 */
+interface SenderAvatarResult {
+  bytes?: Uint8Array
+  reason?: string
+}
+
+/** 错误摘要：日志里要能一眼分出「没权限」「用户没头像」「TG 客户端不在」。 */
+function describeError(e: unknown): string {
+  if (!e || typeof e !== 'object')
+    return String(e)
+  const err = e as { code?: string, message?: string }
+  return `${err.code ? `${err.code}: ` : ''}${err.message ?? String(e)}`
+}
+
+/**
+ * 「头像取不到」的 warn 只喊一次（按 sender+原因去重，上限 200 条）：
+ * 一个人没头像会在每条消息上重试，无限刷 warn 会把日志淹掉，但第一次必须留证。
+ */
+const AVATAR_FALLBACK_WARN_LIMIT = 200
+const warnedAvatarFallbacks = new Set<string>()
+
+function warnAvatarFallback(key: string, message: string) {
+  if (warnedAvatarFallbacks.has(key))
+    return
+  if (warnedAvatarFallbacks.size >= AVATAR_FALLBACK_WARN_LIMIT)
+    warnedAvatarFallbacks.clear()
+  warnedAvatarFallbacks.add(key)
+  logger.warn(message)
+}
+
+/** 取 TG 发送者头像；拿不到就返回 reason（头像头退回文字头，不影响消息本身）。 */
+async function downloadSenderAvatar(unified: UnifiedMessage, instance?: Instance): Promise<SenderAvatarResult> {
   const telegram = instance?.tgBot as any
   const senderId = Number(unified.sender?.id)
-  if (!telegram || typeof telegram.downloadProfilePhoto !== 'function' || !Number.isFinite(senderId))
-    return undefined
+  const who = String(unified.sender?.id ?? '').trim() || '(空)'
+  if (!telegram)
+    return { reason: `实例没有 telegram 客户端（sender=${who}）` }
+  if (typeof telegram.downloadProfilePhoto !== 'function')
+    return { reason: `telegram 客户端没有 downloadProfilePhoto（sender=${who}）` }
+  if (!Number.isFinite(senderId))
+    return { reason: `sender id 不是数字：${who}` }
   try {
     const avatar = await telegram.downloadProfilePhoto(senderId)
-    return avatar?.length ? avatar : undefined
+    if (!avatar?.length)
+      return { reason: `downloadProfilePhoto 返回空（sender=${who}，对方没头像或头像不可见）` }
+    return { bytes: avatar }
   }
   catch (e) {
-    logger.debug('[Forward][TG->QQ] download sender avatar failed:', e)
-    return undefined
+    return { reason: `downloadProfilePhoto 抛错（sender=${who}）：${describeError(e)}` }
   }
 }
 
@@ -117,19 +153,70 @@ export interface HeaderImageRenderInput {
 }
 
 /**
+ * 「画进 PNG 的名字」里要剔掉的字符。
+ *
+ * 容器实测：基础镜像**没有任何 emoji 字体**（`fc-list | grep -icE "emoji|symbola"` = 0，
+ * 只有 wqy-zenhei 一套中文），`ctx.fillText('若木🌸')` 会把 `🌸` 画成豆腐块/空框，
+ * 而且**不抛异常** —— 于是走不到文字头回退，用户在 QQ 上看到的就是「方块 + 名字」。
+ *
+ * 范围：`Extended_Pictographic`（大部分 emoji）+ 变体选择符（FE0E/FE0F）+ 零宽连接符
+ * + 键帽（20E3）+ 区域指示符（旗帜）+ 肤色修饰符。**不用** `\p{Emoji_Component}`：
+ * 那个集合包含 `0-9`、`#`、`*`，会把昵称里的数字一起吃掉。
+ */
+const HEADER_EMOJI_PATTERN
+  = /[\p{Extended_Pictographic}\u{FE0E}\u{FE0F}\u{200D}\u{20E3}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}]/gu
+
+/**
+ * 头像头画布专用的「去 emoji」：只影响合成 PNG 里的名字，
+ * **文字头仍用 `resolveSenderName()` 的原文**（QQ 自己会渲染 emoji，剔了反而丢信息）。
+ */
+export function stripEmojiForHeader(text: string): string {
+  return String(text ?? '')
+    .replace(HEADER_EMOJI_PATTERN, '')
+    .replace(/[ \t\u3000]{2,}/g, ' ')
+    .trim()
+}
+
+/**
  * 生成「头像头」图片段（圆头像 + 彩色名合成 PNG）。
- * 任何一步失败都返回 undefined，调用方保持文字头。
+ * 任何一步失败都返回 undefined，调用方保持文字头 **并打一条带原因的 warn**
+ * （这里是「为什么线上还是文字头」的唯一入口，别降级成 debug）。
  */
 export async function renderHeaderImageSegment(input: HeaderImageRenderInput): Promise<SenderHeaderSegment | undefined> {
   const { unified, headerImage, instance } = input
+  const sender = String(unified.sender?.id ?? '').trim() || '(空)'
+  // 容器没有 emoji 字体：画之前先剔掉 emoji，否则 canvas 会把它画成豆腐块且不报错。
+  // 剔完是空的（昵称只有 emoji）就没法画名字，直接退回文字头。
+  const drawnName = stripEmojiForHeader(resolveSenderName(unified))
+  if (!drawnName) {
+    warnAvatarFallback(
+      `emoji:${sender}`,
+      `[Forward][TG->QQ] header image skipped, falling back to text header: sender=${sender} reason=昵称剔除 emoji 后为空（容器没有 emoji 字体，画出来会是方块）`,
+    )
+    return undefined
+  }
+  let avatarReason: string | undefined
   try {
     const png = await headerImage.render({
-      name: resolveSenderName(unified),
+      name: drawnName,
       uin: String(unified.sender?.id ?? ''),
-      avatarProvider: () => downloadSenderAvatar(unified, instance),
+      avatarProvider: async () => {
+        const avatar = await downloadSenderAvatar(unified, instance)
+        if (!avatar.bytes)
+          avatarReason = avatar.reason
+        return avatar.bytes
+      },
     })
-    if (!png?.length)
+    if (!png?.length) {
+      // 两种「没图」要分得开：头像拿不到（avatarReason 有值）vs 头像拿到了但渲染失败
+      // （canvas / 字体 / 绘制，原因在前面 QQHeaderImage 自己打的 warn 里）。
+      const reason = avatarReason ?? '头像拿到了但 render 返回空 PNG（看前一条 canvas/绘制 warn）'
+      warnAvatarFallback(
+        `skip:${sender}:${reason}`,
+        `[Forward][TG->QQ] header image skipped, falling back to text header: sender=${sender} reason=${reason}`,
+      )
       return undefined
+    }
 
     // 走 converter 的图片通路落一个临时文件：NapCat 只认本地路径 / URL，
     // 不能把 Buffer 直接塞进 OneBot 段的 `file` 里。
@@ -173,7 +260,7 @@ export interface PairSenderHeaderInput {
   /** 这个会话的昵称开关（`nicknameMode[1] === '1'` 才显示头） */
   getNicknameMode: (pair: any) => string
   instance?: Instance
-  /** 头像卡渲染器；不给就永远走文字头 */
+  /** 头像卡渲染器；不给就永远走文字头（开关没开 / 好友配对即如此） */
   headerImage?: QQHeaderImage
 }
 

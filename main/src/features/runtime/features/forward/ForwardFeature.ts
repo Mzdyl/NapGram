@@ -639,6 +639,8 @@ export class ForwardFeature {
    * 优先使用 pair 的配置，若为 null 则使用环境变量默认值
    */
   private getNicknameMode(pair: ForwardPairRecord): string {
+    // personal（userbot）的默认值 '10' = QQ→TG rich header **开** / TG→QQ 文字头 **关**，
+    // 正是两个方向各自要的默认，别改。非 personal 才落到 `env.SHOW_NICKNAME_MODE`（同样是 '10'）。
     if (!pair.nicknameMode && (this.instance as any).workMode === 'personal')
       return '10'
     return pair.nicknameMode || env.SHOW_NICKNAME_MODE

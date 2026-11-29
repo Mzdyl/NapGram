@@ -98,7 +98,14 @@ const configParsed = z.object({
 
   ERROR_REPORTING: z.string().default('1').transform(v => ['true', '1', 'yes'].includes(v.toLowerCase())),
 
-  SHOW_NICKNAME_MODE: z.string().regex(/^[01]{2}$/).default('11'),
+  // 昵称头默认值（两位是**位索引**：`[0]` = QQ→TG，`[1]` = TG→QQ）：
+  // `[0]='1'` QQ→TG 的 rich header **默认开**——QQ 群里很多人，转发进 TG 后全显示成 bot，
+  //           必须标出原发言人（TelegramSender.ts:271 读 `nicknameMode[0]`）。
+  // `[1]='0'` TG→QQ 的 `名字：` 文字头 / 头像卡 **默认关**——用自己 QQ 号做 userbot 时，
+  //           消息从本人账号发出，QQ 原生就显示本人头像昵称，再加头是重复信息
+  //           （TelegramMessageHandler.ts:641 / MediaGroupHandler.ts:345 读 `nicknameMode[1]`）。
+  // 想开 TG→QQ 文字头：SHOW_NICKNAME_MODE=11（或按 pair 用 /mode nickname 11）。
+  SHOW_NICKNAME_MODE: z.string().regex(/^[01]{2}$/).default('10'),
   FORWARD_MODE: z.string().regex(/^[01]{2}$/).default('11'),
   COMMAND_REPLY_BOTH_SIDES: z.string().default('false').transform(v => ['true', '1', 'yes'].includes(v.toLowerCase())),
   // QQ/TG 群命令触发策略（slash: / 命令即生效；mention: 仅 @本机器人 时生效；off: 禁用斜线命令）
