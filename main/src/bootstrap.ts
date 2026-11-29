@@ -10,6 +10,9 @@ import Instance from './domain/models/Instance'
 import { coreFeatureBuiltins } from './features/runtime/builtins'
 import { instanceRegistry } from './features/runtime/instance-registry'
 import { configureRuntimeBridge, createServer, registerWebRoutes, startServer, stopServer } from './interfaces'
+import { closeDatabasePool, createGracefulShutdown, SHUTDOWN_DRAIN_TIMEOUT_MS } from './shutdown'
+import type { ShutdownStep } from './shutdown'
+import { inFlightTracker } from './shared/utils/inFlight'
 import random from './shared/utils/random'
 
 export function maskProxyUrl(rawUrl: string) {
@@ -208,56 +211,167 @@ export async function bootstrap(options: BootstrapOptions = {}) {
   const activeInstances = new Map<number, Instance>()
   let shuttingDown = false
 
+  /** 退出时要收尾的实例：启动时登记的 + 运行期（/new、多实例）注册表里的。 */
+  const collectShutdownInstances = (): Instance[] => {
+    const all = new Set<Instance>(activeInstances.values())
+    try {
+      for (const instance of instanceRegistry.getAll() as unknown as Instance[]) {
+        if (instance)
+          all.add(instance)
+      }
+    }
+    catch (error) {
+      log.warn({ error }, 'Failed to list registered instances during shutdown')
+    }
+    return [...all]
+  }
+
+  /**
+   * 手工编排的退出顺序（`createGracefulShutdown` 只负责幂等、日志和看门狗）：
+   *
+   *   1. 停止接收 —— 先关门，否则 NapCat / TG 还在推消息，drain 永远等不到 0
+   *   2. 排空在途消息 ≤5s —— 还在写的库操作不能被打断
+   *   3. 关 Web（不再接受新请求）
+   *   4. 停插件运行时
+   *   5. 停实例：`Instance.stop()` → `ConnectionSupervisor.disposeRuntimeResources()`
+   *      → `qqClient.logout()`（NapCat WebSocket）+ `tgBot.disconnect()`（TG），
+   *      即关闭两条长连接；以及 `PersonalUserBotService.stop()`
+   *   6. 刷 telemetry
+   *   7. 复位运行时注册表
+   *   8. **最后**关数据库连接池：上面的实例销毁还会写状态（instance status 事件），
+   *      库先关就会复现 `Database has closed`
+   */
+  const shutdownSteps: ShutdownStep[] = [
+    {
+      name: 'stop-accepting',
+      run: () => {
+        for (const instance of collectShutdownInstances()) {
+          try {
+            instance.forwardFeature?.stopAccepting?.()
+          }
+          catch (error) {
+            log.warn({ error, instanceId: instance.id }, 'Failed to stop accepting messages')
+          }
+        }
+      },
+    },
+    {
+      name: 'drain-in-flight',
+      run: async () => {
+        const drained = await inFlightTracker.drain(SHUTDOWN_DRAIN_TIMEOUT_MS)
+        if (!drained) {
+          log.warn(
+            { pending: inFlightTracker.size, timeoutMs: SHUTDOWN_DRAIN_TIMEOUT_MS },
+            '[Main] 等待在途消息超时，继续退出',
+          )
+        }
+      },
+    },
+    {
+      name: 'web-server',
+      run: async () => {
+        try {
+          await stopServer()
+        }
+        catch (error) {
+          log.error({ error }, 'Failed to stop web server')
+        }
+      },
+    },
+    {
+      name: 'plugin-runtime',
+      run: async () => {
+        try {
+          await PluginRuntime.stop()
+        }
+        catch (error) {
+          log.error({ error }, 'Failed to stop plugin runtime')
+        }
+      },
+    },
+    {
+      name: 'instances',
+      run: async () => {
+        for (const instance of collectShutdownInstances()) {
+          try {
+            await instance.stop()
+          }
+          catch (error) {
+            log.error({ error, instanceId: instance.id }, 'Failed to stop instance')
+          }
+        }
+      },
+    },
+    {
+      name: 'telemetry',
+      run: async () => {
+        try {
+          await telemetry.flush(3_000)
+          await telemetry.shutdown(3_000)
+        }
+        catch (error) {
+          log.error({ error }, 'Failed to shut down telemetry')
+        }
+      },
+    },
+    {
+      name: 'runtime-registry',
+      run: () => {
+        try {
+          resetRuntimeKit()
+          instanceRegistry.reset()
+        }
+        catch (error) {
+          log.warn({ error }, 'Failed to reset runtime registry')
+        }
+      },
+    },
+    {
+      name: 'database',
+      run: async () => {
+        try {
+          await closeDatabasePool(db)
+        }
+        catch (error) {
+          log.warn({ error }, 'Failed to close database pool')
+        }
+      },
+    },
+  ]
+
+  /**
+   * 本次退出应该用的退出码：信号路径恒为 0（`docker stop` 只认 0），
+   * 启动失败路径是 1 —— 看门狗强退时也要带上它，别把启动失败洗成「正常退出」。
+   */
+  let intendedExitCode = 0
+
+  const gracefulShutdown = createGracefulShutdown({
+    log,
+    steps: shutdownSteps,
+    exit: () => process.exit(intendedExitCode),
+  })
+
   const shutdown = async (reason: string, exitCode = 0) => {
     if (shuttingDown) {
       return
     }
     shuttingDown = true
+    intendedExitCode = exitCode
 
     log.info({ reason }, 'Shutting down NapGram')
 
-    try {
-      await stopServer()
-    }
-    catch (error) {
-      log.error({ error }, 'Failed to stop web server')
-    }
-
-    try {
-      await PluginRuntime.stop()
-    }
-    catch (error) {
-      log.error({ error }, 'Failed to stop plugin runtime')
-    }
-
-    for (const instance of activeInstances.values()) {
-      try {
-        await instance.stop()
-      }
-      catch (error) {
-        log.error({ error, instanceId: instance.id }, 'Failed to stop instance')
-      }
-    }
-
-    try {
-      await telemetry.flush(3_000)
-      await telemetry.shutdown(3_000)
-    }
-    catch (error) {
-      log.error({ error }, 'Failed to shut down telemetry')
-    }
-
-    try {
-      resetRuntimeKit()
-      instanceRegistry.reset()
-    }
-    catch (error) {
-      log.warn({ error }, 'Failed to reset runtime registry')
-    }
+    await gracefulShutdown.run(reason)
 
     if (exitCode !== 0) {
       throw new Error(`NapGram shutdown failed with exit code ${exitCode}`)
     }
+
+    // 收尾做完了就主动退出：只要还有一个残留的 timer / socket 挂在事件循环上，
+    // Bun 就不会自己退出，容器只能等 SIGKILL（线上 10.1s 的真实原因）。
+    try {
+      process.exit(0)
+    }
+    catch {}
   }
 
   onBunSignal('SIGINT', () => {

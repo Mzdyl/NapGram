@@ -19,6 +19,10 @@ const dbKitMocks = (() => ({
         findMany: mock(),
       },
     },
+    // drizzle bun-sql 的连接池：优雅退出时 `db.$client.close()` 关它
+    $client: {
+      close: mock().mockResolvedValue(undefined),
+    },
   },
 }))()
 
@@ -133,6 +137,9 @@ function createInstance(id: number) {
   return {
     id,
     commandsFeature,
+    forwardFeature: {
+      stopAccepting: mock(),
+    },
     reloadCommands: mock().mockImplementation(() => commandsFeature.reloadCommands()),
     stop: mock().mockResolvedValue(undefined),
   }
@@ -145,11 +152,17 @@ async function flushTasks() {
 
 describe('main startup flow', () => {
   let listeners: Map<string, (...args: any[]) => void>
+  let exitCodes: Array<number | undefined>
 
   beforeEach(() => {
     mock.restore()
     mock.clearAllMocks()
     listeners = new Map()
+    exitCodes = []
+    spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exitCodes.push(code)
+      return undefined as never
+    }) as any)
 
     bunEnv.ADMIN_TOKEN = 'admin-token'
     bunEnv.NAPGRAM_DISABLE_AUTO_MAIN = '1'
@@ -283,6 +296,50 @@ describe('main startup flow', () => {
     expect(loggerKitMocks.telemetry.shutdown).toHaveBeenCalledWith(3_000)
   })
 
+  it('SIGTERM：停止接收 → 排空 → 关连接 → 关库，最后以退出码 0 主动退出', async () => {
+    const instance = createInstance(1)
+    dbKitMocks.db.query.instance.findMany.mockResolvedValue([{ id: 1 }])
+    instanceMocks.start.mockResolvedValue(instance)
+
+    const { main } = await import('../index')
+    await main()
+
+    listeners.get('SIGTERM')?.()
+    await flushTasks()
+    await flushTasks()
+
+    expect(instance.forwardFeature.stopAccepting).toHaveBeenCalledTimes(1)
+    expect(interfaceMocks.stopServer).toHaveBeenCalled()
+    expect(instance.stop).toHaveBeenCalled()
+    // 连接池最后关（实例销毁时还要写状态）
+    expect(dbKitMocks.db.$client.close).toHaveBeenCalledTimes(1)
+    expect(loggerMocks.info).toHaveBeenCalledWith('[Main] 收到 SIGTERM，开始优雅退出...')
+    expect(
+      loggerMocks.info.mock.calls.some((call: any[]) => String(call[0]).startsWith('[Main] 优雅退出完成（耗时 ')),
+    ).toBe(true)
+    // docker stop 只认 0
+    expect(exitCodes).toEqual([0])
+  })
+
+  it('重复收到信号（SIGINT + SIGTERM）只退出一次', async () => {
+    const instance = createInstance(1)
+    dbKitMocks.db.query.instance.findMany.mockResolvedValue([{ id: 1 }])
+    instanceMocks.start.mockResolvedValue(instance)
+
+    const { main } = await import('../index')
+    await main()
+
+    listeners.get('SIGINT')?.()
+    listeners.get('SIGTERM')?.()
+    listeners.get('SIGTERM')?.()
+    await flushTasks()
+    await flushTasks()
+
+    expect(instance.forwardFeature.stopAccepting).toHaveBeenCalledTimes(1)
+    expect(dbKitMocks.db.$client.close).toHaveBeenCalledTimes(1)
+    expect(exitCodes).toEqual([0])
+  })
+
   it('generates a random ADMIN_TOKEN if not provided', async () => {
     delete bunEnv.ADMIN_TOKEN
     dbKitMocks.db.query.instance.findMany.mockResolvedValue([])
@@ -373,6 +430,8 @@ describe('bootstrap remaining paths', () => {
     bunEnv.NAPGRAM_DISABLE_AUTO_MAIN = '1'
     delete bunEnv.SHOW_FULL_TOKEN
 
+    // 优雅退出末尾会 `process.exit(0)`：测试里拦下来，别把 runner 带走
+    spyOn(process, 'exit').mockImplementation((() => undefined as never) as any)
     spyOn(bunProcess, 'on').mockImplementation(((event: string, handler: (...args: any[]) => void) => {
       listeners.set(String(event), handler)
       return bunProcess

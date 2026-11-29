@@ -35,13 +35,6 @@ const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳',
 const TG_CAPTION_MAX_LENGTH = 1024
 
 /**
- * 表情预览卡走 `sendMedia` 时正文就变成 caption，`TelegramChat.sendMessage` 只在这个长度内
- * 才把 `params.media` 转成 `sendMedia`（超了退回 `sendText`，`media` 会被忽略、卡片消失）。
- * 超过它的长正文因此必须把贴纸帖链接放回正文，让 TG 从可见 URL 自己生成卡片。
- */
-const FACE_PREVIEW_CAPTION_LIMIT = 1000
-
-/**
  * 昵称卡片那条消息的**正文**：Hangul Filler（U+3164，渲染为空白，但是一个**字母**）。
  *
  * 为什么不是昵称：卡片本身就是身份（小字站点名 + 大字昵称 + 方头像），再把 `🔴昵称:`

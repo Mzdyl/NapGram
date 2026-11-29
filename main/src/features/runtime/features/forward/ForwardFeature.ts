@@ -6,6 +6,7 @@ import type { MediaFeatureSource } from './senders/mediaSource.js'
 import flags from '../../../../domain/constants/flags.js'
 import { recordFailure } from '../../../../shared/utils/failureLog.js'
 import { bunEnv } from '../../../../shared/utils/runtime.js'
+import { inFlightTracker } from '../../../../shared/utils/inFlight.js'
 import { messageConverter } from '@napgram/message-kit'
 import { telegramSend } from '../../../../shared/utils/index.js'
 import { and, db, eq, schema } from '../../capabilities/db.js'
@@ -156,12 +157,38 @@ export class ForwardFeature {
     nextAvailableAt: 0,
   }
 
+  /**
+   * 接收入口开关。`stopAccepting()` 置 false 之后，新消息一律不进入转发链路
+   * （已在处理的那几条由 {@link inFlightTracker} 记着，由停机流程等它们跑完）。
+   */
+  private acceptingMessages = true
+
   private handleTgMessage = async (tgMsg: Message) => {
-    await this.processTelegramMessage(tgMsg, false)
+    if (!this.acceptingMessages) {
+      logger.debug(`[Forward] Ignored TG message during shutdown: ${tgMsg.id}`)
+      return
+    }
+    const release = inFlightTracker.enter()
+    try {
+      await this.processTelegramMessage(tgMsg, false)
+    }
+    finally {
+      release()
+    }
   }
 
   private handleTgEditedMessage = async (tgMsg: Message) => {
-    await this.processTelegramMessage(tgMsg, true)
+    if (!this.acceptingMessages) {
+      logger.debug(`[Forward] Ignored TG edited message during shutdown: ${tgMsg.id}`)
+      return
+    }
+    const release = inFlightTracker.enter()
+    try {
+      await this.processTelegramMessage(tgMsg, true)
+    }
+    finally {
+      release()
+    }
   }
 
   private async processTelegramMessage(tgMsg: Message, isEdit: boolean) {
@@ -1084,7 +1111,27 @@ export class ForwardFeature {
     }
   }
 
+  /**
+   * QQ 消息接收入口（优雅退出的闸门就在这里）。
+   *
+   * 收到 SIGTERM 后 `stopAccepting()` 先关门：NapCat 不会因为我们要退出就停止推事件，
+   * 不挡的话 drain 永远等不到 0；挡了之后已在处理的消息照常跑完，由停机流程排空。
+   */
   private handleQQMessage = async (msg: UnifiedMessage) => {
+    if (!this.acceptingMessages) {
+      logger.debug(`[Forward] Ignored QQ message during shutdown: ${msg.id}`)
+      return
+    }
+    const release = inFlightTracker.enter()
+    try {
+      await this.processQQMessage(msg)
+    }
+    finally {
+      release()
+    }
+  }
+
+  private processQQMessage = async (msg: UnifiedMessage) => {
     // 未配置工作模式是**实例级**配置问题：每条消息都刷一行日志只会被淹没，
     // 但完全不打日志时（以前就是这样）用户看到的是「QQ 消息一条都不转」而服务端零线索。
     // 所以按实例去重一次。
@@ -1699,6 +1746,9 @@ export class ForwardFeature {
    * @returns 本轮实际重放进转发链路的条数（失败返回 0，**绝不抛出**：补拉不能影响启动）
    */
   async catchUpMissedMessages(reason: 'startup' | 'reconnect' = 'startup'): Promise<number> {
+    // 正在退出：补拉是「拉历史再转发」，属于新消息接收，不能再开新一轮
+    if (!this.acceptingMessages)
+      return 0
     if (this.catchupInFlight)
       return this.catchupInFlight
     if (this.catchupLastRunAt && Date.now() - this.catchupLastRunAt < CATCHUP_MIN_INTERVAL_MS)
@@ -1939,6 +1989,20 @@ export class ForwardFeature {
     if (type === 'channel')
       return 'channel'
     return 'group'
+  }
+
+  /**
+   * 优雅退出入口（唯一新增的公开方法）：立即关闭接收入口。
+   *
+   * 只做「关门」这一件事：不销毁监听、不断开连接 —— 那些由 `Instance.stop()` 负责
+   * （`ConnectionSupervisor.disposeRuntimeResources()` 里 logout / disconnect）。
+   * 幂等：重复收到信号只打一条日志。
+   */
+  stopAccepting(): void {
+    if (!this.acceptingMessages)
+      return
+    this.acceptingMessages = false
+    logger.info(`[ForwardFeature] 已停止接收新消息（优雅退出中，在途 ${inFlightTracker.size} 条）`)
   }
 
   destroy() {

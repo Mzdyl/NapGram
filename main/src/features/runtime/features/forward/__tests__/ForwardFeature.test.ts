@@ -2464,3 +2464,62 @@ describe('forwardFeature', () => {
     })
   })
 })
+
+/* ------------------------------------------------------------------ *
+ * 优雅退出（SIGTERM）：接收入口必须能关掉，在途消息必须能被等
+ * ------------------------------------------------------------------ */
+describe('graceful shutdown intake gate', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+    hasConfiguredWorkMode.mockReturnValue(true)
+    findPairByQQWithChatType.mockResolvedValue(undefined)
+    findPairByTGWithChatType.mockResolvedValue(undefined)
+  })
+
+  it('stopAccepting 之后 QQ 新消息不再进入转发链路（幂等）', async () => {
+    const { inFlightTracker } = await import('../../../../../shared/utils/inFlight.js')
+    findPairByQQWithChatType.mockResolvedValue(createPair())
+    const { feature, qqClient, tgBot } = buildFeature()
+    tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 601 }) })
+
+    // 对照：关门之前走完整条链路
+    qqClient.emit('message', createQqMessage({ id: 'gate-before-1' }))
+    await waitFor(() => expect(tgBot.getChat).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(inFlightTracker.size).toBe(0))
+
+    feature.stopAccepting()
+    feature.stopAccepting() // 重复信号（SIGINT + SIGTERM）只打一条日志
+    expect(
+      loggerMocks.info.mock.calls.filter((call: any[]) => String(call[0]).includes('已停止接收新消息')),
+    ).toHaveLength(1)
+
+    qqClient.emit('message', createQqMessage({ id: 'gate-after-1' }))
+    qqClient.emit('message', createQqMessage({ id: 'gate-after-2' }))
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    expect(tgBot.getChat).toHaveBeenCalledTimes(1)
+    expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+    expect((feature as any).processingMsgIds.size).toBe(0)
+  })
+
+  it('在途消息计入 inFlightTracker，跑完后归零（drain 据此判断）', async () => {
+    const { inFlightTracker } = await import('../../../../../shared/utils/inFlight.js')
+    findPairByQQWithChatType.mockResolvedValue(createPair())
+    const { feature, qqClient, tgBot } = buildFeature()
+    let releaseChat: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      releaseChat = resolve
+    })
+    tgBot.getChat.mockImplementation(() => gate.then(() => ({ sendMessage: mock().mockResolvedValue({ id: 602 }) })))
+
+    qqClient.emit('message', createQqMessage({ id: 'gate-inflight-1' }))
+    await waitFor(() => expect(inFlightTracker.size).toBeGreaterThanOrEqual(1))
+
+    feature.stopAccepting()
+    // 门还压着：排空超时返回 false，调用方据此继续退出而不是无限等
+    await expect(inFlightTracker.drain(20)).resolves.toBe(false)
+
+    releaseChat()
+    await waitFor(() => expect(inFlightTracker.size).toBe(0))
+  })
+})

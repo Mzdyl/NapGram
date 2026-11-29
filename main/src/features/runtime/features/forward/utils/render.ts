@@ -107,18 +107,83 @@ const QQ_FACE_LINK_WITH_GAP_RE = /[ \t]*(https?:\/\/t\.me\/qq_face\/\d+\S*)/gi
 export interface SplitQqFaceLink {
   /** 摘掉全部表情链接后的正文（`[/坚强] [/贴贴]`） */
   body: string
-  /** 第一条表情链接：发送层把它变成预览卡；没有卡可用时为 undefined */
+  /** 第一条表情链接：发送层把它**写回正文**让 Telegram 自己抓预览卡；没有卡可用时为 undefined */
   link?: string
 }
 
 /**
- * 把正文里的 qq_face 表情链接**摘出来**，交给发送层做成预览卡。
+ * 昵称卡片那条消息的**可见正文**：按内容类型给一句人话。
  *
- * 为什么不直接留在正文里：mtcute 0.32 的 `sendText` 只有 `disableWebPreview` 一个开关
- * （send-text.js → TL 的 `noWebpage`），想「正文只有 `[/坚强]`、卡片是那张贴纸」就只能走
- * `TelegramChat.sendMessage` 认识的 `params.media` webpage 描述符（→ TL `inputMediaWebPage`，
- * 服务端标 `manual` 预览，正文里不需要出现 URL）。正文里留裸链接的结果用户已经截图抱怨过：
- * 一条不能看的 `https://t.me/qq_face/266`。
+ * 为什么必须是可见文字（不能再赌不可见字符）：
+ * - `TelegramChat.sendMessage` 见到 `params.media` 就走 `client.sendMedia`，正文成了 caption，
+ *   服务端对「只有空白/不可见字符」的 caption 直接回 `400 MESSAGE_EMPTY`（线上日志实测：
+ *   U+200B 与 U+3164 两版都整条卡片落地失败）；
+ * - U+3164 的 Unicode 兼容分解是 `<compat> 0020`（HANGUL FILLER → SPACE），任何 NFKC
+ *   归一化都会把它变成普通空格再被 trim 掉，所以「类别是 Lo、JS 的 trim 吃不掉」根本
+ *   保不住它 —— 服务端那一层不是 JS 的 trim。
+ * 换成一句可见的话，既不可能是空串，也不会被归一化吃掉，用户还看得懂。
+ *
+ * 口径：取**第一个非文本段**的类型（`[发送了图片]` 而不是 `[发送了消息]`）；
+ * 纯文本消息由调用方把用户正文当卡片正文，返回值只在这条消息「没有可见文字」时才用到。
+ */
+export function describeHeaderCardBody(content: MessageContent[] | undefined): string {
+  const items = Array.isArray(content) ? content : []
+  for (const item of items) {
+    const type = String((item as any)?.type ?? '')
+    const data: any = (item as any)?.data ?? {}
+    switch (type) {
+      case 'image': {
+        const animated = data.isAnimated === true || data.isAnimated === 'true'
+        return animated ? '[发送了动图]' : '[发送了图片]'
+      }
+      case 'video': {
+        const animated = data.isAnimated === true || data.isAnimated === 'true'
+        return animated ? '[发送了动图]' : '[发送了视频]'
+      }
+      case 'face':
+      case 'sticker':
+        return '[发送了表情]'
+      case 'audio':
+        return '[发送了语音]'
+      case 'file':
+        return '[发送了文件]'
+      case 'location':
+        return '[发送了地址]'
+      case 'forward':
+        return '[转发了消息]'
+      case 'dice':
+        return '[发送了骰子]'
+      // 卡片类段落（红包 / 转账 / 小程序 / xml·json 卡片）：正文与简报的标签体系一致
+      case 'xml':
+      case 'json':
+      case 'miniapp':
+      case 'card':
+      case 'redbag':
+      case 'red_packet':
+      case 'hongbao':
+      case 'transfer':
+        return '[发送了卡片]'
+      // 文本 / at / reply / placeholder 不决定卡片正文：继续看下一个段
+      default:
+        continue
+    }
+  }
+  // 一个可描述的段都没有（QQ 只推了一条空报文、或整条只剩 reply 段）：
+  // 仍然给一句可见的话 —— 卡片正文永远不是空串，MESSAGE_EMPTY 从源头消失。
+  return '[发送了消息]'
+}
+
+/**
+ * 把正文里的 qq_face 表情链接**摘出来**，交给发送层决定挂在哪条消息上。
+ *
+ * 为什么不再走 `params.media` 描述符（上一版的写法，线上没出卡）：
+ * `TelegramChat.sendMessage`（telegram-client/src/chat.ts:22-30）确实认 `params.media` 并转
+ * `client.sendMedia`，mtcute 也把它映射成 `inputMediaWebPage{ optional: !required }`
+ * （normalize-input-media.js:175-182）。但 `optional: true` 的语义是「服务端抓不到就静默丢掉」，
+ * 于是 `messages.sendMedia` 落成一条**没有预览**的纯文本 —— 用户截图里那排光秃秃的
+ * `[/吃糖]`。现在改回「正文里带 URL + 不关预览」（`disableWebPreview` 不传 = `noWebpage:false`），
+ * 由 Telegram 自己抓 `t.me/qq_face/<贴纸帖>` 的 og:image 出图卡（频道帖的卡确实能出：
+ * 见 qfaceChannel.ts 里那张「Telegram / QQ 表情 / 349: /坚强」）。
  *
  * 三条规则：
  * 1. 一条消息只留**第一条**表情链接 —— Telegram 一条消息只出一张预览卡，第 2、3 个表情
@@ -155,8 +220,8 @@ export function separateQqFaceLink(text: string): SplitQqFaceLink {
  * QQ 侧的名字自带斜杠（`/惊讶`），直接发出去在 TG 里像一条打坏的斜杠命令，
  * 所以统一套上方括号（对齐 Q2TG 的 `[/惊讶]` 观感）；命中 t.me/qq_face 频道映射时
  * 再附上**贴纸帖**直链。这里保留链接是为了让这段文本单独看也是完整信息，
- * 发送层 `sendTextChunked` 会用 `separateQqFaceLink()` 把它摘出来做成预览卡
- * （卡片 = 贴纸帖，点开就能看到那个表情），正文最终只剩 `[/坚强]`。
+ * 发送层 `sendTextChunked` 用 `separateQqFaceLink()` 把链接统一挪到消息末尾
+ * （正文 = `[/坚强]` + 一条可见的 `t.me/qq_face/<贴纸帖>`），由 Telegram 抓 og:image 出图卡。
  *
  * 名字查不到时**只丢名字、不丢链接**：NapCat 的 face 段可能既没有 `faceText`
  * 又落在名称表之外（老版本上报的新表情），这种 id 只要频道里有贴纸帖，
