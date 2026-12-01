@@ -22,6 +22,8 @@ const silentLogger = {
 let napLinkConfig: any
 let statusPayload: any = { online: true, good: true }
 let statusError: Error | undefined
+/** 传输层的真实连接状态（NapLink `isConnected()` 的返回值）。 */
+let transportConnected = false
 
 class MockNapLink {
   constructor(config: any) {
@@ -54,6 +56,10 @@ class MockNapLink {
   async connect() {}
 
   disconnect() {}
+
+  isConnected() {
+    return transportConnected
+  }
 }
 
 mock.module('@naplink/naplink', () => ({ NapLink: MockNapLink }))
@@ -115,6 +121,30 @@ describe('napCatAdapter 重连退避', () => {
   it('reconnect: false 仍然彻底关掉重连', () => {
     makeAdapter(false)
     expect(napLinkConfig.reconnect).toEqual({ enabled: false, maxAttempts: 0 })
+  })
+})
+
+describe('napCatAdapter 连接状态（发送路径的前置判断）', () => {
+  beforeEach(() => {
+    transportConnected = false
+    statusError = undefined
+  })
+
+  it('isConnected() 直读传输层，不发 RPC（断线时 isOnline 要等到超时）', () => {
+    const adapter = makeAdapter(false)
+
+    expect(adapter.isConnected()).toBe(false)
+
+    transportConnected = true
+    expect(adapter.isConnected()).toBe(true)
+    // 全程没打过 get_status：断线时它只能等到 30s 超时，发送路径等不起
+    expect(statusError).toBeUndefined()
+  })
+
+  it('传输层没实现 isConnected 时保守返回 false，绝不抛错', () => {
+    const adapter = makeAdapter(false)
+    ;(adapter as any).client = {}
+    expect(adapter.isConnected()).toBe(false)
   })
 })
 

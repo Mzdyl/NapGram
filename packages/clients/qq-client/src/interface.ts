@@ -84,6 +84,16 @@ export interface IQQClient extends EventEmitter {
 
   isOnline: () => Promise<boolean>
 
+  /**
+   * 同步的连接状态（零 RPC）。
+   *
+   * `isOnline()` 打的是 `get_status`，WS 断开时它只会等到超时（默认 30s）；
+   * 发送路径要用「现在能不能发」做前置判断，只能读本地 state。
+   * 断开期间 NapCat 的调用会同步抛 `ConnectionClosedError(-1, '连接未建立…')`，
+   * 转发链路据此把消息排进重连队列，而不是给用户一条失败回执。
+   */
+  isConnected?: () => boolean
+
 
   sendMessage: (chatId: string, message: UnifiedMessage) => Promise<MessageReceipt>
 

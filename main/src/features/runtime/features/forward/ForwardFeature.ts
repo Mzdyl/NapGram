@@ -2194,7 +2194,30 @@ export class ForwardFeature {
   }
 
   private handleQQConnectionRestored = async () => {
+    // 先补**出站**：断线期间排队的 TG→QQ 消息（catch-up 只管进站，出站以前是直接丢的）。
+    // 顺序在 catch-up 之前：用户刚在 TG 里说的话比「补历史」更急。
+    await this.flushQQSendQueue()
     await this.catchUpMissedMessages('reconnect')
+  }
+
+  /**
+   * 重连成功 → 把断线期间排队的 TG→QQ 消息按原顺序重放。
+   *
+   * 队列由 `TelegramMessageHandler` 持有（发送路径就在那边，失败分类也在那边），
+   * 这里只负责在**重连事件**上触发它，与 catch-up 共用同一个触发点。
+   * 重放失败不抛：重连处理不能因为一条消息把 catch-up 一起打断。
+   */
+  private async flushQQSendQueue(): Promise<number> {
+    const flush = (this.tgMessageHandler as any)?.flushReconnectQueue
+    if (typeof flush !== 'function')
+      return 0
+    try {
+      return await flush.call(this.tgMessageHandler)
+    }
+    catch (error) {
+      logger.warn({ error }, '[Forward] 重连后重发排队消息失败（已忽略，不影响 catch-up）')
+      return 0
+    }
   }
 
   /**
@@ -2469,6 +2492,8 @@ export class ForwardFeature {
     this.groupMemberNotice?.stop()
     this.groupMetaSync?.stop()
     this.pairLifecycle?.stop()
+    // 断线排队里的消息：进程都要没了，重连后也没人再发；清掉定时器，别拖住退出。
+    ;(this.tgMessageHandler as any)?.clearReconnectQueue?.()
     this.mediaGroupHandler.destroy()
     this.qqClient.off('message', this.handleQQMessage)
     this.qqClient.off('poke', this.handlePokeEvent)

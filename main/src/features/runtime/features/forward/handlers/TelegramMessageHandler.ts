@@ -10,6 +10,9 @@ import { recordFailure, summarizeUnifiedMessage } from '../../../../../shared/ut
 import { normalizeTelegramChatId, normalizeTelegramMessageId } from '../../../../../shared/utils/telegramSend.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { performanceMonitor } from '../../../capabilities/observability.js'
+import type { QQSendQueueOptions } from '../utils/qqSendQueue.js'
+import { QQReconnectSendQueue } from '../utils/qqSendQueue.js'
+import { isTransientQQConnectionError } from '../utils/qqConnectionErrors.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
 import { QQHeaderImage } from '../senders/QQHeaderImage.js'
 import { isTextTooLongError } from '../utils/render.js'
@@ -72,10 +75,15 @@ export function classifySendFailure(error: unknown): PairDegradedCause | null {
 /**
  * 失败原因的**准确**文案：分类器只给「要不要降级」，回执要讲人话。
  * 文本超长以前被当成权限问题（回执写「请检查 TG 侧权限或重新绑定」），误导。
+ *
+ * 连接类（`连接未建立` / `code: 1006` …）与「真发不出去」（被禁言 / CHANNEL_PRIVATE）
+ * 必须分开说：前者重连后会自动补发，后者只能人工处理。
  */
 export function describeSendFailure(error: unknown): string | null {
   if (isTextTooLongError(error))
     return '消息过长（超过 Telegram 单条 4096 字符上限）'
+  if (isTransientQQConnectionError(error))
+    return 'QQ 连接中断（可重试，重连后会自动补发）'
   return classifySendFailure(error)
 }
 
@@ -355,7 +363,24 @@ export class TelegramMessageHandler {
      * 没注入时退回旧行为（回执发 QQ），绝不会又变成静默丢弃。
      */
     private readonly failureNotice?: ForwardFailureNotice,
-  ) { }
+    /**
+     * 断线队列的参数覆盖（上限 / 超时 / 时钟）。正常留空用默认值
+     * （20 条 / 2 分钟），测试里用它把窗口压到毫秒级。
+     * 通知出口固定在本类，不交给调用方 —— 文案要和「真发不出去」分开写。
+     */
+    retryQueueOptions: QQSendQueueOptions = {},
+  ) {
+    this.retryQueue = new QQReconnectSendQueue({
+      ...retryQueueOptions,
+      logger: retryQueueOptions.logger ?? logger,
+      onExpire: send => this.notifyReconnectDropped(send, 'timeout'),
+      onOverflow: send => this.notifyReconnectDropped(send, 'overflow'),
+      isRetryableError: isTransientQQConnectionError,
+    })
+  }
+
+  /** 断线期间的 TG→QQ 发送队列（见 `../utils/qqSendQueue.ts`）。 */
+  private readonly retryQueue: QQReconnectSendQueue
 
   /** 已经喊过的「pair+种类+错误码」：50 条 CHANNEL_PRIVATE 只留一条告警和一条回执。 */
   private readonly warnedFailures = new Set<string>()
@@ -363,6 +388,109 @@ export class TelegramMessageHandler {
   /** 传给 converter 的下载上下文：钉住当前实例，不让贴纸下载回落到全局单例。 */
   private get convertCtx() {
     return this.instance ? { instance: this.instance } : undefined
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 断线排队（TG→QQ 出站方向）
+   *
+   * NapCat 的 WS 断开时任何 `sendMessage` 都同步抛 `ConnectionClosedError(-1)`，
+   * 转发链路以前把它当普通失败 → 用户看到 `❌ 发送到 QQ 失败：文本（连接未建立…）`
+   * 且内容永久丢失（catch-up 只补进站消息）。现在：
+   *   ① 发送前查一次同步连接状态，没就绪就**入队**，不抛错也不通知；
+   *   ② `connection:restored` → `flushReconnectQueue()` 按原顺序重放；
+   *   ③ 排队超过 2 分钟 → 丢弃并通知「QQ 连接中断，消息未送达」。
+   * ------------------------------------------------------------------ */
+
+  /**
+   * QQ 传输层现在是否还连着（同步、零 RPC）。
+   *
+   * 不能用 `isOnline()` 顶替：它打的是 `get_status`，断线时只能等到超时（默认 30s），
+   * 发送路径等不起。适配器没暴露 `isConnected()` 时按「就绪」处理 —— 老行为不变，
+   * 真正的断线仍由下面的错误分类兜住。
+   */
+  private isQQConnectionReady(): boolean {
+    const probe = (this.qqClient as any)?.isConnected
+    if (typeof probe !== 'function')
+      return true
+    try {
+      return probe.call(this.qqClient) !== false
+    }
+    catch {
+      return true
+    }
+  }
+
+  /**
+   * 把整条消息排进重连队列。**重放的是 `handleTGMessage` 本身**，不是某一次
+   * `sendMessage`：撤回 / 编辑所需的 tg→qq 映射、合并转发回退、昵称头都还得走一遍，
+   * 单独重放一次裸发送会让这条消息在映射表里不存在。
+   *
+   * @param queuedAt 首次入队时刻（重放时再入队沿用，保证总等待不超过 2 分钟）
+   */
+  private enqueueForReconnect(
+    tgMsg: any,
+    pair: any,
+    unified: UnifiedMessage | undefined,
+    queuedAt: number,
+  ): boolean {
+    const kind = this.inferFailureKind(unified)
+    return this.retryQueue.enqueue({
+      label: FAILURE_LABELS[kind] ?? '消息',
+      queuedAt,
+      // pair 是引用：重放时配对可能已被更新（群迁移 / 重新绑定），用最新的那份
+      context: { pair, tgId: tgMsg?.id, kind, unified },
+      run: () => this.handleTGMessage(tgMsg, pair, unified, { queuedAt }),
+    })
+  }
+
+  /**
+   * 重连成功：按原顺序重放断线期间排队的消息。
+   * 由 `ForwardFeature` 在 `connection:restored` 上调用（与 catch-up 并列）。
+   */
+  async flushReconnectQueue(): Promise<number> {
+    return this.retryQueue.flush()
+  }
+
+  /** 停机 / 销毁：丢掉排队项并清掉定时器（别拖住进程退出）。 */
+  clearReconnectQueue(): void {
+    this.retryQueue.clear()
+  }
+
+  /** 当前排队条数（观测 / 测试用）。 */
+  get reconnectQueueSize(): number {
+    return this.retryQueue.size
+  }
+
+  /**
+   * 排队超时 / 被挤掉的通知。
+   *
+   * 走 TG 侧回执出口（reply 原消息 + 按会话节流），文案必须和「真发不出去」区分开：
+   * 这一条不是内容的问题，是连接一直没回来。
+   */
+  private async notifyReconnectDropped(send: any, reason: 'timeout' | 'overflow'): Promise<void> {
+    const context = (send?.context ?? {}) as { pair?: any, tgId?: string | number, kind?: ForwardSendFailureKind }
+    const label = send?.label ?? '消息'
+    const text = reason === 'timeout'
+      ? `⚠️ QQ 连接中断，消息未送达：${label}（已排队 2 分钟仍未重连成功）`
+      : `⚠️ QQ 连接中断期间消息过多，最旧的一条已丢弃：${label}`
+    logger.warn({ reason, label, pairId: context.pair?.id, tgId: context.tgId }, text)
+
+    if (!this.failureNotice)
+      return
+    try {
+      await this.failureNotice({
+        direction: 'tg2qq',
+        text,
+        chatId: context.pair?.tgChatId,
+        messageId: context.tgId,
+        threadId: context.pair?.tgThreadId,
+        // 独立节流键：断线通知不该把同一个 chat 里「真发不出去」的窗口吃掉
+        throttleKey: `qq-reconnect:${context.pair?.tgChatId ?? ''}`,
+      })
+    }
+    catch (error) {
+      logger.warn({ error }, '[Forward][TG->QQ] 排队消息的失败通知没能发出去')
+    }
   }
 
   /**
@@ -803,10 +931,22 @@ export class TelegramMessageHandler {
     return true
   }
 
-  async handleTGMessage(tgMsg: Message, pair: any, preUnified?: UnifiedMessage): Promise<void> {
+  /**
+   * @param options.queuedAt 这条消息**首次**进断线队列的时刻。重放时会原样带回来，
+   *   保证「排队超过 2 分钟」按第一次入队算，而不是每次重放都重新计时。
+   */
+  async handleTGMessage(
+    tgMsg: Message,
+    pair: any,
+    preUnified?: UnifiedMessage,
+    options: { queuedAt?: number } = {},
+  ): Promise<void> {
     const startTime = Date.now()
     // 是否已经确认送达：catch 里据此判断要不要再补一条失败回执。
     let delivered = false
+    // 这条消息是否已经有「部分送达」（群文件上传成功 / 分步发送的第一条气泡成功）。
+    // 有的话哪怕最后一段撞上连接错误也不能整条重放 —— 否则用户会收到重复内容。
+    let partialDelivered = false
     try {
       // 第二道防线：TG 的 service message（改标题 / 置顶 / 入群 / 群通话 / 频道创建）没有
       // content，走到这里只会被塞成「只剩空段」的请求，NapCat `send_msg` 必然失败，QQ 群
@@ -814,6 +954,15 @@ export class TelegramMessageHandler {
       // isService 挡过一次，这里兜住任何别的调用方 / 预转换结果漏进来的 service message。
       if ((tgMsg as any)?.isService === true) {
         logger.debug(`[Forward][TG->QQ] skip service message ${tgMsg.id} (no content)`)
+        return
+      }
+
+      // 断线闸门：连接没就绪就先排队，**不要**让 NapCat 抛 `连接未建立` 然后给用户
+      // 一条「发送失败」——重连之后这条消息一定能发出去，它只是暂时没轮到。
+      // 放在相册缓冲之前：断线期间到达的相册照片同样要排进队列，否则它们会在
+      // MediaGroupHandler 的 flush 里直接失败。
+      if (!this.isQQConnectionReady()) {
+        this.enqueueForReconnect(tgMsg, pair, preUnified, options.queuedAt ?? Date.now())
         return
       }
 
@@ -898,6 +1047,8 @@ export class TelegramMessageHandler {
           const uploaded = await this.uploadFileToQQ(pair, file)
           if (!uploaded)
             notUploaded.push(file)
+          else
+            partialDelivered = true
         }
         // 同一条消息里若还夹着图片/视频等其它媒体，上传成功后也还得把它们发出去，
         // 这种情况统一走合并转发（老行为），避免「只发了说明文本、媒体消失」。
@@ -1044,6 +1195,8 @@ export class TelegramMessageHandler {
           // 文本气泡自己失败也算丢东西（媒体可能随后发成功），单独记一笔。
           if (headerReceipt && headerReceipt.success === false)
             failureNotified = await this.notifyFailure(pair, 'text', { unified, error: headerReceipt.error, tgId: tgMsg.id })
+          else
+            partialDelivered = true
 
           // 回退路径仍然是「媒体段直发」，所以这里**不能**用 createQqMessage（那会打上
           // __napCatSegments，媒体段就不会被 converter 转换了）；头像头本身已经是 NapCat 段。
@@ -1150,7 +1303,18 @@ export class TelegramMessageHandler {
         // 兜底：任何分支走到这里都说明用户什么都没收到（文本 / 贴纸 / 未知内容都算）。
         // 只有明确的 success:false 才算失败 —— 群里合并转发返回的是 NapCat 原始回执，
         // 没有 success 字段，不能当成丢包去吓用户。
-        failureNotified = await this.notifyFailure(pair, this.inferFailureKind(unified), {
+        const kind = this.inferFailureKind(unified)
+        // 连接类错误（`连接未建立` / `code: 1006`）不是「发不出去」，是「现在发不了」：
+        // 排进重连队列整条重放，不给用户甩一条失败回执。**只在这条消息一个段都还没
+        // 送达时**这么做 —— 已经发出去半条（相册头 / 群文件）再整条重放会重复。
+        if (!partialDelivered && isTransientQQConnectionError(receipt.error)
+          && this.enqueueForReconnect(tgMsg, pair, unified, options.queuedAt ?? Date.now())) {
+          logger.debug(
+            `[Forward][TG->QQ] send hit a connection error, queued for reconnect: tg=${tgMsg.id} kind=${kind}`,
+          )
+          return
+        }
+        failureNotified = await this.notifyFailure(pair, kind, {
           unified,
           error: receipt.error,
           tgId: tgMsg.id,
@@ -1162,6 +1326,10 @@ export class TelegramMessageHandler {
       performanceMonitor.recordError()
       logger.error('Failed to forward TG message:', error)
       // 抛异常同样等于「没送到」：已送达的不补提示，没送达的必须给回执（回执自身失败不再抛）。
+      // 连接类异常（适配器直接把 ConnectionClosedError 抛出来）同样先排队，别按失败回执处理。
+      if (!delivered && !partialDelivered && isTransientQQConnectionError(error)
+        && this.enqueueForReconnect(tgMsg, pair, preUnified, options.queuedAt ?? Date.now()))
+        return
       if (!delivered)
         await this.notifyFailure(pair, 'unknown', { error, tgId: tgMsg.id })
     }

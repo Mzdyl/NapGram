@@ -27,6 +27,8 @@ const state = (() => ({
   /** `TelegramSender` / `ForwardMapper` 实例，断言调用次数用。 */
   senders: [] as any[],
   mappers: [] as any[],
+  /** `TelegramMessageHandler` 实例（断线队列的持有者）。 */
+  handlers: [] as any[],
 }))()
 
 /* ---------- drizzle 的 thenable 查询链 ---------- */
@@ -175,6 +177,13 @@ const classifySendFailure = (error: any) => {
 mock.module('../handlers/TelegramMessageHandler.js', () => ({
   TelegramMessageHandler: class {
     handleTGMessage = mock().mockResolvedValue(undefined)
+    // 断线期间排队的 TG→QQ 消息：由 ForwardFeature 在 connection:restored 上重放
+    flushReconnectQueue = mock().mockResolvedValue(0)
+    clearReconnectQueue = mock()
+
+    constructor() {
+      state.handlers.push(this)
+    }
   },
   NON_RETRYABLE_SEND_ERRORS: ['CHANNEL_PRIVATE', 'CHAT_WRITE_FORBIDDEN', 'USER_BANNED', 'PEER_ID_INVALID'],
   classifySendFailure,
@@ -383,6 +392,7 @@ beforeEach(() => {
   state.pair = undefined
   state.senders = []
   state.mappers = []
+  state.handlers = []
   state.logger.debug.mockClear?.()
   state.logger.info.mockClear?.()
   state.logger.warn.mockClear?.()
@@ -521,6 +531,44 @@ describe('startup catch-up', () => {
 
     await expect(feature.catchUpMissedMessages('startup')).resolves.toBe(0)
     expect(state.logger.warn.mock.calls.length).toBeGreaterThan(0)
+  })
+
+  it('flushes the outbound reconnect queue on connection:restored, before catch-up', async () => {
+    // 断线期间的**出站**消息靠队列，catch-up 只管进站 —— 两者必须都挂在同一个重连事件上，
+    // 而且队列先跑（用户刚在 TG 里说的话比补历史更急）。
+    const order: string[] = []
+    const { feature, qqClient } = buildFeature([createPair()])
+    const handler = state.handlers[0]
+    handler.flushReconnectQueue = mock(async () => {
+      order.push('flush')
+      return 2
+    })
+    feature.catchUpMissedMessages = mock(async () => {
+      order.push('catchup')
+      return 0
+    })
+
+    qqClient.emit('connection:restored', { timestamp: Date.now() })
+    // 监听器是 async 的，emit 不会 await，等一拍
+    await new Promise(resolve => setTimeout(resolve, 5))
+
+    expect(handler.flushReconnectQueue).toHaveBeenCalledTimes(1)
+    expect(order).toEqual(['flush', 'catchup'])
+  })
+
+  it('never lets a failing queue flush break catch-up', async () => {
+    const { feature, qqClient } = buildFeature([createPair()])
+    const handler = state.handlers[0]
+    handler.flushReconnectQueue = mock().mockRejectedValue(new Error('boom'))
+    feature.catchUpMissedMessages = mock().mockResolvedValue(0)
+
+    qqClient.emit('connection:restored', { timestamp: Date.now() })
+    await new Promise(resolve => setTimeout(resolve, 5))
+
+    expect(feature.catchUpMissedMessages).toHaveBeenCalledTimes(1)
+    expect(state.logger.warn.mock.calls.some((call: any[]) =>
+      String(call[1] ?? call[0]).includes('重连后重发排队消息失败'),
+    )).toBe(true)
   })
 
   it('records the watermark when a live message is handled', async () => {

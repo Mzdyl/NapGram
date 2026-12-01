@@ -302,6 +302,23 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
+  /**
+   * 同步的连接状态：直读 NapLink 的内部 state，不发 RPC、不等待。
+   *
+   * 与 {@link isOnline} 的分工：`isOnline` 问的是「QQ 账号还活着吗」（要打 `get_status`，
+   * 断线时只能等到 30s 超时）；这里问的是「WebSocket 现在能不能发字节」。
+   * 发送路径的前置判断只能用后者 —— 断线期间 `sendMessage` 会同步抛
+   * `ConnectionClosedError(-1, '连接未建立，请先调用 connect()')`。
+   */
+  isConnected(): boolean {
+    try {
+      return this.client.isConnected() === true
+    }
+    catch {
+      return false
+    }
+  }
+
   private async fetchSentMessageRaw(messageId: string) {
     if (!messageId || typeof (this.client as any).getMessage !== 'function')
       return undefined
