@@ -672,6 +672,11 @@ export class ForwardFeature {
       this.instance,
       // 相册与单条消息共用同一个出口 / 节流表：相册失败不会紧跟一条重复提示
       this.failureNotice,
+      // 断线排队：相册与单条消息共用**同一个** QQReconnectSendQueue（不新造队列），
+      // 上限 20 条 / 2 分钟超时 / 通知文案都只有一份。MediaGroupHandler 比
+      // TelegramMessageHandler 先构造，所以传取值闭包而不是实例 —— 队列要等下面
+      // `new TelegramMessageHandler(...)` 才存在，这里只是延迟解析。
+      () => this.tgMessageHandler?.reconnectSendQueue,
     )
     this.tgMessageHandler = new TelegramMessageHandler(
       this.qqClient,

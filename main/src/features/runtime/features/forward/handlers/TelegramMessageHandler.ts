@@ -462,6 +462,20 @@ export class TelegramMessageHandler {
   }
 
   /**
+   * 断线队列本体（**全链路唯一实例**）。
+   *
+   * 相册（`MediaGroupHandler`）也要排在这条队列上：它的重放动作不是
+   * `handleTGMessage`，而是「整组重新发一次相册」，所以那边入队的是自己那个闭包
+   * （见 `MediaGroupHandler.enqueueAlbumForReconnect`）。但**队列本身**必须共用 ——
+   * 两条队列会各自记 20 条上限、各自 2 分钟超时、各自算顺序，用户看到的排队文案
+   * 和先后就会飘。这里只暴露实例，写入口径（`onExpire` / `onOverflow` / 重试判定）
+   * 仍然钉在构造函数里那一份。
+   */
+  get reconnectSendQueue(): QQReconnectSendQueue {
+    return this.retryQueue
+  }
+
+  /**
    * 排队超时 / 被挤掉的通知。
    *
    * 走 TG 侧回执出口（reply 原消息 + 按会话节流），文案必须和「真发不出去」区分开：

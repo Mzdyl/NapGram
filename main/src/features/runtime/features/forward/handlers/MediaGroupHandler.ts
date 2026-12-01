@@ -1,6 +1,7 @@
 import type { Message } from '@mtcute/core'
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { Instance, IQQClient } from '../../../runtime-types.js'
+import type { QQReconnectSendQueue } from '../utils/qqSendQueue.js'
 import type { ForwardFailureNotice } from './TelegramMessageHandler.js'
 import type { SenderHeader } from './senderHeader.js'
 import { messageConverter } from '@napgram/message-kit'
@@ -8,6 +9,7 @@ import { getLogger } from '../../../capabilities/logging.js'
 import { ALBUM_MEDIA_TYPES } from '../../../../../shared/utils/mediaTypes.js'
 import { ForwardMapper } from '../services/MessageMapper.js'
 import { QQHeaderImage } from '../senders/QQHeaderImage.js'
+import { isTransientQQConnectionError } from '../utils/qqConnectionErrors.js'
 import {
   buildPairSenderHeader,
   resolveQqChatType,
@@ -15,6 +17,21 @@ import {
 } from './senderHeader.js'
 
 const logger = getLogger('MediaGroupHandler')
+
+/**
+ * 一次相册发送的上下文。
+ *
+ * 相册是「一次多条」：断线时排进队列的必须是**整组**，重放时也要整组重新走一遍
+ * （重放一次裸 `sendMessage` 会丢掉 tg→qq 映射、昵称头、spoiler 拆分判断）。
+ */
+export interface AlbumSendOptions {
+  /** 断线时是否允许把整组排进队列。来自队列的重放传 `false`（见 `deliverMediaGroup`）。 */
+  allowQueue?: boolean
+  /** 首次入队时刻：重放时原样带回来，`2 分钟` 按第一次入队算。 */
+  queuedAt?: number
+  /** 相册分组 id（日志 / 通知里指认是哪一组）。 */
+  groupId?: string
+}
 
 /**
  * R13 · 可转发媒体判定。
@@ -76,6 +93,16 @@ export class MediaGroupHandler {
      * 失败提示必须回到 TG —— 发进 QQ 群等于没提示。
      */
     private readonly failureNotice?: ForwardFailureNotice,
+    /**
+     * 断线排队用的队列（**与单条消息同一个实例**，见 `TelegramMessageHandler.reconnectSendQueue`）。
+     *
+     * 传的是取值函数而不是实例：`MediaGroupHandler` 比 `TelegramMessageHandler` 先构造，
+     * 此刻队列还不存在。用闭包延迟取值，队列仍然只有一条 —— 上限 20 条 / 2 分钟超时 /
+     * 通知文案都跟单条消息共用同一份，不会出现两条队列各自计数。
+     *
+     * 没注入（老调用方 / 测试）时按「不入队」处理，行为与接入前一致：直接发、直接报错。
+     */
+    private readonly reconnectQueue?: () => QQReconnectSendQueue | undefined,
   ) { }
 
   /** 传给 converter 的下载上下文。 */
@@ -106,6 +133,63 @@ export class MediaGroupHandler {
 
   private getQqChatType(pair: any): 'private' | 'group' | 'channel' {
     return resolveQqChatType(pair)
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 断线排队（相册方向）
+   *
+   * 单条消息已经在 `TelegramMessageHandler` 里接上了 `QQReconnectSendQueue`，
+   * 相册以前没接：断线那一秒冲出来的相册直接 sendMessage → NapCat 抛
+   * `连接未建立` → 用户收到「❌ 发送到 QQ 失败：相册（…）」，整组照片永久丢失。
+   * 现在补上同一道闸门，并且**复用同一个队列实例**（不新造队列）：
+   *   ① 发之前同步查连接，没就绪 → 整组入队；
+   *   ② 重连 → `ForwardFeature` 触发 flush，队列按顺序执行组内那条闭包 → 整组重发；
+   *   ③ 排队超 2 分钟 → 队列丢弃并通知「QQ 连接中断，消息未送达：相册（…）」。
+   * ------------------------------------------------------------------ */
+
+  /**
+   * QQ 传输层现在是否还连着（同步、零 RPC）。判定与单条消息完全一致
+   * （`TelegramMessageHandler.isQQConnectionReady`），适配器没暴露 `isConnected`
+   * 时按「就绪」处理：老行为不变，真正的断线仍由错误分类兜住。
+   */
+  private isQQConnectionReady(): boolean {
+    const probe = (this.qqClient as any)?.isConnected
+    if (typeof probe !== 'function')
+      return true
+    try {
+      return probe.call(this.qqClient) !== false
+    }
+    catch {
+      return true
+    }
+  }
+
+  /**
+   * 把**整组**相册排进断线队列（队列项就是一个闭包，队列不关心它发的是单条还是相册）。
+   *
+   * @returns true = 已排队（调用方不要再发失败回执）；false = 没排上（没有队列可用）。
+   */
+  private enqueueAlbumForReconnect(
+    groupId: string,
+    messages: Message[],
+    pair: any,
+    queuedAt: number,
+  ): boolean {
+    const queue = this.reconnectQueue?.()
+    if (!queue)
+      return false
+
+    // 回执 / 通知要 reply 相册里最后那条（TG 侧看得见的那条），与失败出口一致。
+    const tgId = messages[messages.length - 1]?.id
+    return queue.enqueue({
+      // 队列的通知出口（`TelegramMessageHandler.notifyReconnectDropped`）直接用这个标签，
+      // 超时文案就是「QQ 连接中断，消息未送达：相册（已排队 2 分钟仍未重连成功）」。
+      label: '相册',
+      queuedAt,
+      context: { pair, tgId, kind: 'album', groupId, count: messages.length },
+      // 重放 = 整组重新走一遍 `deliverMediaGroup`（重新取段链、重做 spoiler 判断、重写映射）。
+      run: () => this.deliverMediaGroup(groupId, messages, pair, { allowQueue: false, queuedAt }),
+    })
   }
 
   /** 组一条 QQ 消息（`__napCatSegments` = 段链已经就绪，QQ 客户端不必再转换）。 */
@@ -192,11 +276,17 @@ export class MediaGroupHandler {
   }
 
   /** R13 · 逐条单独发送（相册含遮罩时用），遮罩图本身留给单条路径的卡片。 */
-  private async sendIndividually(messages: Message[], pair: any): Promise<void> {
+  private async sendIndividually(messages: Message[], pair: any, options: AlbumSendOptions = {}): Promise<void> {
     let failed = 0
     let lastReason = 'unknown'
     // 回执要 reply 相册里最后那条（TG 侧看得见的那条），别只往 QQ 甩一句。
     let lastTgMsgId: string | number | undefined
+    // 已经发出去几条：相册在这里是**一张一张发**的，所以「部分已送达」是真实存在的
+    // 状态（第 1 张成功、第 2 张撞上断线）。有部分送达就绝不整组重放 —— 否则用户
+    // 会收到重复的图（与 `TelegramMessageHandler` 里 `partialDelivered` 同一条铁律）。
+    let delivered = 0
+    // 撞上的连接类错误（第一个）：断线之后剩下的每一条都发不出去，别再一条条排队撞墙。
+    let connectionError: unknown
 
     for (const msg of messages) {
       try {
@@ -228,6 +318,7 @@ export class MediaGroupHandler {
         const receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), msgWithSegments)
 
         if (receipt?.success) {
+          delivered++
           await this.mapper.saveTgToQqMapping(msgWithSegments, msg, receipt, pair)
         }
         else {
@@ -235,6 +326,10 @@ export class MediaGroupHandler {
           lastReason = String((receipt as any)?.error || 'unknown')
           lastTgMsgId = msg.id
           logger.warn(`[MediaGroup] individual send rejected: tg=${msg.id} reason=${lastReason}`)
+          if (isTransientQQConnectionError((receipt as any)?.error)) {
+            connectionError = (receipt as any)?.error
+            break
+          }
         }
       }
       catch (e) {
@@ -242,7 +337,18 @@ export class MediaGroupHandler {
         lastReason = describeError(e)
         lastTgMsgId = msg.id
         logger.error(`[MediaGroup] individual send failed: tg=${msg.id}`, e)
+        if (isTransientQQConnectionError(e)) {
+          connectionError = e
+          break
+        }
       }
+    }
+
+    // 断线且**一条都没发出去** → 整组排队，重连后整组重发（不会重复）。
+    if (connectionError !== undefined && delivered === 0 && options.allowQueue !== false
+      && this.enqueueAlbumForReconnect(options.groupId ?? 'album', messages, pair, options.queuedAt ?? Date.now())) {
+      logger.info(`[MediaGroup] QQ 连接未就绪，相册（逐条发送）整组排队，共 ${messages.length} 条`)
+      return
     }
 
     if (failed > 0)
@@ -319,22 +425,56 @@ export class MediaGroupHandler {
     this.mediaGroupBuffer.delete(groupId)
     logger.info(`[MediaGroup] Flushing group ${groupId} with ${buffer.messages.length} messages`)
 
+    await this.deliverMediaGroup(groupId, buffer.messages, buffer.pair, { groupId })
+  }
+
+  /**
+   * 真正把一组相册发出去（默认合并成一条气泡；含遮罩时逐条单发）。
+   *
+   * 从 `flushMediaGroup` 里抽出来，是为了让断线排队能重放**整组**：队列项放的是
+   * `() => this.deliverMediaGroup(...)`，重放时重新收集段链、重做 spoiler 判断、
+   * 重写 tg→qq 映射 —— 重放一次裸 `sendMessage` 这些全会丢。
+   *
+   * @param options.allowQueue 断线时是否允许把整组排回队列。来自队列的重放传 `false`：
+   *   重放途中再断线由队列自己的 `isRetryableError` 把这一条（连同后面几条）按原顺序
+   *   放回队头，这里再入队会让同一条既在重放又在排队。
+   * @param options.queuedAt 首次入队时刻（重放沿用，`2 分钟` 超时按最初那一刻算）。
+   */
+  private async deliverMediaGroup(
+    groupId: string,
+    messages: Message[],
+    pair: any,
+    options: AlbumSendOptions = {},
+  ): Promise<void> {
+    const allowQueue = options.allowQueue !== false
+    const queuedAt = options.queuedAt ?? Date.now()
+
     // Sort by message ID to preserve order
-    buffer.messages.sort((a, b) => a.id - b.id)
+    const sorted = [...messages].sort((a, b) => a.id - b.id)
 
     // 失败提示 reply 相册里的最后一条：TG 用户就在那条旁边，看得见。
-    const noticeTgMsgId = buffer.messages[buffer.messages.length - 1]?.id
+    const noticeTgMsgId = sorted[sorted.length - 1]?.id
+
+    // 断线闸门（相册版）：和 `TelegramMessageHandler.handleTGMessage` 顶部那道同一个判定。
+    // 连接没就绪就把**整组**排进队列 —— 相册是一次多条，重放必须整组一起，逐张排队会
+    // 把一相册拆成几条气泡。排上队就不发失败回执：这不是发不出去，是还没轮到。
+    if (allowQueue && !this.isQQConnectionReady()) {
+      if (this.enqueueAlbumForReconnect(groupId, sorted, pair, queuedAt)) {
+        logger.info(`[MediaGroup] QQ 连接未就绪，相册 ${groupId}（${sorted.length} 条）整组排队`)
+        return
+      }
+    }
 
     // R13: 兜底 —— 缓冲里只要有遮罩就整组拆开单发（handleMediaGroup 已经在入缓冲前拦掉，
     // 这里防的是同组消息乱序/竞态时把遮罩合并进来）。
-    if (buffer.messages.some(msg => this.messageHasSpoiler(msg))) {
+    if (sorted.some(msg => this.messageHasSpoiler(msg))) {
       logger.info(`[MediaGroup] group ${groupId} contains spoiler media → send individually instead of merging`)
       try {
-        await this.sendIndividually(buffer.messages, buffer.pair)
+        await this.sendIndividually(sorted, pair, { allowQueue, queuedAt, groupId })
       }
       catch (e) {
         logger.error(`[MediaGroup] Failed to send group ${groupId} individually:`, e)
-        await this.sendFailureNotice(buffer.pair, describeError(e), noticeTgMsgId)
+        await this.sendFailureNotice(pair, describeError(e), noticeTgMsgId)
       }
       return
     }
@@ -343,7 +483,7 @@ export class MediaGroupHandler {
       // Build QQ message chain
       const napCatSegments: any[] = []
 
-      for (const msg of buffer.messages) {
+      for (const msg of sorted) {
         const { segments } = await this.collectSegments(msg)
         napCatSegments.push(...segments)
       }
@@ -351,7 +491,7 @@ export class MediaGroupHandler {
       // Get caption/text from any message in the group (find first non-empty text)
       // In Telegram Media Groups, caption can be on any photo, usually the first one
       let caption = ''
-      for (const msg of buffer.messages) {
+      for (const msg of sorted) {
         if (msg.text && msg.text.trim()) {
           caption = msg.text
           break // Use first non-empty caption found
@@ -362,7 +502,7 @@ export class MediaGroupHandler {
       // 至少让 QQ 侧看到「这条相册没送到」。
       if (napCatSegments.length === 0 && !caption) {
         logger.warn(`[MediaGroup] group ${groupId} produced no sendable content`)
-        await this.sendFailureNotice(buffer.pair, '没有可发送的媒体', noticeTgMsgId)
+        await this.sendFailureNotice(pair, '没有可发送的媒体', noticeTgMsgId)
         return
       }
 
@@ -370,46 +510,60 @@ export class MediaGroupHandler {
         napCatSegments.push({ type: 'text', data: { text: caption } })
       }
 
-      const nicknameMode = this.getNicknameMode(buffer.pair)
+      const nicknameMode = this.getNicknameMode(pair)
       const showTGToQQNickname = nicknameMode[1] === '1'
       if (showTGToQQNickname) {
         // 头部与单条消息同源：全角冒号 + forwardedFrom 回退 + QQ_HEADER_IMAGE 头像卡。
         // 图头/文字头作为**同一批消息的第一段**插进去，不会多出一条气泡。
-        const firstUnified = messageConverter.fromTelegram(buffer.messages[0] as any)
-        const header = await this.buildSenderHeader(buffer.pair, firstUnified)
+        const firstUnified = messageConverter.fromTelegram(sorted[0] as any)
+        const header = await this.buildSenderHeader(pair, firstUnified)
         napCatSegments.unshift(...toHeaderSegments(header))
       }
 
       // Use last message for metadata (ID, timestamp, etc)
-      const lastMsg = buffer.messages[buffer.messages.length - 1]
+      const lastMsg = sorted[sorted.length - 1]
       const msgWithSegments: UnifiedMessage = {
         id: String(lastMsg.id),
         platform: 'telegram' as const,
-        chat: { id: String(buffer.pair.qqRoomId), type: this.getQqChatType(buffer.pair), name: '' },
+        chat: { id: String(pair.qqRoomId), type: this.getQqChatType(pair), name: '' },
         sender: { id: String(lastMsg.sender?.id || '0'), name: '', avatar: '' },
         timestamp: Math.floor(lastMsg.date.getTime() / 1000),
         content: napCatSegments as any,
       };
       (msgWithSegments as any).__napCatSegments = true
 
-      const receipt = await this.qqClient.sendMessage(String(buffer.pair.qqRoomId), msgWithSegments)
+      const receipt = await this.qqClient.sendMessage(String(pair.qqRoomId), msgWithSegments)
 
       if (receipt?.success) {
         const msgId = receipt.messageId || (receipt as any).data?.message_id || (receipt as any).id
-        logger.info(`[MediaGroup] Flushed group ${groupId} -> QQ ${buffer.pair.qqRoomId} (seq: ${msgId})`)
-        await this.mapper.saveTgToQqMapping(msgWithSegments, lastMsg, receipt, buffer.pair)
+        logger.info(`[MediaGroup] Flushed group ${groupId} -> QQ ${pair.qqRoomId} (seq: ${msgId})`)
+        await this.mapper.saveTgToQqMapping(msgWithSegments, lastMsg, receipt, pair)
       }
       else {
         // R13: 回执失败以前什么都不做（用户侧完全静默）。
         const reason = String((receipt as any)?.error || 'unknown')
+        // 第二道闸门（和单条消息一样）：检查时还连着、发送时已经断了。
+        // 合并相册就是**一条气泡**，不存在「半条已送达」，所以这里可以整组重排；
+        // 逐条单发的那条路径（spoiler）在 `sendIndividually` 里自己判断 delivered。
+        if (allowQueue && isTransientQQConnectionError((receipt as any)?.error)
+          && this.enqueueAlbumForReconnect(groupId, sorted, pair, queuedAt)) {
+          logger.info(`[MediaGroup] 相册 ${groupId} 撞上连接错误，整组排队等待重连`)
+          return
+        }
         logger.warn(`[MediaGroup] Flush of group ${groupId} rejected by QQ: ${reason}`)
-        await this.sendFailureNotice(buffer.pair, reason, noticeTgMsgId)
+        await this.sendFailureNotice(pair, reason, noticeTgMsgId)
       }
     }
     catch (error) {
       logger.error(`[MediaGroup] Failed to flush group ${groupId}:`, error)
+      // 抛异常同样是「现在发不了」：聚合相册一条气泡都没送达，可以整组重排。
+      if (allowQueue && isTransientQQConnectionError(error)
+        && this.enqueueAlbumForReconnect(groupId, sorted, pair, queuedAt)) {
+        logger.info(`[MediaGroup] 相册 ${groupId} 处理时撞上连接错误，整组排队等待重连`)
+        return
+      }
       // R13: 异常也不静默 —— 相册没送到时必须让人看见一句话。
-      await this.sendFailureNotice(buffer.pair, describeError(error), noticeTgMsgId)
+      await this.sendFailureNotice(pair, describeError(error), noticeTgMsgId)
     }
   }
 
