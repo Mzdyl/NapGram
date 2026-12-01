@@ -258,13 +258,37 @@ describe('telegramSender', () => {
 
   it('sendToTelegram handles forward message', async () => {
     const sender = new TelegramSender(mockInstance)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
     const msg: any = {
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'forward', data: { id: 'f1' } }],
     }
     await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
     expect(db.insert).toHaveBeenCalled()
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
+    // 占位必须自己说清「内容取不到」：`[转发消息]` 和「转发里真的什么都没有」以前长得一样
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', expect.any(Object))
+    // 取不到也要留下**为什么**（以前这一支是静默 return，13 小时日志里一条线索都没有）
+    const warnText = warnSpy.mock.calls.map((call: any[]) => call.map(String).join(' ')).join(' | ')
+    expect(warnText).toContain('getForwardMsg')
+  })
+
+  it('fetches the forward body with the injected client even when instance.qqClient is missing', async () => {
+    // 线上 2026-12-01 的两条合并转发：`get_forward_msg` 一次都没被调用过（13h 日志为证），
+    // 唯一的静默出口就是 `instance.qqClient` 上没有 getForwardMsg。构造注入的客户端优先。
+    const qqClient = {
+      getForwardMsg: mock().mockResolvedValue([
+        { sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: '明天几点集合' } }] },
+      ]),
+    }
+    const sender = new TelegramSender(mockInstance, undefined, undefined, qqClient as any)
+    const content: any = { type: 'forward', data: { id: 'resid-injected', messages: [] } }
+
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
+
+    expect(qqClient.getForwardMsg).toHaveBeenCalledWith('resid-injected', undefined, expect.any(Object))
+    const sent = String(mockChat.sendMessage.mock.calls[0][0])
+    expect(sent).toContain('转发的消息记录')
+    expect(sent).not.toContain('内容无法获取')
   })
 
   it('renders a merged-forward brief instead of a bare placeholder', async () => {
@@ -464,24 +488,24 @@ describe('telegramSender', () => {
     expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('转发的消息记录')
   })
 
-  it('degrades to [转发消息] when get_forward_msg rejects', async () => {
+  it('degrades to the readable placeholder when get_forward_msg rejects', async () => {
     const qqClient = { getForwardMsg: mock().mockRejectedValue(new Error('get_forward_msg failed')) }
     const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
     const content: any = { type: 'forward', data: { id: 'resid-2', messages: [] } }
 
     await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
 
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', expect.any(Object))
     expect(content.data.messages).toEqual([])
   })
 
-  it('degrades to [转发消息] when get_forward_msg returns nothing', async () => {
+  it('degrades to the readable placeholder when get_forward_msg returns nothing', async () => {
     const qqClient = { getForwardMsg: mock().mockResolvedValue([]) }
     const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
 
     await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'forward', data: { id: 'resid-3', messages: [] } }] } as any, { id: 1 }, undefined, '00')
 
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息]', expect.any(Object))
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', expect.any(Object))
   })
 
   it('prefixes the nickname with a colour dot and drops the QQ number', async () => {
@@ -1141,6 +1165,51 @@ describe('telegramSender', () => {
     expect(result).toBeNull()
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('空正文'))
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('qq-empty-body-1'))
+  })
+
+  it('does not cry "空正文" after a voice note was actually sent', async () => {
+    // 线上 2026-12-01T17:00:31Z（qqMsgId=1810594925, types=audio）：语音明明发出去了
+    // （DEBUG `QQ message 1810594925 -> TG -1006010789213 (id: 3719)`），收尾却把整条
+    // 记成「空正文，未发送任何内容」—— 语音分支不写 textParts，旧判据必然误报。
+    const sender = new TelegramSender(mockInstance)
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue('/tmp/a.amr')
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({ data: bytesFromUtf8('amr'), fileName: 'a.amr' })
+    spyOn((sender as any).audioConverter, 'prepareVoiceMedia').mockResolvedValue({ type: 'voice', file: bytesFromUtf8('ogg'), duration: 1 })
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+
+    const msg: any = {
+      id: 'qq-voice-1',
+      chat: { id: '20002', type: 'group' },
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'audio', data: { file: 'a.amr' } }],
+    }
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    expect(mockChat.client.sendMedia).toHaveBeenCalled()
+    const warnText = warnSpy.mock.calls.map((call: any[]) => call.map(String).join(' ')).join(' | ')
+    expect(warnText).not.toContain('空正文')
+  })
+
+  it('sends the "[语音获取失败]" placeholder and still stays quiet about the body', async () => {
+    // 取不到语音时占位文本必须真的发出去（文案在 `qqMediaFetch.AUDIO_FETCH_FAILED_TEXT`），
+    // 而且不能被 `data.placeholder` 哨兵吃掉 —— 语音分支没有这个判断，这里钉住它。
+    const sender = new TelegramSender(mockInstance)
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockRejectedValue(new Error('No audio source available'))
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue(undefined)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
+
+    const msg: any = {
+      id: 'qq-voice-2',
+      chat: { id: '20002', type: 'group' },
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'audio', data: { file: 'a.amr' } }],
+    }
+    await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
+
+    const sentTexts = mockChat.sendMessage.mock.calls.map((call: any[]) => String(call[0]))
+    expect(sentTexts).toContain('[语音获取失败]')
+    const warnText = warnSpy.mock.calls.map((call: any[]) => call.map(String).join(' ')).join(' | ')
+    expect(warnText).not.toContain('空正文')
   })
 
   it('keeps a user-typed "[图片]" instead of swallowing it as a placeholder', async () => {

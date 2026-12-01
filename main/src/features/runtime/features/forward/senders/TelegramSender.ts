@@ -1,7 +1,7 @@
 /* eslint-disable eslint-comments/no-unlimited-disable */
 /* eslint-disable */
 import type { MessageContent, UnifiedMessage } from '@napgram/message-kit'
-import type { Instance } from '../../../runtime-types.js'
+import type { Instance, IQQClient } from '../../../runtime-types.js'
 import type { MediaFeatureSource } from './mediaSource.js'
 import type { NormalizedFile } from './FileNormalizer.js'
 import type { SelfAtMentionTarget, TelegramMentionEntity } from '../utils/render.js'
@@ -99,8 +99,14 @@ function describePhotoBudgetSkip(source: Uint8Array): string | undefined {
  */
 const FORWARD_FETCH_BUDGET_MS = 8_000
 
-/** 取不到正文时的占位文案。带 `x0` 的旧文案已经没人要看「有 0 条」。 */
-const FORWARD_PLACEHOLDER_TEXT = '[转发消息]'
+/**
+ * 取不到正文时的占位文案。带 `x0` 的旧文案已经没人要看「有 0 条」。
+ *
+ * 必须**自己说清是「取不到」**：以前的 `[转发消息]` 和「转发里确实什么都没有」长得一模一样，
+ * 线上 2026-12-01T15:02:03Z / 19:00:57Z 两条（chat=924225889）就是这样 —— 气泡发出去了，
+ * 用户看到的却是光秃秃一个 `[转发消息]`，没人能判断内容到底丢没丢。
+ */
+const FORWARD_PLACEHOLDER_TEXT = '[转发消息] 内容无法获取'
 
 /** 给 `get_forward_msg` 兜一个总预算（含 adapter 内部的媒体水合） */
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -443,6 +449,16 @@ export class TelegramSender {
     private readonly instance: Instance,
     private readonly mediaSource?: MediaFeatureSource,
     private readonly contentRenderer: (content: MessageContent) => string = renderContent,
+    /**
+     * 取合并转发正文用的 QQ 客户端。
+     *
+     * **必须由构造方注入**（`ForwardFeature` 手里那个 `IQQClient`），不能只读 `instance.qqClient`：
+     * `instance.qqClient` 是宿主在 `ConnectionSupervisor` 里挂上去的可选字段（断开时会被置
+     * `undefined`），而未注入时 `ensureForwardMessages` 会**静默**提前 return —— 线上 13 小时
+     * 日志里 `get_forward_msg` 一次都没被调用过，两条合并转发直接渲染成占位（见
+     * `FORWARD_PLACEHOLDER_TEXT` 的注释）。
+     */
+    private readonly qqClient?: IQQClient,
   ) {
     this.audioConverter = new AudioConverter()
     this.fileNormalizer = new FileNormalizer(mediaSource)
@@ -513,6 +529,13 @@ export class TelegramSender {
     }
 
     let lastSent: any = null
+    /**
+     * 「这次真被某个分支接住」的段数。
+     *
+     * 收尾那条 `空正文` warn 的唯一判据（见 `flushPending`）：语音 / 文件 / 位置 / 骰子 /
+     * 合并转发都不写 `textParts`，用「正文是否为空」判必然误报。
+     */
+    let meaningfulSegments = 0
     // 同一条 QQ 消息里的图片/视频攒成一个相册（Telegram 的 media group 只收 photo/video）
     const mediaBatch: MessageContent[] = []
 
@@ -698,8 +721,11 @@ export class TelegramSender {
      * - 只有文本：1 条消息（富头卡片也挂这条）→ 1 个气泡
      * - 有媒体：**先**一条带卡片的文本（身份），**再**一条媒体（caption 只留用户正文）→ 2 个气泡
      * - caption 装不下：媒体照发，溢出的文本在媒体之后补一条
+     *
+     * @param options.final 循环结束后的**收尾**调用。只有收尾才允许打「空正文」那条 warn：
+     *   循环中途的调用经常只是「先把攒着的相册落盘」，此时 `textParts` 天然是空的。
      */
-    const flushPending = async (): Promise<void> => {
+    const flushPending = async (options: { final?: boolean } = {}): Promise<void> => {
       if (mediaBatch.length === 0) {
         const body = textParts.join(' ').trim()
         if (!body && !pendingLabel) {
@@ -708,12 +734,21 @@ export class TelegramSender {
           // reply 段。以前这里直接 return —— 调用方拿到 null，`if (sentMsg)` 没有 else，
           // 于是**零日志零提示**，消息无声消失（审计里的 D15 / D20）。
           // 这里至少留一条带 id 与段型的 warn，让人能反推是哪条消息、哪几种段。
-          const segmentTypes = (msg.content ?? []).map(item => item.type)
-          this.logger.warn(
-            `[Forward] 空正文，未发送任何内容（qqMsgId=${msg.id || '-'}, `
-            + `chat=${(msg.chat as any)?.id ?? '-'}, segments=${segmentTypes.length}, `
-            + `types=${segmentTypes.join(',') || 'none'}, nicknameMode=${nicknameMode}）`,
-          )
+          //
+          // **但只有当「一个段都没被任何分支接住」时才算空正文**：语音 / 文件 / 位置 /
+          // 骰子 / 合并转发这些分支根本不往 `textParts` 里写东西，它们发完以后收尾调用
+          // 必然看到「body 空 + 没有昵称头」。以前这里无条件 warn，于是 2026-12-01 的
+          // 语音（17:00:31，TG id=3719 已发出）和两条合并转发（15:02:03 / 19:00:57，
+          // 简报 id=3632 / 3819 已发出）全被记成「未发送任何内容」—— 日志在说谎，
+          // 真出问题时反而没法靠它定位。
+          if (options.final && meaningfulSegments === 0) {
+            const segmentTypes = (msg.content ?? []).map(item => item.type)
+            this.logger.warn(
+              `[Forward] 空正文，未发送任何内容（qqMsgId=${msg.id || '-'}, `
+              + `chat=${(msg.chat as any)?.id ?? '-'}, segments=${segmentTypes.length}, `
+              + `types=${segmentTypes.join(',') || 'none'}, nicknameMode=${nicknameMode}）`,
+            )
+          }
           return
         }
         textParts = []
@@ -794,6 +829,7 @@ export class TelegramSender {
           // 文本不再抢在媒体前面单发：它并进本条消息里媒体的 caption，
           // 由 invert 保证「文字在上、图片在下」，整条只占 1 个气泡。
           textParts.push(renderSegment(content))
+          meaningfulSegments += 1
           break
 
         case 'image':
@@ -803,6 +839,7 @@ export class TelegramSender {
             await flushPending()
           }
           mediaBatch.push(content)
+          meaningfulSegments += 1
           break
         }
 
@@ -818,6 +855,7 @@ export class TelegramSender {
             await flushPending()
           }
           mediaBatch.push(content)
+          meaningfulSegments += 1
           break
         }
 
@@ -827,6 +865,7 @@ export class TelegramSender {
           if (mediaBatch.length > 0) {
             await flushPending()
           }
+          meaningfulSegments += 1
           // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
           // （takeCaption 内部先发卡片，卡片成功就不会把昵称写进 caption）
           lastSent = (await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id)) || lastSent
@@ -840,6 +879,7 @@ export class TelegramSender {
           // 卡片必须排在简报前面，而且必须真的落地 —— 否则昵称会以 `🔴昵称:` 的文字头
           // 顶上简报（用户截图），这一条消息就成了唯一「没有卡片」的异类。
           const caption = await takeCaption()
+          meaningfulSegments += 1
           lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '')) || lastSent
           break
         }
@@ -852,6 +892,7 @@ export class TelegramSender {
           // 求值，串行落地，所以卡片一定排在地图之前），正文再跟着地图走：
           //   卡片 1 条（身份） → 位置 1 条（caption = 用户正文 + 高德回链）
           // 卡片落地后 caption 里不会再有 `🔴昵称:`，地图那条只剩用户自己的话和高德回链。
+          meaningfulSegments += 1
           lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, await takeCaption())) || lastSent
           break
 
@@ -865,6 +906,7 @@ export class TelegramSender {
           // 取走即消费：这条消息的昵称到此为止，不会再漏进后面任何正文。
           await sendHeaderCard()
           takeFallbackLabel()
+          meaningfulSegments += 1
           lastSent = (await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '')) || lastSent
           break
 
@@ -874,8 +916,8 @@ export class TelegramSender {
       }
     }
 
-    // 收尾：剩下的媒体/文本一次发完
-    await flushPending()
+    // 收尾：剩下的媒体/文本一次发完（只有这一次允许判「空正文」）
+    await flushPending({ final: true })
     return lastSent
   }
 
@@ -1450,9 +1492,28 @@ export class TelegramSender {
       return existing
 
     const resId = data?.id ? String(data.id) : ''
-    const qqClient: any = (this.instance as any)?.qqClient
-    if (!resId || typeof qqClient?.getForwardMsg !== 'function')
+    if (!resId) {
+      // 以前这一支和下面那一支都是 `return existing` 的**静默**返回：调用方只看到空数组，
+      // 正文降级成占位，日志里一个字都没有，谁都查不出「为什么内容没拉到」。
+      this.logger.warn(
+        `[Forward] 合并转发段没有 resid，无法拉取内容（qqMsgId=${String((content as any)?.data?.qqMsgId ?? '-')}, `
+        + `dataKeys=${Object.keys(data ?? {}).join(',') || '-'}），降级为占位`,
+      )
       return existing
+    }
+
+    // 注入的客户端优先：它就是本 feature 一直在用的那个（`ForwardFeature.qqClient`）。
+    const injected = this.qqClient as any
+    const fromInstance = (this.instance as any)?.qqClient
+    const qqClient = typeof injected?.getForwardMsg === 'function' ? injected : fromInstance
+    if (typeof qqClient?.getForwardMsg !== 'function') {
+      this.logger.warn(
+        `[Forward] 取不到合并转发内容：QQ 客户端没有 getForwardMsg（resId=${resId}, `
+        + `injected=${injected ? typeof injected.getForwardMsg : 'none'}, `
+        + `instanceClient=${fromInstance ? typeof fromInstance.getForwardMsg : 'none'}），降级为占位`,
+      )
+      return existing
+    }
 
     try {
       const nodes = await withDeadline(
@@ -1465,6 +1526,9 @@ export class TelegramSender {
         return []
       }
       data.messages = messages
+      // 成功也要留一行（debug）：以前的成功路径**完全静默**，配上降级时只剩一句 warn，
+      // 「内容拉到了没有」在日志里根本对不上号。
+      this.logger.debug(`[Forward] get_forward_msg ok (resId=${resId}, nodes=${messages.length})`)
       return messages
     }
     catch (e) {
@@ -1512,7 +1576,10 @@ export class TelegramSender {
     // 正文先定死：简报（或占位）跟 db / 按钮无关，任何一步挂了都不能把它带走。
     // `header` 只在**卡片发不出去**时才非空：那时它是 `🔴昵称:` 文字头（外加用户正文）；
     // 卡片成功时调用方已经把它消费掉，这里拿到的就只剩简报 —— 用户要的是「卡片 + 简报」。
-    const forwardText = formatForwardBrief(forwardMessages) ?? FORWARD_PLACEHOLDER_TEXT
+    // 简报为空（null / 空串 / 全空白）一律换成可读占位：这条路径**结构上**不允许空正文，
+    // 一个字节都算不出来也必须让收件人看到「这里本来有一条没拉到的合并转发」。
+    const brief = formatForwardBrief(forwardMessages)
+    const forwardText = brief && brief.trim() ? brief : FORWARD_PLACEHOLDER_TEXT
     let messageText = `${header}${forwardText}`
     const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
     // 「📃查看」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。

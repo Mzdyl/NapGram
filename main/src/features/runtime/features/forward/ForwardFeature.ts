@@ -89,6 +89,13 @@ const NO_PAIR_HINT_MAX_ENTRIES = 200
 const NO_PAIR_REACTION_EMOJI = '❌'
 /** QQ→TG 发送失败的 QQ 侧回执窗口：TG 侧整段不可用时，5 分钟只提示一次。 */
 const TG_SEND_FAIL_HINT_WINDOW_MS = 5 * 60 * 1000
+/**
+ * 未绑定配对的 QQ 群：同一个群每小时最多打一条 warn（其余降 debug）。
+ *
+ * 未绑定是**稳态**（管理员没 /bind 过），不是每来一条消息就该喊一次的故障；
+ * 线上 13 小时 71 条 `no TG pair` 里 63 条来自同一个群，把真问题挤出了视野。
+ */
+const NO_PAIR_WARN_INTERVAL_MS = 60 * 60 * 1000
 /** 工作模式还没配置好（初始化中）：TG 用户发消息不能石沉大海。 */
 const NOT_READY_HINT_TEXT = '⏳ 正在初始化，请稍后再试'
 
@@ -170,6 +177,14 @@ export class ForwardFeature {
   private tgNoPairDrops = 0
   /** 同上，QQ→TG 方向（以前这半边只有 debug，QQ 群里发出去的消息凭空消失）。 */
   private qqNoPairDrops = 0
+  /**
+   * 「未绑定配对的 QQ 群」打日志的冷却表：`qqRoomId → 上次打的时间`。
+   *
+   * 近 13 小时日志里 71 条 `no TG pair`（单群 63 条）全是同一个没绑定的群在刷 —— 那是一条
+   * **已知的稳态**（没绑定就不转发，符合预期），按条 warn 只会把真问题挤出视野。
+   * 现在按群每小时最多一条 warn（其余降到 debug 计数），`droppedTotal` 照旧带累计值。
+   */
+  private readonly qqNoPairWarnedAt = new Map<string, number>()
   /** 「未配置工作模式」只 warn 一次：这是实例级配置问题，按条刷屏没有意义。 */
   private warnedNoWorkMode = false
   /** 「消息内容为空 → 什么都没发」的 QQ 侧提示（5 分钟/配对，别刷屏）。 */
@@ -632,7 +647,7 @@ export class ForwardFeature {
       throw new Error('Forward map is not initialized for NapCat pipeline.')
     }
     this.forwardMap = pairs as ForwardMap
-    this.telegramSender = new TelegramSender(instance, mediaSource)
+    this.telegramSender = new TelegramSender(instance, mediaSource, undefined, this.qqClient)
     this.mapper = new ForwardMapper()
     this.replyResolver = new ReplyResolver(this.mapper)
     this.personalPairProvisioner = new PersonalPairProvisioner(instance, this.forwardMap, this.qqClient)
@@ -1610,22 +1625,30 @@ export class ForwardFeature {
       if (!pair && this.isPersonalMode())
         pair = await this.personalPairProvisioner.ensurePairForQQMessage(msg, qqChatType)
       if (!pair) {
-        // 以前这里是 debug：默认 LOG_LEVEL=info 时，QQ 群里发了消息却一条都没到 TG，
-        // 服务端一个字都不留（TG→QQ 方向早已升到 warn + 提示，见 processTelegramMessage）。
-        // 这里对齐另一半：warn + 累计计数 + 定位字段。**不加** QQ 侧回执 —— QQ 群里的
-        // 系统提示会刷屏，而这条日志足够定位（qqRoomId 是唯一需要的那一列）。
+        // 这里以前是 warn（为了「发出去的消息凭空消失」有据可查）。但**未绑定配对**是
+        // 稳态，不是故障：13 小时 71 条里 63 条来自同一个没绑定的群，warn 位被它占满。
+        // 现在按群限流：每小时第一条 warn（带累计数），其余降到 debug —— 既不丢线索，
+        // 也不再刷屏（`droppedTotal` 仍然在 warn 里给出准确的丢包总数）。
         this.qqNoPairDrops += 1
-        logger.warn(
-          {
-            qqRoomId: String(msg.chat.id),
-            qqChatType,
-            qqMsgId: String(msg.id),
-            senderId: String(msg.sender?.id ?? ''),
-            workMode: (this.instance as any)?.workMode,
-            droppedTotal: this.qqNoPairDrops,
-          },
-          `[Forward][QQ->TG] no TG pair for QQ chat ${msg.chat.id} (${qqChatType}), message dropped`,
-        )
+        const qqRoomId = String(msg.chat.id)
+        const now = Date.now()
+        const lastWarnedAt = this.qqNoPairWarnedAt.get(qqRoomId) ?? 0
+        const payload = {
+          qqRoomId,
+          qqChatType,
+          qqMsgId: String(msg.id),
+          senderId: String(msg.sender?.id ?? ''),
+          workMode: (this.instance as any)?.workMode,
+          droppedTotal: this.qqNoPairDrops,
+        }
+        const text = `[Forward][QQ->TG] no TG pair for QQ chat ${msg.chat.id} (${qqChatType}), message dropped`
+        if (now - lastWarnedAt >= NO_PAIR_WARN_INTERVAL_MS) {
+          this.qqNoPairWarnedAt.set(qqRoomId, now)
+          logger.warn(payload, text)
+        }
+        else {
+          logger.debug(payload, `${text}（本群同小时已 warn 过一次，降级 debug）`)
+        }
         return
       }
 

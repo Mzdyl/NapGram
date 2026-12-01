@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
-import { MessageUtils } from '../MessageUtils.js'
+import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { formatTelegramError, MessageUtils, resetTelegramReplyFailureState } from '../MessageUtils.js'
 
 const envKitEnv = {
   ENABLE_AUTO_RECALL: true,
@@ -26,8 +26,50 @@ mock.module('@napgram/env-kit', () => ({
   },
 }))
 
+/** 单例：`getLogger('MessageUtils')` 每次返回同一个对象，测试才能 spyOn 到模块真正用的 logger */
+const sharedLogger = { debug: mock(), info: mock(), warn: mock(), error: mock(), trace: mock() }
 mock.module('@napgram/logger-kit', () => ({
-  getLogger: mock(() => ({ debug: mock(), info: mock(), warn: mock(), error: mock(), trace: mock() })),
+  getLogger: () => sharedLogger,
+}))
+
+/**
+ * `CHANNEL_PRIVATE` 的处置要落到 `ForwardPair.flags`（`markPairInactive`）上：
+ * 这里只关心「有没有按 tgChatId 反查 + 有没有写 flags」，所以把 db 换成记录调用的小替身。
+ */
+const dbCalls: { selected: number, executed: number, lastWhere: unknown } = { selected: 0, executed: 0, lastWhere: null }
+const pairRows = [{ id: 7, flags: 0, tgChatId: 123n, tgThreadId: null, qqRoomId: 99n, qqChatType: 'group', instanceId: 1 }]
+
+mock.module('@napgram/db-kit', () => ({
+  db: {
+    select: () => {
+      dbCalls.selected += 1
+      return {
+        from: () => ({
+          where: (condition: unknown) => {
+            dbCalls.lastWhere = condition
+            return Promise.resolve(pairRows)
+          },
+        }),
+      }
+    },
+    execute: async () => {
+      dbCalls.executed += 1
+      return { rows: [{ id: 7 }] }
+    },
+  },
+  schema: {
+    forwardPair: {
+      id: 'id',
+      flags: 'flags',
+      tgChatId: 'tgChatId',
+      tgThreadId: 'tgThreadId',
+      qqRoomId: 'qqRoomId',
+      qqChatType: 'qqChatType',
+      instanceId: 'instanceId',
+    },
+  },
+  eq: (a: unknown, b: unknown) => ({ a, b }),
+  sql: (...args: unknown[]) => ({ args }),
 }))
 
 describe('messageUtils', () => {
@@ -157,7 +199,67 @@ describe('messageUtils', () => {
     })
   })
 
+  describe('formatTelegramError', () => {
+    it('formats an mtcute RpcError as "code: text", never as a source frame', () => {
+      // 线上日志把 Bun 的 stack（第一行是 `19 |   is(text) {`）当成了错误信息，
+      // 真正的 `400 CHANNEL_PRIVATE` 被埋在最底下，grep 都搜不到。
+      const error: any = new Error('Telegram API error 400: CHANNEL_PRIVATE')
+      error.code = 400
+      error.text = 'CHANNEL_PRIVATE'
+      error.stack = '19 |   is(text) {\n20 |     return this.text === text;'
+      expect(formatTelegramError(error)).toBe('400 CHANNEL_PRIVATE')
+      expect(formatTelegramError(error)).not.toContain('19 |')
+    })
+
+    it('keeps retryable codes readable too (429 FLOOD_WAIT)', () => {
+      expect(formatTelegramError({ code: 429, text: 'FLOOD_WAIT_30' })).toBe('429 FLOOD_WAIT_30')
+    })
+
+    it('falls back to the message, then to a plain string', () => {
+      expect(formatTelegramError(new Error('boom'))).toBe('boom')
+      expect(formatTelegramError('  plain   text ')).toBe('plain text')
+      expect(formatTelegramError(undefined)).toBe('unknown error')
+    })
+  })
+
   describe('replyTG', () => {
+    beforeEach(() => {
+      resetTelegramReplyFailureState()
+      dbCalls.selected = 0
+      dbCalls.executed = 0
+    })
+
+    it('marks the pair inactive on CHANNEL_PRIVATE and then stops retrying', async () => {
+      // 日志文案由 `formatTelegramError` 的用例钉住（一行 `400 CHANNEL_PRIVATE`）；
+      // 这里钉的是**副作用**：pair 落 `PAIR_INACTIVE_FLAG` + 冷却窗口内不再发送。
+      const error: any = new Error('Telegram API error 400: CHANNEL_PRIVATE')
+      error.code = 400
+      error.text = 'CHANNEL_PRIVATE'
+      const mockTgBot: any = { sendText: mock().mockRejectedValue(error) }
+
+      await MessageUtils.replyTG(mockTgBot, '-1006010789213', '第一句')
+
+      // 永久错误 → 按 tgChatId 反查配对并写 PAIR_INACTIVE_FLAG
+      expect(dbCalls.selected).toBe(1)
+      expect(dbCalls.executed).toBe(1)
+
+      // 冷却窗口内不再撞同一个死目标
+      await MessageUtils.replyTG(mockTgBot, '-1006010789213', '第二句')
+      expect(mockTgBot.sendText).toHaveBeenCalledTimes(1)
+      expect(dbCalls.executed).toBe(1)
+    })
+
+    it('keeps a transient failure retryable and does not touch the pair', async () => {
+      const mockTgBot: any = { sendText: mock().mockRejectedValue({ code: 429, text: 'FLOOD_WAIT_30' }) }
+      await MessageUtils.replyTG(mockTgBot, '-1009999999999', 'hi')
+      expect(dbCalls.selected).toBe(0)
+      expect(dbCalls.executed).toBe(0)
+
+      mockTgBot.sendText.mockResolvedValue({})
+      await MessageUtils.replyTG(mockTgBot, '-1009999999999', 'hi again')
+      expect(mockTgBot.sendText).toHaveBeenCalledTimes(2)
+    })
+
     it('sends message to Telegram chat', async () => {
       const mockTgBot: any = { sendText: mock().mockResolvedValue({}) }
       await MessageUtils.replyTG(mockTgBot, '123456', 'Test message')
