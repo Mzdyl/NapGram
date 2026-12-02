@@ -264,6 +264,8 @@ describe('telegramMessageHandler', () => {
     const sent = deps.qqClient.sendMessage.mock.calls[0][1]
     const replySegment = sent.content.find((s: any) => s.type === 'reply')
     expect(replySegment).toBeDefined()
+    expect(replySegment.data.id).toBe('55')
+    expect(replySegment.data.seq).toBeUndefined()
     expect(replySegment.data.peer.chatType).toBe(2)
   })
 

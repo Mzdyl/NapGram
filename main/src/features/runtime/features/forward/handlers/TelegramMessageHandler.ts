@@ -997,12 +997,14 @@ export class TelegramMessageHandler {
         BigInt(pair.tgChatId),
       )
 
+      // Message.seq 存的是 OneBot 短 message_id，不是 NTQQ real_seq；
+      // NapCat v4.18+ 若同时收到 data.seq 会优先按 seq 查会话导致错引到最新一条消息，
+      // 因此这里只传 id，让 NapCat 通过 MessageUnique 短 ID 精确还原原消息。
       const replySegment = qqReply
         ? [{
             type: 'reply' as const,
             data: {
               id: String(qqReply.seq),
-              seq: qqReply.seq,
               rand: qqReply.rand !== undefined ? String(qqReply.rand) : undefined,
               pktnum: qqReply.pktnum,
               time: qqReply.time,
