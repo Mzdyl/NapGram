@@ -2865,6 +2865,36 @@ describe('forwardFeature', () => {
       await qqMessageHandler(qqClient)(createQqMessage({ id: 'after-rebind' }))
       expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
     })
+
+    it('skips poke events for an inactive pair without calling replyTG', async () => {
+      const pair = createPair({ flags: PAIR_INACTIVE_FLAG })
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { qqClient } = buildFeature()
+
+      qqClient.emit('poke', '20002', '10001', '10002')
+      await waitFor(() => {
+        expect(loggerMocks.debug).toHaveBeenCalledWith(
+          expect.objectContaining({ pairId: 10, tgChatId: '-100400', direction: 'qq2tg', event: 'poke' }),
+          expect.stringContaining('pair is marked inactive'),
+        )
+      })
+      expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+      expect(qqClient.getGroupMemberInfo).not.toHaveBeenCalled()
+    })
+
+    it('skips input status events for an inactive pair without calling getChat', async () => {
+      const pair = createPair({ flags: PAIR_INACTIVE_FLAG })
+      findPairByQQWithChatType.mockResolvedValue(pair)
+      const { feature, tgBot } = buildFeature()
+
+      await (feature as any).handleInputStatus({ chatId: '20002', chatType: 'group', typing: true })
+
+      expect(tgBot.getChat).not.toHaveBeenCalled()
+      expect(loggerMocks.debug).toHaveBeenCalledWith(
+        expect.objectContaining({ pairId: 10, tgChatId: '-100400', direction: 'qq2tg', event: 'input_status' }),
+        expect.stringContaining('pair is marked inactive'),
+      )
+    })
   })
 })
 

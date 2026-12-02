@@ -1932,6 +1932,9 @@ export class ForwardFeature {
       if (!pair)
         return
 
+      if (this.shouldSkipInactivePair('qq2tg', pair, { qqRoomId: groupId, event: 'poke' }))
+        return
+
       // Check if forwarding is enabled (QQ->TG)
       const forwardMode = this.getForwardMode(pair)
       if (forwardMode[0] === '0')
@@ -2136,8 +2139,10 @@ export class ForwardFeature {
     if (ownerId)
       await MessageUtils.replyTG(this.tgBot, ownerId, notice).catch(error => logger.warn(error, 'Failed to notify owner after personal pair removal'))
 
-    await MessageUtils.replyTG(this.tgBot, BigInt(pair.tgChatId), notice, pair.tgThreadId ?? undefined)
-      .catch(error => logger.warn(error, 'Failed to notify pair chat after personal pair removal'))
+    if (!isPairInactive(pair)) {
+      await MessageUtils.replyTG(this.tgBot, BigInt(pair.tgChatId), notice, pair.tgThreadId ?? undefined)
+        .catch(error => logger.warn(error, 'Failed to notify pair chat after personal pair removal'))
+    }
   }
 
   private handleFriendDecrease = async (uin: string) => {
@@ -2186,6 +2191,9 @@ export class ForwardFeature {
       const qqChatType = event.chatType === 'private' ? 'private' : event.chatType === 'channel' ? 'channel' : 'group'
       const pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, event.chatId, qqChatType)
       if (!pair)
+        return
+
+      if (this.shouldSkipInactivePair('qq2tg', pair, { qqRoomId: event.chatId, event: 'input_status' }))
         return
 
       const forwardMode = this.getForwardMode(pair)
