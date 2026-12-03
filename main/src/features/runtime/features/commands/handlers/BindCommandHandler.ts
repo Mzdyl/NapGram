@@ -4,6 +4,7 @@ import type { QqChatType } from '../utils/ForwardPairChatType.js'
 import type { CommandContext } from './CommandContext.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { addForwardPairWithChatType, findPairByTGWithChatType, formatQqChatTypeLabel, isForwardPairTgConflictError } from '../utils/ForwardPairChatType.js'
+import { resolveQqBindDisplayName } from '../utils/QqDisplayName.js'
 
 const logger = getLogger('BindCommandHandler')
 
@@ -55,9 +56,11 @@ export class BindCommandHandler {
       return
     }
 
+    const qqDisplayName = await resolveQqBindDisplayName(this.context.qqClient, qqTargetId, qqChatType)
+
     // add 会在已存在该 QQ 时更新 tgThreadId
     // 该 TG 会话已被别的实例/别的配对占用时抛冲突错误：把真实原因和怎么解绑直接回给运维，不再假装绑定成功。
-    const rec = await addForwardPairWithChatType(forwardMap, this.context.instance.id, qqTargetId, msg.chat.id, threadId, qqChatType)
+    const rec = await addForwardPairWithChatType(forwardMap, this.context.instance.id, qqTargetId, msg.chat.id, threadId, qqChatType, { qqDisplayName })
       .catch(async (error: unknown) => {
         if (!isForwardPairTgConflictError(error))
           throw error

@@ -22,7 +22,13 @@ export class StatusCommandHandler {
   ) { }
 
   async execute(msg: UnifiedMessage, _args: string[]): Promise<void> {
-    const isOnline = await this.context.qqClient.isOnline()
+    const qqClient = (this.context.instance as any)?.qqClient ?? this.context.qqClient
+    const isOnline = await qqClient.isOnline()
+    const rawUin = qqClient?.uin
+    const numericUin = Number(rawUin ?? 0)
+    const displayUin = Number.isFinite(numericUin) && numericUin > 0
+      ? String(rawUin)
+      : (typeof rawUin === 'string' && /^[1-9]\d*$/.test(rawUin.trim()) ? rawUin.trim() : '未知')
     const permissionStatus = this.permissionStatus?.()
     const permissionLine = permissionStatus
       ? (permissionStatus.available
@@ -45,14 +51,19 @@ export class StatusCommandHandler {
     const status = `
 机器人状态:
 - QQ: ${isOnline ? '在线' : '离线'}
-- QQ 号: ${this.context.qqClient.uin}
-- 昵称: ${this.context.qqClient.nickname}
-- 客户端类型: ${this.context.qqClient.clientType}
+- QQ 号: ${displayUin}
+- 昵称: ${qqClient?.nickname}
+- 客户端类型: ${qqClient?.clientType}
 ${permissionLine}
 ${personalModeLines}
         `.trim()
 
-    await this.context.replyTG(msg.chat.id, status)
+    if (typeof this.context.replyBoth === 'function') {
+      await this.context.replyBoth(msg, status, 'status')
+    }
+    else {
+      await this.context.replyTG(msg.chat.id, status)
+    }
     logger.info('Status command executed')
   }
 }

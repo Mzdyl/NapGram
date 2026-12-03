@@ -21,12 +21,17 @@ import type { MessageEvent, PluginContext } from '@napgram/sdk'
  */
 
 const MAX_TITLE_LENGTH = 120
+const NAME_LOCKED_FLAG = 131072
+const AVATAR_MIN_SIDE = 512
+const AVATAR_MAX_SIDE = 2560
 
 type PairKind = 'group' | 'friend' | 'channel'
 
 type StepState = 'ok' | 'failed' | 'skipped'
 
 interface RefreshPairLike {
+  id?: number | string
+  flags?: number | null
   qqRoomId: string | number | bigint
   qqChatType?: string | null
   qqDisplayName?: string | null
@@ -57,10 +62,108 @@ function cleanDisplayName(value: unknown): string {
 
 /**
  * 与 `PersonalSyncService.syncPair()` 的 `expectedTitle` 公式逐字一致：
- * 先压空白，再拼 `QQ 好友 ` 前缀，最后剥掉 `<>` 并截断到 120 字。
+ * 先压空白，再拼 `QQ 好友 ` / `QQ 群 ` 前缀，最后剥掉 `<>` 并截断到 120 字。
  */
 function buildFriendTitle(displayName: string): string {
   return `QQ 好友 ${displayName}`.replace(/[<>]/g, '').slice(0, MAX_TITLE_LENGTH).trim()
+}
+
+function buildGroupTitle(displayName: string): string {
+  return `QQ 群 ${displayName}`.replace(/[<>]/g, '').slice(0, MAX_TITLE_LENGTH).trim()
+}
+
+function isNameLockedForPair(pair: RefreshPairLike, event: MessageEvent, args: string[]): boolean {
+  const force = args.some(arg => String(arg).trim().toLowerCase() === 'force')
+  if (force)
+    return false
+  const instanceFlags = Number((event as { instance?: { flags?: number | null } }).instance?.flags ?? 0)
+  const pairFlags = Number(pair.flags ?? 0)
+  return ((pairFlags | instanceFlags) & NAME_LOCKED_FLAG) !== 0
+}
+
+async function loadNapiImage(): Promise<{ Transformer: any, ResizeFilterType: any, ResizeFit: any } | null> {
+  const pkgName = '@napi-rs/image'
+  try {
+    return await import(pkgName)
+  }
+  catch {
+    try {
+      const localMainImage = new URL('../../../../../main/node_modules/@napi-rs/image/index.js', import.meta.url).href
+      return await import(localMainImage)
+    }
+    catch {
+      return null
+    }
+  }
+}
+
+async function normalizeAvatarForTelegram(source: Uint8Array, logger: PluginContext['logger']): Promise<Uint8Array> {
+  const img = await loadNapiImage()
+  if (!img?.Transformer)
+    return source
+
+  try {
+    const meta = await new img.Transformer(source).metadata()
+    const width = Number(meta?.width) || 0
+    const height = Number(meta?.height) || 0
+    if (!width || !height)
+      return source
+
+    const shortSide = Math.min(width, height)
+    if (shortSide >= AVATAR_MIN_SIDE)
+      return source
+
+    const scale = AVATAR_MIN_SIDE / shortSide
+    const targetWidth = Math.max(AVATAR_MIN_SIDE, Math.ceil(width * scale))
+    const targetHeight = Math.max(AVATAR_MIN_SIDE, Math.ceil(height * scale))
+    const transformer = new img.Transformer(source)
+
+    if (Math.max(targetWidth, targetHeight) > AVATAR_MAX_SIDE) {
+      transformer.resize(AVATAR_MIN_SIDE, AVATAR_MIN_SIDE, img.ResizeFilterType.Lanczos3, img.ResizeFit.Cover)
+    }
+    else {
+      transformer.resize(targetWidth, targetHeight, img.ResizeFilterType.Lanczos3, img.ResizeFit.Inside)
+    }
+
+    return new Uint8Array(await transformer.png())
+  }
+  catch (error) {
+    logger.debug('Avatar upscale skipped:', error)
+    return source
+  }
+}
+
+async function persistQqDisplayName(ctx: PluginContext, pair: RefreshPairLike, displayName: string): Promise<void> {
+  pair.qqDisplayName = displayName
+  if (!ctx.database || pair.id === undefined || pair.id === null)
+    return
+
+  const pairId = Number(pair.id)
+  if (!Number.isFinite(pairId))
+    return
+
+  try {
+    const dbClient = ctx.database as {
+      $client?: ((strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>)
+      update?: (table: unknown) => { set: (values: Record<string, unknown>) => { where: (cond: unknown) => Promise<unknown> } }
+    }
+    if (typeof dbClient.$client === 'function') {
+      await dbClient.$client`UPDATE "ForwardPair" SET "qqDisplayName" = ${displayName} WHERE "id" = ${pairId}`
+      return
+    }
+    if (typeof dbClient.update === 'function') {
+      const pkg = '@napgram/db-kit'
+      const dbKit = await import(pkg).catch(() => null)
+      if (dbKit?.schema?.forwardPair && typeof dbKit.eq === 'function') {
+        await dbClient.update(dbKit.schema.forwardPair)
+          .set({ qqDisplayName: displayName })
+          .where(dbKit.eq(dbKit.schema.forwardPair.id, pairId))
+      }
+    }
+  }
+  catch (error) {
+    ctx.logger.warn('Failed to persist qqDisplayName:', error)
+  }
 }
 
 function buildQqGroupAvatarUrl(groupId: string, size: 40 | 100 | 140 | 640 = 640): string {
@@ -174,8 +277,9 @@ async function applyProfileStep(
 }
 
 /**
- * 取 QQ 侧显示名：优先 typed client，再退到底层 OneBot action，最后退回绑定时存下的名字。
- * 好友走 `getFriendInfo`（→ `get_stranger_info`），群走 `getGroupInfo`（→ `get_group_info`）。
+ * 取 QQ 侧显示名：优先备注，其次昵称/群名，最后退回绑定时存下的名字。
+ * 好友优先 `remark || nickname`（`getFriendInfo` + `get_friend_list` + `get_stranger_info`），
+ * 群优先 `group_remark || group_name`（`getGroupInfo` + `get_group_info`）。
  */
 async function resolveQqDisplayName(
   qq: unknown,
@@ -184,41 +288,91 @@ async function resolveQqDisplayName(
   fallbackName?: string | null,
 ): Promise<string | null> {
   const client = qq as {
-    getFriendInfo?: (uin: string) => Promise<{ name?: string } | null>
-    getGroupInfo?: (groupId: string) => Promise<{ name?: string } | null>
+    getFriendInfo?: (uin: string) => Promise<{ name?: string, remark?: string, nickname?: string } | null>
+    getFriendList?: () => Promise<Array<{ id?: string | number, user_id?: string | number, name?: string, nickname?: string, remark?: string }>>
+    getGroupInfo?: (groupId: string) => Promise<{ name?: string, remark?: string, group_remark?: string, group_name?: string } | null>
     callApi?: (method: string, params?: Record<string, unknown>) => Promise<any>
   } | null | undefined
   const fallback = cleanDisplayName(fallbackName)
 
   if (kind === 'friend') {
+    let nickname = ''
+    let remark = ''
+
     try {
       const info = await client?.getFriendInfo?.(qqRoomId)
-      const name = cleanDisplayName(info?.name)
-      if (name)
-        return name
+      remark = cleanDisplayName(info?.remark)
+      nickname = cleanDisplayName(info?.name ?? info?.nickname)
+      if (remark)
+        return remark
     }
     catch {
-      // 退回 callApi 兜底
+      // 退回其他路径
+    }
+
+    try {
+      const rawList = await client?.callApi?.('get_friend_list')
+      const entries = Array.isArray(rawList)
+        ? rawList
+        : Array.isArray(rawList?.data)
+          ? rawList.data
+          : []
+      const match = entries.find((entry: any) => {
+        const id = entry?.uin ?? entry?.user_id ?? entry?.userId ?? entry?.id
+        return id !== undefined && id !== null && String(id) === qqRoomId
+      })
+      if (match) {
+        remark = cleanDisplayName(match.remark)
+        nickname = nickname || cleanDisplayName(match.nickname ?? match.name)
+        if (remark)
+          return remark
+      }
+    }
+    catch {
+      // 忽略 get_friend_list 失败
+    }
+
+    if (!remark && typeof client?.getFriendList === 'function') {
+      try {
+        const list = await client.getFriendList()
+        const match = (Array.isArray(list) ? list : []).find((entry: any) => {
+          const id = entry?.uin ?? entry?.user_id ?? entry?.userId ?? entry?.id
+          return id !== undefined && id !== null && String(id) === qqRoomId
+        })
+        if (match) {
+          remark = cleanDisplayName(match.remark)
+          nickname = nickname || cleanDisplayName(match.nickname ?? match.name)
+          if (remark)
+            return remark
+        }
+      }
+      catch {
+        // 忽略 getFriendList 失败
+      }
     }
 
     try {
       const raw = await client?.callApi?.('get_stranger_info', { user_id: Number(qqRoomId), no_cache: true })
-      const name = cleanDisplayName(raw?.nickname ?? raw?.data?.nickname)
-      if (name)
-        return name
+      const data = raw?.data ?? raw
+      remark = remark || cleanDisplayName(data?.remark)
+      nickname = nickname || cleanDisplayName(data?.nickname ?? data?.name)
+      if (remark)
+        return remark
     }
     catch {
-      // 两条路都拿不到 → 用绑定时缓存的名字
+      // 两条路都拿不到 → 用已有昵称或绑定时缓存的名字
     }
 
-    return fallback || null
+    return nickname || fallback || null
   }
 
+  let groupName = ''
   try {
     const info = await client?.getGroupInfo?.(qqRoomId)
-    const name = cleanDisplayName(info?.name)
-    if (name)
-      return name
+    const remark = cleanDisplayName(info?.group_remark ?? info?.remark)
+    if (remark)
+      return remark
+    groupName = cleanDisplayName(info?.group_name ?? info?.name)
   }
   catch {
     // 退回 callApi 兜底
@@ -226,15 +380,17 @@ async function resolveQqDisplayName(
 
   try {
     const raw = await client?.callApi?.('get_group_info', { group_id: Number(qqRoomId) })
-    const name = cleanDisplayName(raw?.group_name ?? raw?.data?.group_name)
-    if (name)
-      return name
+    const data = raw?.data ?? raw
+    const remark = cleanDisplayName(data?.group_remark ?? data?.remark)
+    if (remark)
+      return remark
+    groupName = groupName || cleanDisplayName(data?.group_name ?? data?.name)
   }
   catch {
-    // 两条路都拿不到 → 用绑定时缓存的名字
+    // 两条路都拿不到 → 用已有群名或绑定时缓存的名字
   }
 
-  return fallback || null
+  return groupName || fallback || null
 }
 
 function pickGroupDescription(notice: any): string | null {
@@ -260,7 +416,7 @@ async function readGroupAbout(qq: unknown, qqRoomId: string): Promise<string | n
 }
 
 /** `/refresh`：当前会话。 */
-async function refreshCurrentPair(ctx: PluginContext, event: MessageEvent, pair: RefreshPairLike): Promise<void> {
+async function refreshCurrentPair(ctx: PluginContext, event: MessageEvent, pair: RefreshPairLike, args: string[] = []): Promise<void> {
   const kind = resolvePairKind(pair)
 
   if (kind === 'channel') {
@@ -292,37 +448,49 @@ async function refreshCurrentPair(ctx: PluginContext, event: MessageEvent, pair:
     return
   }
 
+  await persistQqDisplayName(ctx, pair, displayName)
+  const nameLocked = isNameLockedForPair(pair, event, args)
+
   if (kind === 'friend') {
     const title = buildFriendTitle(displayName)
-    const titleState = await applyProfileStep(chats, 'editTitle', title)
+    const titleState: StepState = nameLocked ? 'skipped' : await applyProfileStep(chats, 'editTitle', title)
 
     let photoState: StepState = 'skipped'
     try {
-      const photo = await fetchBytes(buildQqFriendAvatarUrl(qqRoomId))
-      if (photo.length)
+      const rawPhoto = await fetchBytes(buildQqFriendAvatarUrl(qqRoomId))
+      if (rawPhoto.length) {
+        const photo = await normalizeAvatarForTelegram(rawPhoto, ctx.logger)
         photoState = await applyProfileStep(chats, 'setProfilePhoto', photo)
+      }
     }
     catch (error) {
       ctx.logger.warn('Failed to load QQ friend avatar:', error)
       photoState = 'failed'
     }
 
+    const titleLine = nameLocked
+      ? '标题: 已跳过（NAME_LOCKED 已锁定，使用 /refresh force 强制覆盖）'
+      : `标题: ${titleState === 'ok' ? title : STEP_LABELS[titleState]}`
+
     await event.reply([
-      `${titleState === 'ok' && photoState === 'ok' ? '✅' : '⚠️'} 已刷新好友资料: ${displayName}`,
-      `标题: ${titleState === 'ok' ? title : STEP_LABELS[titleState]}`,
+      `${(nameLocked || titleState === 'ok') && photoState === 'ok' ? '✅' : '⚠️'} 已刷新好友资料: ${displayName}`,
+      titleLine,
       `头像: ${STEP_LABELS[photoState]}`,
       '(QQ 好友没有群公告，简介未改动)',
     ].join('\n'))
     return
   }
 
-  const titleState = await applyProfileStep(chats, 'editTitle', displayName)
+  const title = buildGroupTitle(displayName)
+  const titleState: StepState = nameLocked ? 'skipped' : await applyProfileStep(chats, 'editTitle', title)
 
   let photoState: StepState = 'skipped'
   try {
-    const photo = await fetchBytes(buildQqGroupAvatarUrl(qqRoomId))
-    if (photo.length)
+    const rawPhoto = await fetchBytes(buildQqGroupAvatarUrl(qqRoomId))
+    if (rawPhoto.length) {
+      const photo = await normalizeAvatarForTelegram(rawPhoto, ctx.logger)
       photoState = await applyProfileStep(chats, 'setProfilePhoto', photo)
+    }
   }
   catch (error) {
     ctx.logger.warn('Failed to load QQ group avatar:', error)
@@ -343,12 +511,13 @@ async function refreshCurrentPair(ctx: PluginContext, event: MessageEvent, pair:
     failures.push('简介')
 
   const head = failures.length ? '⚠️' : '✅'
+  const lockedNote = nameLocked ? '\n标题: 已跳过（NAME_LOCKED 已锁定，使用 /refresh force 强制覆盖）' : ''
   const tail = failures.length ? `\n未成功: ${failures.join('、')}` : ''
-  await event.reply(`${head} 已刷新群组信息: ${displayName}${tail}`)
+  await event.reply(`${head} 已刷新群组信息: ${displayName}${lockedNote}${tail}`)
 }
 
 /** `/refresh_all`：本实例全部 pair。 */
-async function refreshAllPairs(ctx: PluginContext, event: MessageEvent): Promise<void> {
+async function refreshAllPairs(ctx: PluginContext, event: MessageEvent, args: string[] = []): Promise<void> {
   const instance = (event as { instance?: { forwardPairs?: { getAll?: () => unknown[] } } }).instance
   const all = typeof instance?.forwardPairs?.getAll === 'function' ? instance.forwardPairs.getAll() : []
   const pairs = (Array.isArray(all) ? all as RefreshPairLike[] : [])
@@ -376,7 +545,14 @@ async function refreshAllPairs(ctx: PluginContext, event: MessageEvent): Promise
         continue
       }
 
-      const title = kind === 'friend' ? buildFriendTitle(displayName) : displayName
+      await persistQqDisplayName(ctx, pair, displayName)
+
+      if (isNameLockedForPair(pair, event, args)) {
+        success++
+        continue
+      }
+
+      const title = kind === 'friend' ? buildFriendTitle(displayName) : buildGroupTitle(displayName)
       const chats = await resolveChats(tgChatId)
       const state = await applyProfileStep(chats, 'editTitle', title)
       if (state === 'ok')
@@ -413,7 +589,7 @@ const plugin = definePlugin({
       description: '刷新当前会话的 QQ 侧资料 (群名/好友昵称、头像、群公告)',
       // 会改写绑定会话的标题/头像/简介（群内可见），按管理操作收紧到版主级
       permission: { level: 2 },
-      handler: async (event: MessageEvent, _args: string[]) => {
+      handler: async (event: MessageEvent, args: string[]) => {
         if (event.platform !== 'tg') {
           await event.reply('❌ 此命令仅在 Telegram 端使用')
           return
@@ -428,7 +604,7 @@ const plugin = definePlugin({
         }
 
         try {
-          await refreshCurrentPair(ctx, event, pair)
+          await refreshCurrentPair(ctx, event, pair, args)
         }
         catch (error) {
           ctx.logger.error('Failed to refresh chat profile:', error)
@@ -442,14 +618,14 @@ const plugin = definePlugin({
       name: 'refresh_all',
       description: '刷新所有已绑定的群组/好友标题',
       adminOnly: true,
-      handler: async (event: MessageEvent, _args: string[]) => {
+      handler: async (event: MessageEvent, args: string[]) => {
         if (event.platform !== 'tg') {
           await event.reply('❌ 此命令仅在 Telegram 端使用')
           return
         }
 
         try {
-          await refreshAllPairs(ctx, event)
+          await refreshAllPairs(ctx, event, args)
         }
         catch (error) {
           ctx.logger.error('Failed to refresh all:', error)

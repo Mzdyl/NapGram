@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { messageConverter } from '@napgram/message-kit'
+import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { MessageAPIImpl } from '../../api/message.js'
 
 // Mock logger
@@ -940,9 +941,9 @@ describe('message Conversion Coverage', () => {
     expect(result).toBeDefined()
     expect(result?.segments[0].type).toBe('raw')
     expect(result?.segments[1].type).toBe('text')
-    expect(((result?.segments[1].data) as any).text).toBe('')
+    expect((result?.segments[1]?.data as any)?.text).toBe('')
     expect(result?.segments[2].type).toBe('at')
-    expect(((result?.segments[2].data) as any).userId).toBe('')
+    expect((result?.segments[2]?.data as any)?.userId).toBe('')
   })
 
   it('covers sendViaInstance edge cases (replyTo empty, qqType default)', async () => {
@@ -992,5 +993,48 @@ describe('message Conversion Coverage', () => {
     expect(res).toBeDefined()
     expect(res?.text).toBe('')
     expect(res?.segments).toEqual([])
+  })
+
+  it('passes { instance } to messageConverter.toNapCat when building forward nodes', async () => {
+    const toNapCatSpy = spyOn(messageConverter, 'toNapCat').mockResolvedValueOnce([{ type: 'text', data: { text: 'hello' } }] as any)
+    const sendGroupForwardMsg = mock().mockResolvedValue({ message_id: 'fwd-1' })
+    const fakeInstance = {
+      id: 9,
+      qqClient: {
+        uin: 10001,
+        nickname: 'Bot',
+        sendGroupForwardMsg,
+      },
+    }
+    const mockInstanceResolver = mock().mockReturnValue(fakeInstance)
+    messageAPI = new MessageAPIImpl(mockInstanceResolver)
+
+    try {
+      await messageAPI.send({
+        instanceId: 9,
+        channelId: 'qq:group:88888',
+        content: [
+          {
+            type: 'forward',
+            data: {
+              messages: [
+                {
+                  senderName: 'Alice',
+                  senderId: '22222',
+                  segments: [{ type: 'text', data: { text: 'hello' } }],
+                },
+              ],
+            },
+          } as any,
+        ],
+      })
+
+      expect(toNapCatSpy).toHaveBeenCalledTimes(1)
+      expect(toNapCatSpy.mock.calls[0][1]).toEqual({ instance: fakeInstance } as any)
+      expect(sendGroupForwardMsg).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      toNapCatSpy.mockRestore()
+    }
   })
 })

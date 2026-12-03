@@ -1,4 +1,3 @@
-import flags from '../../../../../domain/constants/flags.js'
 import { isPairInactive } from '../../forward/services/PairLifecycleService.js'
 
 /**
@@ -10,14 +9,17 @@ import { isPairInactive } from '../../forward/services/PairLifecycleService.js'
  * 但它和「被硬停用的配对」必须分开处理：
  *
  *  - 可复活：只有 `PAIR_INACTIVE` → 重新建群、把原配对改指新群、清掉失效位；
- *  - 不可复活：`PAIR_INACTIVE` + `DISABLE_FORWARD`/`DISABLE_TG2Q`（QQ 群解散、
+ *  - 不可复活：`PAIR_INACTIVE` + `PAIR_LIFECYCLE_HARD_STOP_FLAG`（QQ 群解散、
  *    bot 被踢这类硬收尾）→ `clearPairInactive()` 按设计拒绝清位。如果也当
  *    「未绑定」丢给建群流程，用户每点一次就会多出一个 TG 群（而且永远是 ⚠️）。
  *    所以这类继续算「已绑定」，要重来走 `/unbind` 再绑。
  */
 
-/** 硬停用位：这两个位同时置上时，失效标记不能被建群顺手清掉 */
-export const PAIR_HARD_STOP_FLAGS = flags.DISABLE_FORWARD | flags.DISABLE_TG2Q
+/** 生命周期专用硬停用位（1 << 23）：不复用用户可控的 DISABLE_FORWARD / DISABLE_TG2Q */
+export const PAIR_LIFECYCLE_HARD_STOP_FLAG = 1 << 23
+
+/** 硬停用位：该位置上时，失效标记不能被建群顺手清掉 */
+export const PAIR_HARD_STOP_FLAGS = PAIR_LIFECYCLE_HARD_STOP_FLAG
 
 /** 失效但可自动复活（典型：TG 群被用户删掉） */
 export function isPairRebindable(pair: { flags?: number | null } | null | undefined): boolean {

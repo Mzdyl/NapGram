@@ -37,6 +37,7 @@ interface HarnessOptions {
   pairs?: AnyRecord[]
   userbotChat?: FakeChat
   botChat?: FakeChat
+  database?: AnyRecord
 }
 
 interface Harness {
@@ -58,6 +59,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
   const ctx: AnyRecord = {
     pluginId: 'refresh',
     logger: { info: mock(), debug: mock(), warn: mock(), error: mock() },
+    database: options.database,
     command: mock((config: CommandConfig) => {
       commands.set(config.name, config)
       return ctx
@@ -201,7 +203,7 @@ describe('plugin-refresh', () => {
     expect(expected.length).toBeLessThanOrEqual(120)
   })
 
-  it('keeps the group behaviour: raw group name, group avatar url, notice as about', async () => {
+  it('uses "QQ 群 <name>" title matching TgTitle.buildQqGroupTitle, group avatar url, notice as about', async () => {
     const harness = await createHarness({ pair: makePair() })
     const evt = harness.event({
       qq: {
@@ -214,7 +216,7 @@ describe('plugin-refresh', () => {
 
     await harness.run('refresh', evt)
 
-    expect(harness.botChat.editTitle).toHaveBeenCalledWith('测试群')
+    expect(harness.botChat.editTitle).toHaveBeenCalledWith('QQ 群 测试群')
     expect(harness.botChat.setProfilePhoto).toHaveBeenCalledTimes(1)
     expect(harness.botChat.editAbout).toHaveBeenCalledWith('群公告正文')
     expect(harness.fetchUrls[0]).toBe('https://p.qlogo.cn/gh/12345/12345/640/')
@@ -265,8 +267,54 @@ describe('plugin-refresh', () => {
     await harness.run('refresh_all', evt)
 
     expect(harness.botChat.editTitle).toHaveBeenCalledWith('QQ 好友 张三')
-    expect(harness.botChat.editTitle).toHaveBeenCalledWith('测试群')
+    expect(harness.botChat.editTitle).toHaveBeenCalledWith('QQ 群 测试群')
     expect(harness.botChat.editTitle).toHaveBeenCalledTimes(2)
     expect(evt.replies[1]).toBe('✅ 刷新完成\n成功: 2\n失败: 0\n总计: 2')
+  })
+
+  it('prefers remark/group_remark, skips editTitle on NAME_LOCKED unless forced, upscales <512px PNG, and persists qqDisplayName', async () => {
+    const sqlClient = mock(async (..._args: unknown[]) => undefined)
+    const harness = await createHarness({
+      pair: makePair({
+        qqRoomId: '55555',
+        qqChatType: 'private',
+        qqDisplayName: 'Old Name',
+        flags: 131072, // NAME_LOCKED
+      }),
+      database: { $client: sqlClient },
+    })
+    // Valid 1x1 PNG bytes
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    globalThis.fetch = mock(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      arrayBuffer: async () => tinyPng.buffer.slice(tinyPng.byteOffset, tinyPng.byteOffset + tinyPng.byteLength),
+    }) as unknown as Response) as unknown as typeof fetch
+
+    const evt = harness.event({
+      qq: {
+        getFriendList: mock(async () => [{ uin: '55555', remark: '好友备注', nick: '好友昵称' }]),
+        getFriendInfo: mock(async () => ({ name: '好友昵称' })),
+      },
+    })
+
+    // Locked without force -> editTitle skipped, qqDisplayName persisted
+    await harness.run('refresh', evt)
+    expect(harness.botChat.editTitle).not.toHaveBeenCalled()
+    expect(harness.botChat.setProfilePhoto).toHaveBeenCalledTimes(1)
+    const uploadedPhoto = harness.botChat.setProfilePhoto.mock.calls[0][0] as Uint8Array
+    expect(uploadedPhoto).toBeInstanceOf(Uint8Array)
+    expect(uploadedPhoto.byteLength).toBeGreaterThan(tinyPng.byteLength)
+    expect(sqlClient).toHaveBeenCalledTimes(1)
+    expect(sqlClient.mock.calls[0].slice(1)).toEqual(['好友备注', 1])
+
+    // With force arg -> editTitle called
+    const refreshCmd = harness.commands.get('refresh')!
+    await refreshCmd.handler(evt as any, ['force'])
+    expect(harness.botChat.editTitle).toHaveBeenCalledWith('QQ 好友 好友备注')
   })
 })

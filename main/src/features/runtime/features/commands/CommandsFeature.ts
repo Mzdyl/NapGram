@@ -6,6 +6,7 @@ import type { Command } from './types.js'
 import type { QqChatType } from './utils/ForwardPairChatType.js'
 import { md } from '@mtcute/markdown-parser'
 import { messageConverter } from '@napgram/message-kit'
+import flags from '../../../../domain/constants/flags.js'
 import { telegramSend } from '../../../../shared/utils/index.js'
 import { env } from '../../capabilities/env.js'
 import { getEventPublisher } from '../../capabilities/events.js'
@@ -30,7 +31,7 @@ import { createGroupOnlyCommandGate, isFriendPairChat } from './registry/GroupOn
 import { loadPluginCommands as loadPluginCommandsFromRuntime, registerPluginCommand as registerPluginCommandInto } from './registry/PluginCommandLoader.js'
 import type { CommandCapablePluginContext, PluginCommandConfig, PluginCommandHooks } from './registry/PluginCommandLoader.js'
 import { CommandAccessChecker } from './services/CommandAccessChecker.js'
-import { ADD_FRIEND_CALLBACK_PREFIX, ADD_GROUP_CALLBACK_PREFIX, emptyInlineKeyboardMarkup, toAddTargetOptions, toInlineKeyboardMarkup } from './services/AddGroupPicker.js'
+import { ADD_FRIEND_CALLBACK_PREFIX, ADD_GROUP_CALLBACK_PREFIX, emptyInlineKeyboardMarkup, parseAddTargetCallbackData, parseNonceInstanceId, toAddTargetOptions, toInlineKeyboardMarkup } from './services/AddGroupPicker.js'
 import { CommandAccessService } from './services/CommandAccessService.js'
 import type { PermissionPluginExports } from './services/CommandAccessService.js'
 import { CommandPolicyService } from './services/CommandPolicyService.js'
@@ -40,6 +41,7 @@ import { ThreadIdExtractor } from './services/ThreadIdExtractor.js'
 import { WorkModeCommands } from './services/WorkModeCommands.js'
 import { addForwardPairWithChatType, findPairByQQWithChatType, findPairByTGWithChatType, formatQqChatTypeLabel, qqChatTypeFromMessage } from './utils/ForwardPairChatType.js'
 import { isPairRebindable, isPairStillBound } from './utils/PairBindingState.js'
+import { resolveQqBindDisplayName } from './utils/QqDisplayName.js'
 
 const logger = getLogger('CommandsFeature')
 
@@ -119,6 +121,7 @@ export class CommandsFeature {
   private addGroupPicker?: AddGroupPickerHandler
   private addFriendPicker?: AddFriendPickerHandler
   private callbackQuerySubscribed = false
+  private callbackQueryHandler?: ((ctx: any) => void) | { name: 'callback_query', callback: (ctx: any) => void }
 
   constructor(
     private readonly instance: Instance,
@@ -380,6 +383,7 @@ export class CommandsFeature {
    */
   private buildPickerCommonDeps(chatType: 'group' | 'private') {
     return {
+      instanceId: this.instance.id,
       isAdmin: (userId: string) => this.permissionChecker.isAdmin(userId),
       isPersonalMode: () => this.isPersonalMode(),
       // 有效配对打 ✅；失效但可复活的打 ⚠️（点击=重新绑定）；硬停用的仍算已绑定
@@ -549,6 +553,13 @@ export class CommandsFeature {
     if (!dataStr)
       return
 
+    const parsed = parseAddTargetCallbackData(dataStr)
+    if (parsed) {
+      const nonceInstanceId = parseNonceInstanceId(parsed.nonce)
+      if (nonceInstanceId !== undefined && nonceInstanceId !== this.instance.id)
+        return
+    }
+
     const picker = dataStr.startsWith(`${ADD_GROUP_CALLBACK_PREFIX}:`)
       ? this.getAddGroupPicker()
       : dataStr.startsWith(`${ADD_FRIEND_CALLBACK_PREFIX}:`)
@@ -654,7 +665,7 @@ export class CommandsFeature {
       status: (msg, args) => this.statusHandler.execute(msg, args),
       info: (msg, args) => this.infoHandler.execute(msg, args),
       unbind: (msg, args) => this.unbindHandler.execute(msg, args),
-      recall: (msg, args) => this.recallHandler.execute(msg, args),
+      recall: (msg, args, mode) => this.recallHandler.execute(msg, args, mode),
       bind: (msg, args, chatType) => this.bindHandler.execute(msg, args, chatType),
       addQQTarget: (msg, args, chatType) => this.handleAddQQTargetCommand(msg, args, chatType),
       forwardControl: (msg, args, action) => this.forwardControlHandler.execute(msg, args, action),
@@ -953,14 +964,25 @@ export class CommandsFeature {
    */
   private setupCallbackQueryListener(): void {
     const dispatcher = (this.tgBot as any)?.dispatcher
-    if (!dispatcher || typeof dispatcher.onCallbackQuery !== 'function') {
+    if (!dispatcher || (typeof dispatcher.onCallbackQuery !== 'function' && typeof dispatcher.addUpdateHandler !== 'function')) {
       logger.debug('Telegram dispatcher unavailable: picker buttons disabled')
       return
     }
 
-    dispatcher.onCallbackQuery((ctx: any) => {
+    const handler = (ctx: any) => {
       void this.handleTgCallbackQuery(ctx)
-    })
+    }
+
+    if (typeof dispatcher.addUpdateHandler === 'function') {
+      const descriptor = { name: 'callback_query' as const, callback: handler }
+      dispatcher.addUpdateHandler(descriptor)
+      this.callbackQueryHandler = descriptor
+    }
+    else {
+      dispatcher.onCallbackQuery(handler)
+      this.callbackQueryHandler = handler
+    }
+
     this.callbackQuerySubscribed = true
     logger.info('CommandsFeature listening Telegram callback queries for pickers')
   }
@@ -1054,7 +1076,8 @@ export class CommandsFeature {
           }
 
           try {
-            const rec = await addForwardPairWithChatType(forwardMap, this.instance.id, qqTargetId, chatId, threadId, qqChatType)
+            const qqDisplayName = await resolveQqBindDisplayName(this.qqClient, qqTargetId, qqChatType)
+            const rec = await addForwardPairWithChatType(forwardMap, this.instance.id, qqTargetId, chatId, threadId, qqChatType, { qqDisplayName })
             if (rec && (rec.qqRoomId.toString() !== qqTargetId || rec.qqChatType !== qqChatType)) {
               await this.replyTG(chatId, '绑定失败：检测到冲突，请检查现有绑定', threadId)
             }
@@ -1084,6 +1107,12 @@ export class CommandsFeature {
         return false
       if (!chatId)
         return false
+
+      const tgThreadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any)?.raw || tgMsg)
+      if (await this.isSlashCommandDisabled({ platform: 'tg', chatId, threadId: tgThreadId })) {
+        logger.debug(`Ignored TG slash command (DISABLE_SLASH_COMMAND): ${text.slice(0, 100)}`)
+        return false
+      }
 
       logger.info('[Commands] TG message', {
         id: tgMsg.id,
@@ -1220,7 +1249,7 @@ export class CommandsFeature {
 
       try {
         const eventPublisher = getEventPublisher()
-        const threadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any).raw || tgMsg)
+        const threadId = tgThreadId
         const channelType = (tgMsg.chat as any)?.type === 'private' ? 'private' : (tgMsg.chat as any)?.type === 'channel' ? 'channel' : 'group'
         const contentToText = (content: string | any[]) => {
           if (typeof content === 'string')
@@ -1322,6 +1351,11 @@ export class CommandsFeature {
       const chatId = qqMsg.chat.id
       const senderId = qqMsg.sender.id
 
+      if (await this.isSlashCommandDisabled({ platform: 'qq', chatId, msg: qqMsg })) {
+        logger.debug(`[Commands] QQ slash command ignored (DISABLE_SLASH_COMMAND): ${text.slice(0, 100)}`)
+        return
+      }
+
       logger.info('[Commands] QQ message', {
         id: qqMsg.id,
         chatId,
@@ -1386,7 +1420,7 @@ export class CommandsFeature {
       await command.handler(qqMsg, args)
 
       // 命令执行成功后，尝试撤回命令消息本身
-      if (command.name === 'rm') {
+      if (command.name === 'rm' || command.name === 'rmq') {
         try {
           await this.qqClient.recallMessage(qqMsg.id)
           logger.info(`QQ command message ${qqMsg.id} recalled`)
@@ -1496,16 +1530,45 @@ export class CommandsFeature {
     logger.info('CommandsFeature destroyed')
   }
 
-  /** 退订 callback query；只摘 `callback_query`，不动 dispatcher 上的消息处理器 */
+  private async isSlashCommandDisabled(ctx: {
+    platform: 'qq' | 'tg'
+    chatId: string | number
+    msg?: UnifiedMessage
+    threadId?: bigint | number
+  }): Promise<boolean> {
+    try {
+      const instanceFlags = Number((this.instance as any)?.flags ?? 0)
+      if ((instanceFlags & flags.DISABLE_SLASH_COMMAND) !== 0)
+        return true
+
+      const forwardMap = this.instance?.forwardPairs as ForwardMap | undefined
+      if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
+        return false
+
+      const pair = ctx.platform === 'tg'
+        ? await findPairByTGWithChatType(forwardMap, ctx.chatId, ctx.threadId as bigint | undefined, true)
+        : await findPairByQQWithChatType(forwardMap, this.instance.id, ctx.chatId, qqChatTypeFromMessage(ctx.msg!))
+      const pairFlags = Number((pair as any)?.flags ?? 0)
+      return ((instanceFlags | pairFlags) & flags.DISABLE_SLASH_COMMAND) !== 0
+    }
+    catch (error) {
+      logger.debug(`[Commands] DISABLE_SLASH_COMMAND check failed, allowing command: ${error}`)
+      return false
+    }
+  }
+
+  /** 退订 callback query；只摘本实例注册的 handler，不动其他实例或 ForwardFeature 的处理器 */
   private unsubscribeCallbackQueryListener(): void {
     if (!this.callbackQuerySubscribed)
       return
     this.callbackQuerySubscribed = false
+    const handler = this.callbackQueryHandler
+    this.callbackQueryHandler = undefined
     const dispatcher = (this.tgBot as any)?.dispatcher
-    if (typeof dispatcher?.removeUpdateHandler !== 'function')
+    if (!handler || typeof dispatcher?.removeUpdateHandler !== 'function')
       return
     try {
-      dispatcher.removeUpdateHandler('callback_query')
+      dispatcher.removeUpdateHandler(handler)
     }
     catch (error) {
       logger.debug(error, 'Failed to remove callback_query handler')

@@ -1,6 +1,7 @@
 import { definePlugin } from '@napgram/sdk'
 import type { PluginContext, PluginQqClientLike, PluginRuntimeInstance, PluginTgBotLike, PluginTgChatLike } from '@napgram/plugin-kit'
 import type { RecallEvent } from '@napgram/message-kit'
+import * as dbKit from '@napgram/db-kit'
 import { and, db, eq, schema } from '@napgram/db-kit'
 import { env, flags } from '@napgram/env-kit'
 import { bindInstanceLifecycle } from '@napgram/plugin-kit'
@@ -101,6 +102,12 @@ type RecallNativeInstance = PluginRuntimeInstance & {
   workMode?: string
   qqClient?: RecallQqClient | null
   tgBot?: RecallTgBot | null
+  tgUserBot?: RecallTgBot | null
+  forwardPairs?: {
+    findByQQ?: (target: { type: string, id: string | number | bigint }) => { tgThreadId?: bigint | number | null } | undefined
+  } | null
+  on?: (event: string, listener: (...args: any[]) => void) => unknown
+  off?: (event: string, listener: (...args: any[]) => void) => unknown
 }
 
 type RecallInstanceBinding = {
@@ -123,7 +130,7 @@ type RecallOutcome = {
   /** 编辑成功走的哪条通道；失败时是最后一次尝试的通道 */
   via?: string
   /** 失败原因归类，便于线上按字段检索 */
-  reason?: 'edit-failed' | 'no-content' | 'foreign-sender' | 'chat-unavailable' | 'notice-failed' | 'disabled'
+  reason?: 'edit-failed' | 'no-content' | 'foreign-sender' | 'chat-unavailable' | 'notice-failed' | 'disabled' | 'already-deleted'
   /** 原始错误对象 */
   error?: unknown
 }
@@ -241,18 +248,29 @@ type RecallMessageRow = {
  * `instanceId` 条件本身就是跨实例去重的第一道闸：三个客户端共用同一个 TG 账号，
  * 同一条删除事件会被三个实例各收一次，但映射行只属于持有该 pair 的那个实例。
  */
+function buildOrderByIdDesc(): any[] | undefined {
+  const descFn = (dbKit as any).desc
+  if (typeof descFn === 'function' && schema.message?.id) {
+    return [descFn(schema.message.id)]
+  }
+  return undefined
+}
+
 async function lookupTgDeleteMapping(
   instanceId: number,
   chatId: bigint | undefined,
   tgMsgId: bigint,
 ): Promise<RecallMessageRow | undefined> {
+  const orderBy = buildOrderByIdDesc()
   if (chatId !== undefined) {
     const row = await db.query.message.findFirst({
       where: and(
         eq(schema.message.instanceId, instanceId),
         eq(schema.message.tgChatId, chatId),
         eq(schema.message.tgMsgId, tgMsgId),
+        eq(schema.message.ignoreDelete, false),
       ),
+      ...(orderBy ? { orderBy } : {}),
     })
     return row as unknown as RecallMessageRow | undefined
   }
@@ -260,11 +278,16 @@ async function lookupTgDeleteMapping(
   const base = and(
     eq(schema.message.instanceId, instanceId),
     eq(schema.message.tgMsgId, tgMsgId),
+    eq(schema.message.ignoreDelete, false),
   )
 
   const findMany = (db.query.message as any).findMany
   if (typeof findMany === 'function') {
-    const rows = await findMany({ where: base, limit: 2 }) as RecallMessageRow[] | undefined
+    const rows = await findMany({
+      where: base,
+      ...(orderBy ? { orderBy } : {}),
+      limit: 2,
+    }) as RecallMessageRow[] | undefined
     if (!Array.isArray(rows) || !rows.length) {
       return undefined
     }
@@ -275,7 +298,10 @@ async function lookupTgDeleteMapping(
     return rows[0]
   }
 
-  return await db.query.message.findFirst({ where: base }) as unknown as RecallMessageRow | undefined
+  return await db.query.message.findFirst({
+    where: base,
+    ...(orderBy ? { orderBy } : {}),
+  }) as unknown as RecallMessageRow | undefined
 }
 
 function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
@@ -563,9 +589,11 @@ async function sendTgNotice(
   tgChatId: bigint,
   tgMsgId: bigint,
   text: string,
+  threadId?: bigint,
 ): Promise<boolean> {
   const chatIdNumber = Number(tgChatId)
   const msgIdNumber = Number(tgMsgId)
+  const fallbackThreadId = threadId !== undefined && threadId > 0n ? Number(threadId) : undefined
 
   const attempts: Array<{ label: string, run: () => Promise<unknown> }> = []
 
@@ -576,7 +604,9 @@ async function sendTgNotice(
     })
     attempts.push({
       label: 'chat.sendMessage',
-      run: async () => await chat.sendMessage!(text),
+      run: async () => fallbackThreadId !== undefined
+        ? await chat.sendMessage!(text, { replyTo: fallbackThreadId })
+        : await chat.sendMessage!(text),
     })
   }
 
@@ -590,7 +620,9 @@ async function sendTgNotice(
     })
     attempts.push({
       label: `${label}.sendText`,
-      run: async () => await client.sendText!(chatIdNumber, text),
+      run: async () => fallbackThreadId !== undefined
+        ? await client.sendText!(chatIdNumber, text, { replyTo: fallbackThreadId })
+        : await client.sendText!(chatIdNumber, text),
     })
   }
 
@@ -671,6 +703,7 @@ async function handleQqRecallToTg(
   tgBot: RecallTgBot,
   record: RecallMessageRecord,
   tombstone: RecallTombstoneOptions,
+  threadId?: bigint,
 ): Promise<RecallOutcome> {
   const logContext = {
     tgChatId: String(record.tgChatId),
@@ -694,6 +727,11 @@ async function handleQqRecallToTg(
   }
 
   const snapshot = await fetchTgSnapshot(ctx, chat, record.tgChatId, record.tgMsgId)
+  if (snapshot?.exists === false) {
+    ctx.logger.info({ ...logContext, action: 'untouched', reason: 'already-deleted' }, 'TG message already deleted, skipping recall notice')
+    return { action: 'untouched', reason: 'already-deleted' }
+  }
+
   const foreign = isForeignTgMessage(tgBot, snapshot)
 
   if (snapshot?.isMedia) {
@@ -722,7 +760,7 @@ async function handleQqRecallToTg(
       )
     }
 
-    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, marker)
+    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, marker, threadId)
     if (posted) {
       ctx.logger.info({ ...logContext, action: 'media-notice' }, 'Media recall reported through a notice message')
       return { action: 'notice', reason: foreign ? 'foreign-sender' : 'edit-failed' }
@@ -749,7 +787,7 @@ async function handleQqRecallToTg(
       'Tombstone edit failed, falling back to a notice message',
     )
 
-    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice)
+    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId)
     if (posted) {
       ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
       return { action: 'notice', via: result.via, reason: 'edit-failed', error: result.error }
@@ -767,7 +805,7 @@ async function handleQqRecallToTg(
     ctx.logger.warn({ ...logContext }, 'Recalled TG message was not sent by us, skipping edit')
   }
 
-  const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice)
+  const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId)
   if (posted) {
     ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
     return { action: 'notice', reason: source ? 'foreign-sender' : 'no-content' }
@@ -782,6 +820,7 @@ function createInstanceRecallBinding(
 ): RecallInstanceBinding | null {
   const qqClient = instance.qqClient ?? undefined
   const tgBot = instance.tgBot ?? undefined
+  const initialDeleteSource = instance.tgUserBot ?? tgBot
 
   if (!qqClient || !tgBot) {
     ctx.logger.debug({ instanceId: instance.id }, 'Recall plugin skipped: instance clients not ready')
@@ -793,7 +832,7 @@ function createInstanceRecallBinding(
     return null
   }
 
-  if (typeof tgBot.addDeletedMessageEventHandler !== 'function' || typeof tgBot.removeDeletedMessageEventHandler !== 'function') {
+  if (!initialDeleteSource || typeof initialDeleteSource.addDeletedMessageEventHandler !== 'function' || typeof initialDeleteSource.removeDeletedMessageEventHandler !== 'function') {
     ctx.logger.warn({ instanceId: instance.id }, 'Recall plugin skipped: Telegram client does not expose delete handlers')
     return null
   }
@@ -846,16 +885,36 @@ function createInstanceRecallBinding(
         return
       }
 
-      const dbEntry = await db.query.message.findFirst({
-        where: and(
-          eq(schema.message.instanceId, instance.id),
-          eq(schema.message.qqRoomId, BigInt(event.chatId)),
-          eq(schema.message.qqChatType, qqChatType),
-          eq(schema.message.seq, Number(event.messageId)),
-        ),
-      })
+      const whereClause = and(
+        eq(schema.message.instanceId, instance.id),
+        eq(schema.message.qqRoomId, BigInt(event.chatId)),
+        eq(schema.message.qqChatType, qqChatType),
+        eq(schema.message.seq, Number(event.messageId)),
+        eq(schema.message.ignoreDelete, false),
+      )
+      const orderBy = buildOrderByIdDesc()
+      const findMany = (db.query.message as any)?.findMany
+      let dbEntries: any[] = []
+      if (typeof findMany === 'function') {
+        const rows = await findMany({
+          where: whereClause,
+          ...(orderBy ? { orderBy } : {}),
+        })
+        if (Array.isArray(rows) && rows.length > 0) {
+          dbEntries = rows
+        }
+      }
+      if (dbEntries.length === 0) {
+        const single = await db.query.message.findFirst({
+          where: whereClause,
+          ...(orderBy ? { orderBy } : {}),
+        })
+        if (single) {
+          dbEntries = [single]
+        }
+      }
 
-      if (!dbEntry) {
+      if (dbEntries.length === 0) {
         ctx.logger.info(
           { instanceId: instance.id, qqMessageId: String(event.messageId), qqChatId: String(event.chatId), qqChatType },
           'QQ recall has no TG mapping, nothing to mark',
@@ -863,41 +922,46 @@ function createInstanceRecallBinding(
         return
       }
 
-      ctx.logger.info(
-        {
-          instanceId: instance.id,
-          instanceMessageId: dbEntry.id,
-          tgChatId: String(dbEntry.tgChatId),
-          tgMsgId: String(dbEntry.tgMsgId),
-        },
-        'QQ recall mapping resolved',
-      )
+      const pair = instance.forwardPairs?.findByQQ?.({ type: qqChatType, id: event.chatId })
+      const threadId = toBigIntValue(pair?.tgThreadId)
 
-      // 已经处理过一次（例如 TG 删除 → QQ 撤回 → QQ 撤回回执），避免重复留痕/重复删除
-      if ((dbEntry as any).ignoreDelete) {
-        ctx.logger.info({ instanceId: instance.id, tgMsgId: String(dbEntry.tgMsgId) }, 'TG message already handled, skipping')
-        return
+      for (const dbEntry of dbEntries) {
+        ctx.logger.info(
+          {
+            instanceId: instance.id,
+            instanceMessageId: dbEntry.id,
+            tgChatId: String(dbEntry.tgChatId),
+            tgMsgId: String(dbEntry.tgMsgId),
+          },
+          'QQ recall mapping resolved',
+        )
+
+        // 已经处理过一次（例如 TG 删除 → QQ 撤回 → QQ 撤回回执），避免重复留痕/重复删除
+        if ((dbEntry as any).ignoreDelete) {
+          ctx.logger.info({ instanceId: instance.id, tgMsgId: String(dbEntry.tgMsgId) }, 'TG message already handled, skipping')
+          continue
+        }
+
+        const outcome = await handleQqRecallToTg(ctx, tgBot, dbEntry as unknown as RecallMessageRecord, tombstone, threadId)
+
+        ctx.logger.info(
+          {
+            instanceId: instance.id,
+            instanceMessageId: dbEntry.id,
+            tgChatId: String(dbEntry.tgChatId),
+            tgMsgId: String(dbEntry.tgMsgId),
+            action: outcome.action,
+            via: outcome.via,
+            reason: outcome.reason,
+            error: outcome.error,
+          },
+          'QQ recall handled',
+        )
+
+        await db.update(schema.message)
+          .set({ ignoreDelete: true })
+          .where(eq(schema.message.id, dbEntry.id))
       }
-
-      const outcome = await handleQqRecallToTg(ctx, tgBot, dbEntry as unknown as RecallMessageRecord, tombstone)
-
-      ctx.logger.info(
-        {
-          instanceId: instance.id,
-          instanceMessageId: dbEntry.id,
-          tgChatId: String(dbEntry.tgChatId),
-          tgMsgId: String(dbEntry.tgMsgId),
-          action: outcome.action,
-          via: outcome.via,
-          reason: outcome.reason,
-          error: outcome.error,
-        },
-        'QQ recall handled',
-      )
-
-      await db.update(schema.message)
-        .set({ ignoreDelete: true })
-        .where(eq(schema.message.id, dbEntry.id))
     }
     catch (error) {
       handledQqRecalls.delete(dedupeKey)
@@ -971,15 +1035,18 @@ function createInstanceRecallBinding(
     }
   }
 
+  let boundDeleteSource: RecallTgBot | undefined
+
   const handleTGDelete = async (update: any) => {
     try {
       if (!hasConfiguredWorkMode(instance)) {
         return
       }
 
-      // 只处理 userbot 会话：bot 登录的客户端拿不到 Member 视角的删除事件语义，
-      // 也不应该把 bot 自己侧的消息撤回推到 QQ。
-      if (tgBot.me?.isBot === true) {
+      // 仅当触发删除监听的客户端本身是 Bot 会话时忽略；
+      // UserBot 会话（或单元测试里 tgBot.me.isBot === false）正常处理。
+      const activeSource = boundDeleteSource ?? instance.tgUserBot ?? tgBot
+      if (activeSource.me?.isBot === true) {
         ctx.logger.debug({ instanceId: instance.id }, 'TG delete ignored: bot session')
         return
       }
@@ -1038,8 +1105,51 @@ function createInstanceRecallBinding(
     }
   }
 
+  let userBotPollTimer: ReturnType<typeof setInterval> | undefined
+
+  const rebindDeleteSource = () => {
+    const preferred = instance.tgUserBot ?? tgBot
+    if (!preferred || typeof preferred.addDeletedMessageEventHandler !== 'function') {
+      return
+    }
+    if (boundDeleteSource === preferred) {
+      if (instance.tgUserBot && userBotPollTimer) {
+        clearInterval(userBotPollTimer)
+        userBotPollTimer = undefined
+      }
+      return
+    }
+    boundDeleteSource?.removeDeletedMessageEventHandler?.(handleTGDelete)
+    boundDeleteSource = preferred
+    preferred.addDeletedMessageEventHandler(handleTGDelete)
+    if (instance.tgUserBot && userBotPollTimer) {
+      clearInterval(userBotPollTimer)
+      userBotPollTimer = undefined
+    }
+  }
+
+  const handleUserBotOnline = () => {
+    rebindDeleteSource()
+  }
+
   qqClient.on('recall', handleQQRecall)
-  tgBot.addDeletedMessageEventHandler(handleTGDelete)
+  rebindDeleteSource()
+  instance.on?.('userbot-online', handleUserBotOnline)
+
+  if (!instance.tgUserBot && instance.workMode === 'personal') {
+    let attempts = 0
+    userBotPollTimer = setInterval(() => {
+      attempts++
+      if (instance.tgUserBot) {
+        rebindDeleteSource()
+      }
+      else if (attempts >= 30 && userBotPollTimer) {
+        clearInterval(userBotPollTimer)
+        userBotPollTimer = undefined
+      }
+    }, 2000)
+    ;(userBotPollTimer as { unref?: () => void }).unref?.()
+  }
 
   ctx.logger.info(
     {
@@ -1053,8 +1163,14 @@ function createInstanceRecallBinding(
 
   return {
     detach: async () => {
+      if (userBotPollTimer) {
+        clearInterval(userBotPollTimer)
+        userBotPollTimer = undefined
+      }
+      instance.off?.('userbot-online', handleUserBotOnline)
       qqClient.off?.('recall', handleQQRecall)
-      tgBot.removeDeletedMessageEventHandler?.(handleTGDelete)
+      boundDeleteSource?.removeDeletedMessageEventHandler?.(handleTGDelete)
+      boundDeleteSource = undefined
       ctx.logger.info({ instanceId: instance.id }, 'Recall plugin detached')
     },
   }

@@ -171,6 +171,10 @@ export class MessageAPIImpl implements MessageAPI {
     this.instanceResolver = instanceResolver
   }
 
+  private resolveInstance(instanceId: number): PluginRuntimeInstance | undefined {
+    return this.instanceResolver?.(instanceId)
+  }
+
   /**
    * 发送消息
    */
@@ -189,7 +193,7 @@ export class MessageAPIImpl implements MessageAPI {
         throw new Error('Instance resolver not configured (Phase 4)')
       }
 
-      const instance = this.instanceResolver(params.instanceId)
+      const instance = this.resolveInstance(params.instanceId)
       if (!instance) {
         throw new Error(`Instance ${params.instanceId} not found`)
       }
@@ -197,6 +201,7 @@ export class MessageAPIImpl implements MessageAPI {
       // 调用实例的消息发送方法
       // TODO: Phase 4 - 实际集成
       const result = await this.sendViaInstance(instance, {
+        instanceId: params.instanceId,
         channelId: params.channelId,
         segments,
         threadId: params.threadId,
@@ -321,6 +326,7 @@ export class MessageAPIImpl implements MessageAPI {
   private async sendViaInstance(
     instance: PluginRuntimeInstance,
     params: {
+      instanceId?: number
       channelId: string
       segments: MessageSegment[]
       threadId?: number
@@ -372,7 +378,7 @@ export class MessageAPIImpl implements MessageAPI {
         })
       }
 
-      const nodes = await this.buildForwardNodes(forwardSegments, target, qqClient)
+      const nodes = await this.buildForwardNodes(forwardSegments, target, qqClient, params.instanceId ?? instance.id, instance)
       if (!nodes.length) {
         throw new Error('forward messages are empty')
       }
@@ -430,9 +436,12 @@ export class MessageAPIImpl implements MessageAPI {
     forwardSegments: MessageSegment[],
     target: { channelId: string, qqType?: QqChannelType },
     qqClient: PluginQqClientLike,
+    instanceId?: number,
+    fallbackInstance?: PluginRuntimeInstance,
   ): Promise<Array<{ type: 'node', data: { name: string, uin: number, content: MessageContent[] } }>> {
     const nodes: Array<{ type: 'node', data: { name: string, uin: number, content: MessageContent[] } }> = []
     let counter = 0
+    const instance = (instanceId !== undefined ? this.resolveInstance(instanceId) : undefined) ?? fallbackInstance
 
     for (const seg of forwardSegments) {
       if (!isForwardSegment(seg))
@@ -452,7 +461,7 @@ export class MessageAPIImpl implements MessageAPI {
           content,
           timestamp: Date.now(),
         }
-        const napCatSegments = await messageConverter.toNapCat(unified)
+        const napCatSegments = await messageConverter.toNapCat(unified, instance ? { instance } : undefined)
         nodes.push({
           type: 'node',
           data: {

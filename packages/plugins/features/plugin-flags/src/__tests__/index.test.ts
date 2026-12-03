@@ -230,14 +230,14 @@ describe('/flags', () => {
         expect(lastReply(event)).toContain('Instance#7')
     })
 
-    it('falls back to the instance when the group has no binding', async () => {
+    it('does not fall back to Instance.flags when a group has no binding', async () => {
         const instance = makeInstance({ flags: 0, pairs: [] })
         const event = makeEvent({ instance })
 
         await command.handler(event, ['add', 'DISABLE_TG2Q'])
 
-        expect(instance.flags).toBe(2)
-        expect(updateCalls[0]!.table).toBe(schemaMock.instance)
+        expect(instance.flags).toBe(0)
+        expect(updateCalls).toHaveLength(0)
         expect(lastReply(event)).toContain('未绑定')
     })
 

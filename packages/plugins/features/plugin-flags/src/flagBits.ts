@@ -21,18 +21,19 @@ export interface FlagBit {
 }
 
 /**
- * 目前**没有读取点**的位（`grep` 全仓只有枚举定义 + 测试）。
- * 分两类原因：
+ * 目前**没有读取点**的位（`grep` 全仓只有枚举定义 + 测试）：
+ * - `COLOR_EMOJI_PREFIX`：未实现。
  * - `DISABLE_QUOTE_PIN`：TG→QQ 的 pin 行为本身未实现。
  * - `DISABLE_SEAMLESS`：无缝转发模式本身未实现。
- *
- * `DISABLE_OFFLINE_NOTICE` 已从这张表移除：QQ 账号健康巡检
- * （`main/src/domain/services/QQAccountHealthMonitor.ts`）现在真的读它——
- * 置位时账号掉线 / 恢复都不私聊 owner，只按原样打 warn 日志。
+ * - `DISABLE_FLASH_PIC`：闪照开关未实现。
+ * - `ALWAYS_FORWARD_TG_FILE`：TG 文件强制转发开关未实现。
  */
 const UNUSED_BITS = new Set<string>([
+    'COLOR_EMOJI_PREFIX',
     'DISABLE_QUOTE_PIN',
     'DISABLE_SEAMLESS',
+    'DISABLE_FLASH_PIC',
+    'ALWAYS_FORWARD_TG_FILE',
 ])
 
 const isNumericKey = (key: string) => /^\d+$/.test(key)

@@ -318,5 +318,25 @@ describe('bindCommandHandler', () => {
         undefined,
       )
     })
+
+    it('looks up qqDisplayName (remark || name) and passes it to addForwardPairWithChatType', async () => {
+      ;(mockQQClient.getFriendInfo as any).mockResolvedValueOnce({ id: '888888', name: '原名', remark: '好友备注' })
+      addForwardPairWithChatType.mockResolvedValueOnce({
+        qqRoomId: BigInt(888888),
+        qqChatType: 'private',
+      } as any)
+
+      await handler.execute(createMessage('/bindfriend 888888'), ['888888'], 'private')
+
+      expect(addForwardPairWithChatType).toHaveBeenLastCalledWith(
+        mockContext.instance.forwardPairs,
+        1,
+        '888888',
+        '777777',
+        undefined,
+        'private',
+        { qqDisplayName: '好友备注' },
+      )
+    })
   })
 })

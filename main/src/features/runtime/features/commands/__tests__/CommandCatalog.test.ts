@@ -38,6 +38,8 @@ const EXPECTED_COMMANDS: Array<{
   { name: 'addgroup', aliases: ['添加群'], description: '为 QQ 群创建 Telegram 群并绑定（不带群号时列出可选群）', usage: '/addgroup [qq_group_id]', level: 1, adminOnly: true },
   { name: 'unbind', aliases: ['解绑'], description: '解除当前 TG 聊天的绑定', usage: '/unbind [group|friend] [qq_id]', level: 1, adminOnly: true },
   { name: 'rm', aliases: ['撤回', 'recall'], description: '撤回消息', usage: '/rm [count]', level: 2, adminOnly: false },
+  { name: 'rmt', aliases: [], description: '仅撤回 Telegram 消息', usage: '/rmt [count]', level: 2, adminOnly: false },
+  { name: 'rmq', aliases: [], description: '仅撤回 QQ 消息', usage: '/rmq [count]', level: 2, adminOnly: false },
   { name: 'forwardoff', aliases: [], description: '暂停双向转发', level: 1, adminOnly: true },
   { name: 'forwardon', aliases: [], description: '恢复双向转发', level: 1, adminOnly: true },
   { name: 'disable_qq_forward', aliases: [], description: '停止 QQ → TG 的转发', level: 1, adminOnly: true },
@@ -71,8 +73,8 @@ function makeTargets() {
 }
 
 describe('命令表 CommandCatalog', () => {
-  it('① 命令总数 = 20（18 条内置 + 阶段 2 的 cmdpolicy + 回归修复并入表的 mode，顺序不变）', () => {
-    expect(BUILTIN_COMMAND_DEFINITIONS).toHaveLength(20)
+  it('① 命令总数 = 22（含 rmt/rmq，顺序不变）', () => {
+    expect(BUILTIN_COMMAND_DEFINITIONS).toHaveLength(22)
     expect(listCommandNames()).toEqual(EXPECTED_COMMANDS.map(command => command.name))
   })
 
@@ -121,11 +123,11 @@ describe('命令表 CommandCatalog', () => {
 
     const registryKeys = [...names, ...aliases.map(alias => alias.toLowerCase())]
     expect(new Set(registryKeys).size).toBe(registryKeys.length)
-    expect(registryKeys).toHaveLength(35)
+    expect(registryKeys).toHaveLength(37)
   })
 
-  it('统计接口：20 条命令 + 15 个别名 = 35 个注册键', () => {
-    expect(getCommandCatalogStats()).toEqual({ commands: 20, aliases: 15, registryKeys: 35 })
+  it('统计接口：22 条命令 + 15 个别名 = 37 个注册键', () => {
+    expect(getCommandCatalogStats()).toEqual({ commands: 22, aliases: 15, registryKeys: 37 })
   })
 
   it('findCommandDefinition 能按命令名和别名双向命中', () => {
@@ -137,7 +139,7 @@ describe('命令表 CommandCatalog', () => {
 })
 
 describe('命令表注册 CommandRegistrar', () => {
-  it('遍历命令表注册：20 条命令 + 15 个别名 → registry 里 35 个键', () => {
+  it('遍历命令表注册：22 条命令 + 15 个别名 → registry 里 37 个键', () => {
     const registry = new CommandRegistry()
     const registered: string[] = []
     const count = registerCatalogCommands(
@@ -148,10 +150,10 @@ describe('命令表注册 CommandRegistrar', () => {
       () => mock().mockResolvedValue(undefined),
     )
 
-    expect(count).toBe(20)
+    expect(count).toBe(22)
     expect(registered).toEqual(EXPECTED_COMMANDS.map(command => command.name))
-    expect(registry.getUniqueCommandCount()).toBe(20)
-    expect(registry.getAll().size).toBe(35)
+    expect(registry.getUniqueCommandCount()).toBe(22)
+    expect(registry.getAll().size).toBe(37)
   })
 
   it('别名解析到对应命令，description/usage/permission/adminOnly 原样带过去', () => {

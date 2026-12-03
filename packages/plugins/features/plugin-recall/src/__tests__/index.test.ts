@@ -262,7 +262,7 @@ describe('plugin-recall', () => {
     })
 
     it('posts a notice when no full original text is available (never quotes the truncated brief)', async () => {
-      fakeClient.getMessages.mockResolvedValue([null])
+      fakeClient.getMessages.mockResolvedValue([tgMessage({ text: '' })])
       dbMocks.query.message.findFirst.mockResolvedValueOnce({
         id: 11,
         tgChatId: BigInt(88),
@@ -278,6 +278,25 @@ describe('plugin-recall', () => {
       expect(fakeClient.editMessage).not.toHaveBeenCalled()
       expect(fakeChat.deleteMessages).not.toHaveBeenCalled()
       expect(fakeChat.sendMessage).toHaveBeenCalledWith('🗑️ 此消息已被撤回', { replyTo: TG_MSG_ID })
+    })
+
+    it('returns untouched without posting notice when TG message was already deleted (snapshot.exists === false)', async () => {
+      fakeClient.getMessages.mockResolvedValue([null])
+      dbMocks.query.message.findFirst.mockResolvedValueOnce({
+        id: 11,
+        tgChatId: BigInt(88),
+        tgMsgId: BigInt(TG_MSG_ID),
+        seq: 123,
+        tgMessageText: null,
+        brief: '已被 /rm 删除',
+      })
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '123', chatId: '88', chatType: 'group' })
+
+      expect(fakeClient.editMessage).not.toHaveBeenCalled()
+      expect(fakeChat.deleteMessages).not.toHaveBeenCalled()
+      expect(fakeChat.sendMessage).not.toHaveBeenCalled()
     })
   })
 
@@ -648,5 +667,59 @@ describe('plugin-recall', () => {
 
     expect(fakeQqClient.off).toHaveBeenCalledWith('recall', expect.any(Function))
     expect(fakeTgBot.removeDeletedMessageEventHandler).toHaveBeenCalledWith(expect.any(Function))
+  })
+
+  it('prefers tgUserBot delete handler, rebinds on userbot-online, and uses findMany + tgThreadId notice fallback', async () => {
+    const userBotDeleteHandlers: any[] = []
+    const fakeTgUserBot = {
+      me: { id: SELF_ID, isBot: false },
+      getChat: mock().mockResolvedValue(fakeChat),
+      addDeletedMessageEventHandler: mock((handler: any) => {
+        userBotDeleteHandlers.push(handler)
+      }),
+      removeDeletedMessageEventHandler: mock(),
+    }
+    const instanceListeners = new Map<string, Set<(...args: any[]) => void>>()
+    fakeInstance.on = mock((evt: string, fn: (...args: any[]) => void) => {
+      const set = instanceListeners.get(evt) ?? new Set()
+      set.add(fn)
+      instanceListeners.set(evt, set)
+    })
+    fakeInstance.off = mock((evt: string, fn: (...args: any[]) => void) => {
+      instanceListeners.get(evt)?.delete(fn)
+    })
+    fakeInstance.forwardPairs = {
+      findByQQ: mock(() => ({ tgThreadId: 321 })),
+    }
+
+    await plugin.install(ctx)
+    expect(fakeTgBot.addDeletedMessageEventHandler).toHaveBeenCalledTimes(1)
+
+    // Attach tgUserBot asynchronously and fire userbot-online
+    fakeInstance.tgUserBot = fakeTgUserBot
+    for (const listener of instanceListeners.get('userbot-online') ?? []) {
+      listener()
+    }
+    expect(fakeTgBot.removeDeletedMessageEventHandler).toHaveBeenCalledTimes(1)
+    expect(fakeTgUserBot.addDeletedMessageEventHandler).toHaveBeenCalledTimes(1)
+
+    // Multi-bubble QQ recall processes all matching TG messages and sends notice in tgThreadId on failure
+    dbMocks.query.message.findMany.mockResolvedValueOnce([
+      { id: 1, tgChatId: BigInt(-10088), tgMsgId: BigInt(101), seq: 555, brief: 'first' },
+      { id: 2, tgChatId: BigInt(-10088), tgMsgId: BigInt(102), seq: 555, brief: 'second' },
+    ])
+    fakeClient.getMessages
+      .mockResolvedValueOnce([tgMessage({ id: 101, text: 'hello' })])
+      .mockResolvedValueOnce([tgMessage({ id: 102, text: 'world' })])
+    fakeClient.editMessage.mockResolvedValueOnce({ id: 101 }).mockRejectedValueOnce(new Error('edit blocked'))
+    fakeChat.sendMessage.mockRejectedValueOnce(new Error('reply target missing')).mockResolvedValueOnce({ id: 1002 })
+
+    await recallHandler?.({ chatId: '12345', chatType: 'group', messageId: '555' })
+
+    expect(fakeClient.editMessage).toHaveBeenCalledTimes(2)
+    expect(fakeClient.editMessage.mock.calls[0][0].message).toBe(101)
+    expect(fakeClient.editMessage.mock.calls[1][0].message).toBe(102)
+    expect(fakeChat.sendMessage).toHaveBeenCalledWith('🗑️ 此消息已被撤回', { replyTo: 102 })
+    expect(fakeChat.sendMessage).toHaveBeenCalledWith('🗑️ 此消息已被撤回', { replyTo: 321 })
   })
 })

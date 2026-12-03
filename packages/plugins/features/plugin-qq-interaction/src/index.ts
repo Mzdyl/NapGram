@@ -14,7 +14,7 @@ const plugin = definePlugin({
         instances: [],
     },
 
-    install: async (ctx: PluginContext, config?: any) => {
+    install: async (ctx: PluginContext, _config?: any) => {
         ctx.logger.info('QQ Interaction plugin installed');
 
         // === 注册命令 ===
@@ -29,7 +29,7 @@ const plugin = definePlugin({
             handler: async (event, args) => {
                 ctx.logger.info(`Poke command received from ${event.sender.userName}`);
                 // 群绑定：戳指定/被回复成员；好友绑定：默认戳当前绑定的好友
-                const result = await sendPoke(event, args);
+                const result = await sendPoke(event, args, ctx.database);
                 if (!result.success) {
                     await event.reply(result.message);
                 }
@@ -59,7 +59,7 @@ const plugin = definePlugin({
             permission: { level: 3 },
             handler: async (event, args) => {
                 ctx.logger.info(`Like command received from ${event.sender.userName}`);
-                const result = await sendLike(event, args);
+                const result = await sendLike(event, args, ctx.database);
                 await event.reply(result.message);
             },
         });

@@ -56,6 +56,9 @@ type CachedPermission = {
   cacheExpiresAt?: number
 }
 
+/** 全局权限/命令配置的哨兵 instanceId（不能用 0，因为真实默认实例 ID 就是 0） */
+export const GLOBAL_INSTANCE_ID = -1
+
 export class PermissionService {
   private permissionCache = new Map<string, CachedPermission>()
 
@@ -72,15 +75,15 @@ export class PermissionService {
    * @param instanceId 实例ID（可选，默认使用全局权限）
    */
   async getPermissionLevel(userId: string, instanceId?: number): Promise<PermissionLevel> {
-    const targetInstanceId = instanceId ?? 0
+    const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
 
     // 1. 检查是否是系统所有者
     if (this.isSystemOwner(userId)) {
       return PermissionLevel.SUPER_ADMIN
     }
 
-    // 2. 检查是否是实例所有者
-    if (targetInstanceId !== 0 && await this.isInstanceOwner(userId, targetInstanceId)) {
+    // 2. 检查是否是实例所有者（包含 Instance #0）
+    if (targetInstanceId !== GLOBAL_INSTANCE_ID && await this.isInstanceOwner(userId, targetInstanceId)) {
       return PermissionLevel.ADMIN
     }
 
@@ -91,8 +94,8 @@ export class PermissionService {
       return cached.permissionLevel
     }
 
-    if (targetInstanceId !== 0) {
-      const globalCached = this.getCached(`${userId}:0`)
+    if (targetInstanceId !== GLOBAL_INSTANCE_ID) {
+      const globalCached = this.getCached(`${userId}:${GLOBAL_INSTANCE_ID}`)
       if (globalCached) {
         return globalCached.permissionLevel
       }
@@ -133,14 +136,14 @@ export class PermissionService {
         return perm.permissionLevel
       }
 
-      if (targetInstanceId !== 0) {
+      if (targetInstanceId !== GLOBAL_INSTANCE_ID) {
         const globalResult = await db
           .select()
           .from(userPermissions)
           .where(
             and(
               eq(userPermissions.userId, userId),
-              eq(userPermissions.instanceId, 0)
+              eq(userPermissions.instanceId, GLOBAL_INSTANCE_ID)
             )
           )
           .limit(1)
@@ -153,9 +156,9 @@ export class PermissionService {
             return this.getDefaultLevel()
           }
 
-          this.setCache(`${userId}:0`, {
+          this.setCache(`${userId}:${GLOBAL_INSTANCE_ID}`, {
             userId,
-            instanceId: 0,
+            instanceId: GLOBAL_INSTANCE_ID,
             permissionLevel: perm.permissionLevel,
             customPermissions: perm.customPermissions as Record<string, any>,
             expiresAt: perm.expiresAt ? new Date(perm.expiresAt) : undefined,
@@ -182,7 +185,7 @@ export class PermissionService {
     requireOwner = false,
     instanceId?: number
   ): Promise<PermissionCheckResult> {
-    const targetInstanceId = instanceId ?? 0
+    const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
 
     // 1. 读取命令配置（实例优先、全局兜底）
     const commandConfig = await this.getCommandConfig(commandName, targetInstanceId)
@@ -233,7 +236,7 @@ export class PermissionService {
       customPermissions?: Record<string, any>
     }
   ): Promise<boolean> {
-    const targetInstanceId = instanceId ?? 0
+    const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
 
     // 检查操作者权限
     const operatorLevel = await this.getPermissionLevel(operatorId, targetInstanceId)
@@ -310,7 +313,7 @@ export class PermissionService {
     operatorId: string,
     instanceId?: number
   ): Promise<boolean> {
-    const targetInstanceId = instanceId ?? 0
+    const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
 
     try {
       const db = this.db
@@ -348,7 +351,7 @@ export class PermissionService {
    * 列出所有用户权限
    */
   async listPermissions(instanceId?: number): Promise<UserPermission[]> {
-    const targetInstanceId = instanceId ?? 0
+    const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
 
     try {
       const db = this.db
@@ -457,6 +460,7 @@ export class PermissionService {
    * 检查是否是实例所有者
    */
   private async isInstanceOwner(userId: string, instanceId: number): Promise<boolean> {
+    if (instanceId === GLOBAL_INSTANCE_ID) return false
     const instance = await this.instanceResolver?.(instanceId)
     if (!instance) return false
 
@@ -487,14 +491,14 @@ export class PermissionService {
         return results[0]
       }
 
-      if (instanceId !== 0) {
+      if (instanceId !== GLOBAL_INSTANCE_ID) {
         const globalResults = await db
           .select()
           .from(commandPermissions)
           .where(
             and(
               eq(commandPermissions.commandName, commandName),
-              eq(commandPermissions.instanceId, 0)
+              eq(commandPermissions.instanceId, GLOBAL_INSTANCE_ID)
             )
           )
           .limit(1)

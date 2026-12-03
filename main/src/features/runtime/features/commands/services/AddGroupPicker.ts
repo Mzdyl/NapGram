@@ -163,6 +163,15 @@ function truncateName(name: string): string {
   return `${trimmed.slice(0, ADD_TARGET_NAME_MAX - 1)}…`
 }
 
+/** 从 nonce 中解析可选的 `instanceId_` 前缀；无前缀时返回 undefined */
+export function parseNonceInstanceId(nonce: string): number | undefined {
+  const match = nonce.match(/^(-?\d+)_/)
+  if (!match)
+    return undefined
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
 /**
  * 会话存储：nonce → 当时拉到的候选快照。
  * 只放内存，进程重启后旧按钮自然失效（用户重新发命令即可）。
@@ -174,13 +183,14 @@ export class AddTargetPickerSessionStore {
     private readonly ttlMs: number = ADD_GROUP_SESSION_TTL_MS,
     private readonly maxSessions: number = ADD_GROUP_MAX_SESSIONS,
     private readonly now: () => number = () => Date.now(),
+    private readonly instanceId?: number,
   ) {}
 
   create(options: AddTargetOption[], nonce?: string): AddTargetPickerSession {
     this.prune()
     const createdAt = this.now()
     const session: AddTargetPickerSession = {
-      nonce: nonce ?? createNonce(),
+      nonce: nonce ?? createNonce(this.instanceId),
       options: options.map(option => ({ id: String(option.id), name: option.name })),
       createdAt,
       expiresAt: createdAt + this.ttlMs,
@@ -224,7 +234,7 @@ export class AddTargetPickerSessionStore {
 export const AddGroupPickerSessionStore = AddTargetPickerSessionStore
 export type AddGroupPickerSessionStore = AddTargetPickerSessionStore
 
-function createNonce(): string {
+function createNonce(instanceId?: number): string {
   const bytes = new Uint8Array(6)
   const webCrypto = (globalThis as any)?.crypto
   if (webCrypto?.getRandomValues) {
@@ -234,7 +244,8 @@ function createNonce(): string {
     for (let i = 0; i < bytes.length; i++)
       bytes[i] = Math.floor(Math.random() * 256)
   }
-  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return instanceId !== undefined ? `${instanceId}_${hex}` : hex
 }
 
 /** 两条链路各自的中文措辞：命令名、手动兜底占位符、空列表提示、已绑定说明 */

@@ -2,10 +2,24 @@ import type { UnifiedMessage } from '@napgram/message-kit'
 import type { ForwardMap } from '../../../runtime-types.js'
 import type { CommandContext } from './CommandContext.js'
 import { db, eq, schema } from '../../../capabilities/db.js'
+import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { findPairByTGWithChatType, formatQqChatTypeLabel } from '../utils/ForwardPairChatType.js'
 
 const logger = getLogger('ForwardControlCommandHandler')
+
+function resolveDirectionBits(rawMode: string | null | undefined): [string, string] {
+  const effective = String(rawMode || env.FORWARD_MODE || '11').trim()
+  if (effective === 'off')
+    return ['0', '0']
+  if (effective === 'qq_only')
+    return ['1', '0']
+  if (effective === 'tg_only')
+    return ['0', '1']
+  if (/^[01]{2}$/.test(effective))
+    return [effective[0], effective[1]]
+  return ['1', '1']
+}
 
 /**
  * 转发控制命令处理器
@@ -35,6 +49,7 @@ export class ForwardControlCommandHandler {
       return
     }
 
+    const [qqBit, tgBit] = resolveDirectionBits(pair.forwardMode)
     let newMode: string | null = null
     let message = ''
 
@@ -48,19 +63,19 @@ export class ForwardControlCommandHandler {
         message = '✅ 已恢复双向转发'
         break
       case 'disable_qq_forward':
-        newMode = '01' // QQ->TG=0, TG->QQ=1
+        newMode = `0${tgBit}`
         message = '✅ 已停止 QQ → TG 的转发'
         break
       case 'enable_qq_forward':
-        newMode = null
+        newMode = `1${tgBit}`
         message = '✅ 已恢复 QQ → TG 的转发'
         break
       case 'disable_tg_forward':
-        newMode = '10' // QQ->TG=1, TG->QQ=0
+        newMode = `${qqBit}0`
         message = '✅ 已停止 TG → QQ 的转发'
         break
       case 'enable_tg_forward':
-        newMode = null
+        newMode = `${qqBit}1`
         message = '✅ 已恢复 TG → QQ 的转发'
         break
       default:

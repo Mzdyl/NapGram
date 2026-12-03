@@ -1,7 +1,7 @@
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { CommandHandler } from '../types.js'
 import type { QqChatType } from '../utils/ForwardPairChatType.js'
-import type { CommandBinding, ForwardControlAction } from './CommandCatalog.js'
+import type { CommandBinding, ForwardControlAction, RecallMode } from './CommandCatalog.js'
 
 /**
  * binding → handler 的解析目标。
@@ -16,7 +16,7 @@ export interface CommandHandlerTargets {
   status: CommandHandler
   info: CommandHandler
   unbind: CommandHandler
-  recall: CommandHandler
+  recall: (msg: UnifiedMessage, args: string[], mode?: RecallMode) => Promise<void>
   bind: (msg: UnifiedMessage, args: string[], chatType?: QqChatType) => Promise<void>
   addQQTarget: (msg: UnifiedMessage, args: string[], chatType: QqChatType) => Promise<void>
   forwardControl: (msg: UnifiedMessage, args: string[], action: ForwardControlAction) => Promise<void>
@@ -46,7 +46,9 @@ export function createCommandHandler(binding: CommandBinding, targets: CommandHa
     case 'unbind':
       return (msg, args) => targets.unbind(msg, args)
     case 'recall':
-      return (msg, args) => targets.recall(msg, args)
+      return binding.mode
+        ? (msg, args) => targets.recall(msg, args, binding.mode)
+        : (msg, args) => targets.recall(msg, args)
     case 'bind':
       return (msg, args) => targets.bind(msg, args, binding.chatType)
     case 'addQQTarget':

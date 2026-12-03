@@ -2,8 +2,9 @@ import type { UnifiedMessage } from '@napgram/message-kit'
 import type { ForwardMap } from '../../../runtime-types.js'
 import type { CommandContext } from './CommandContext.js'
 import { md } from '@mtcute/markdown-parser'
-import { env } from '../../../capabilities/env.js'
 import { telegramMessage } from '../../../../../shared/utils/index.js'
+import { and, db, desc, eq, schema } from '../../../capabilities/db.js'
+import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { findPairByTGWithChatType, formatQqChatTypeLabel } from '../utils/ForwardPairChatType.js'
 
@@ -109,6 +110,50 @@ export class InfoCommandHandler {
 
 **📬 回复的消息信息**
 消息 ID: \`${replyId.toString()}\``
+
+      let msgRecord: any
+      try {
+        if (typeof db?.query?.message?.findFirst === 'function') {
+          msgRecord = await db.query.message.findFirst({
+            where: and(
+              eq(schema.message.tgChatId, BigInt(chatId)),
+              eq(schema.message.tgMsgId, BigInt(replyId)),
+              eq(schema.message.instanceId, this.context.instance.id),
+            ),
+            orderBy: [desc(schema.message.id)],
+          })
+        }
+      }
+      catch (error) {
+        logger.debug(error, `Failed to query replied message info for TG ${chatId}:${replyId}`)
+      }
+
+      if (msgRecord) {
+        if (msgRecord.qqSenderId !== undefined && msgRecord.qqSenderId !== null) {
+          info = md`${info}
+👤 QQ 发送者: \`${String(msgRecord.qqSenderId)}\``
+        }
+        if (msgRecord.nick) {
+          info = md`${info}
+🏷️ 昵称: \`${String(msgRecord.nick)}\``
+        }
+        if (msgRecord.seq !== undefined && msgRecord.seq !== null) {
+          info = md`${info}
+🔢 seq: \`${String(msgRecord.seq)}\``
+        }
+        const realSeq = (msgRecord as any)?.realSeq
+        if (realSeq !== undefined && realSeq !== null) {
+          info = md`${info}
+🔢 realSeq: \`${String(realSeq)}\``
+        }
+        const rawTime = Number(msgRecord.time)
+        if (Number.isFinite(rawTime) && rawTime > 0) {
+          const ms = rawTime > 1e12 ? rawTime : rawTime * 1000
+          const timeStr = new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+          info = md`${info}
+🕒 时间: \`${timeStr}\``
+        }
+      }
     }
 
     await this.context.replyTG(chatId, info, threadId)

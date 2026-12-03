@@ -356,4 +356,28 @@ describe('addGroupPicker / CommandsFeature 集成', () => {
     expect(editParams.replyMarkup).toEqual({ type: 'inline', buttons: [] })
     expect(answer).toHaveBeenCalled()
   })
+
+  it('③ prefixes nonce with instanceId and ignores callbacks from other instances', async () => {
+    const { feature, tgBot } = await build()
+    await (feature as any).handleAddQQTargetCommand(tgMsg, [], 'group')
+
+    const pickerCall = tgBot.sendText.mock.calls.find(([, , params]: any[]) => params?.replyMarkup)
+    const groupButton = pickerCall[2].replyMarkup.buttons.flat()
+      .find((b: any) => decodeCallbackData(b.data).startsWith('addgrp:g:'))
+    expect(decodeCallbackData(groupButton.data)).toMatch(/^addgrp:g:\d+:7_/)
+
+    const callbackHandler = tgBot.dispatcher.onCallbackQuery.mock.calls[0][0]
+    const answer = mock().mockResolvedValue(undefined)
+    await callbackHandler({
+      dataStr: 'addgrp:g:100000:99_abcdef123456',
+      chat: { id: 1001 },
+      messageId: 55,
+      user: { id: 42 },
+      answer,
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(answer).not.toHaveBeenCalled()
+    expect(tgBot.client.editMessage).not.toHaveBeenCalled()
+  })
 })

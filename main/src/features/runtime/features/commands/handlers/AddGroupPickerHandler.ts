@@ -3,9 +3,12 @@ import type { PersonalPairProvisioner } from '../../forward/services/PersonalPai
 import type { AddTargetChatType, AddTargetOption, AddTargetPickerButton, AddTargetPickerSession } from '../services/AddGroupPicker.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import {
+  ADD_GROUP_MAX_SESSIONS,
+  ADD_GROUP_SESSION_TTL_MS,
   ADD_TARGET_PAGE_SIZE,
   AddTargetPickerSessionStore,
   parseAddTargetCallbackData,
+  parseNonceInstanceId,
   renderAddTargetPickerPage,
   targetPickerCopy,
   toAddTargetOptions,
@@ -36,6 +39,8 @@ export type AddGroupCallbackContext = AddTargetCallbackContext
  */
 export interface AddTargetPickerDeps {
   chatType: AddTargetChatType
+  /** 所属实例 ID：存在时用于为 nonce 加前缀，避免同 Bot Token 的其他实例误抢回调 */
+  instanceId?: number
   /** 判断 TG 用户是否管理员（复用 CommandsFeature 的权限判定） */
   isAdmin: (userId: string) => boolean
   isPersonalMode: () => boolean
@@ -91,7 +96,12 @@ export class AddTargetPickerHandler {
     private readonly deps: AddTargetPickerDeps,
     store?: AddTargetPickerSessionStore,
   ) {
-    this.store = store ?? new AddTargetPickerSessionStore()
+    this.store = store ?? new AddTargetPickerSessionStore(
+      ADD_GROUP_SESSION_TTL_MS,
+      ADD_GROUP_MAX_SESSIONS,
+      undefined,
+      deps.instanceId,
+    )
   }
 
   private get chatType(): AddTargetChatType {
@@ -136,6 +146,12 @@ export class AddTargetPickerHandler {
     const payload = parseAddTargetCallbackData(ctx.dataStr)
     if (!payload || payload.chatType !== this.chatType)
       return false
+
+    if (this.deps.instanceId !== undefined) {
+      const nonceInstanceId = parseNonceInstanceId(payload.nonce)
+      if (nonceInstanceId !== undefined && nonceInstanceId !== this.deps.instanceId)
+        return false
+    }
 
     const copy = targetPickerCopy(this.chatType)
 
@@ -291,6 +307,7 @@ export class AddTargetPickerHandler {
  * 保留这个类是为了不动 /addgroup 的调用点与既有测试。
  */
 export interface AddGroupPickerDeps {
+  instanceId?: number
   isAdmin: (userId: string) => boolean
   isPersonalMode: () => boolean
   /** 拉当前实例 QQ 号的群列表 */
@@ -318,6 +335,7 @@ export class AddGroupPickerHandler extends AddTargetPickerHandler {
 
 /** /addfriend 的好友列表选择器：同一套实现，chatType 固定 'private' */
 export interface AddFriendPickerDeps {
+  instanceId?: number
   isAdmin: (userId: string) => boolean
   isPersonalMode: () => boolean
   /** 拉当前实例 QQ 号的好友列表（`getFriendList()` → Sender[]） */

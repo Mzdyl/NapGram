@@ -43,7 +43,6 @@ interface FlagsTarget {
     pairId: number | null
     instance: InstanceLike | null
     instanceId: number
-    /** 群内找不到绑定时回退到实例位，需要说明原因。 */
     note?: string
 }
 
@@ -58,15 +57,33 @@ const describePair = (pair: PairLike): string => {
     return `ForwardPair#${String(pair.id)}（QQ ${pair.qqChatType ?? 'group'} ${qqRoom} ↔ TG ${String(pair.tgChatId ?? '')}${thread}）`
 }
 
-function resolveTarget(event: MessageEvent): FlagsTarget {
+function isOwnedBySiblingInstance(ctx: PluginContext, event: MessageEvent, currentInstanceId: number): boolean {
+    const instances = (ctx as { native?: { getInstances?: () => InstanceLike[] } }).native?.getInstances?.()
+    if (!Array.isArray(instances))
+        return false
+    for (const inst of instances) {
+        if (!inst || Number(inst.id) === currentInstanceId)
+            continue
+        const pair = event.platform === 'tg'
+            ? inst.forwardPairs?.findByTG?.(event.channelId, event.threadId ?? undefined)
+            : inst.forwardPairs?.findByQQ?.({ type: 'group', id: event.channelId })
+        if (pair && pairIdOf(pair) !== null)
+            return true
+    }
+    return false
+}
+
+function resolveTarget(event: MessageEvent): FlagsTarget | null {
     const instance = (event.instance ?? null) as InstanceLike | null
     const instanceId = Number(instance?.id ?? event.instanceId ?? 0)
     const map = instance?.forwardPairs ?? null
 
-    if (event.channelType === 'group' && map) {
-        const pair = event.platform === 'tg'
-            ? map.findByTG?.(event.channelId, event.threadId ?? undefined) ?? null
-            : map.findByQQ?.({ type: 'group', id: event.channelId }) ?? null
+    if (event.channelType !== 'private') {
+        const pair = map
+            ? (event.platform === 'tg'
+                ? map.findByTG?.(event.channelId, event.threadId ?? undefined) ?? null
+                : map.findByQQ?.({ type: 'group', id: event.channelId }) ?? null)
+            : null
 
         const pairId = pairIdOf(pair)
         if (pair && pairId !== null) {
@@ -81,16 +98,8 @@ function resolveTarget(event: MessageEvent): FlagsTarget {
             }
         }
 
-        return {
-            scope: 'instance',
-            flags: Number(instance?.flags ?? 0),
-            label: `Instance#${instanceId}`,
-            pair: null,
-            pairId: null,
-            instance,
-            instanceId,
-            note: '当前群未绑定任何 QQ 聊天，本次操作作用在实例位（Instance.flags）上',
-        }
+        // 群/超级群里找不到本实例的绑定时，严禁回退到 Instance.flags（防止多实例共用 Bot Token 时误改其他实例全局位）
+        return null
     }
 
     return {
@@ -203,18 +212,24 @@ const plugin = definePlugin({
 
                 const action = String(args[0] ?? '').trim().toLowerCase()
 
-                if (args.length === 0 || action === 'list' || action === 'ls') {
-                    const target = resolveTarget(event)
-                    await replyTarget(event, target, '⚙️ **功能位**')
-                    return
-                }
-
                 if (action === 'help' || action === '-h' || action === '--help') {
                     await event.reply(helpText())
                     return
                 }
 
                 const target = resolveTarget(event)
+                if (!target) {
+                    const currentInstanceId = Number((event.instance as InstanceLike | undefined)?.id ?? event.instanceId ?? 0)
+                    if (!isOwnedBySiblingInstance(ctx, event, currentInstanceId)) {
+                        await event.reply('❌ 当前群未绑定任何 QQ 聊天，无法读取或修改配对功能位；如需修改实例级功能位，请在私聊中使用 /flags')
+                    }
+                    return
+                }
+
+                if (args.length === 0 || action === 'list' || action === 'ls') {
+                    await replyTarget(event, target, '⚙️ **功能位**')
+                    return
+                }
 
                 if (action === 'set') {
                     const raw = String(args[1] ?? '').trim()

@@ -295,7 +295,7 @@ describe('recallCommandHandler', () => {
     it('keeps going when individual QQ recalls or TG deletions fail', async () => {
       const ctx = adminContext()
       const handler = new RecallCommandHandler(ctx)
-      ;(db.query.message.findMany as any).mockResolvedValue([
+      ;(db.query.message.findMany as any).mockResolvedValueOnce([
         { tgMsgId: 11n, seq: 's1' },
         { tgMsgId: 12n, seq: 's2' },
       ])
@@ -318,7 +318,7 @@ describe('recallCommandHandler', () => {
     it('replies failure hint when the batch query throws', async () => {
       const ctx = adminContext()
       const handler = new RecallCommandHandler(ctx)
-      ;(db.query.message.findMany as any).mockRejectedValue(new Error('db down'))
+      ;(db.query.message.findMany as any).mockRejectedValueOnce(new Error('db down'))
 
       await handler.execute(createMessage('telegram', { id: 1234 }), ['3'])
 
@@ -392,6 +392,60 @@ describe('recallCommandHandler', () => {
       await expect(handler.execute(createMessage('telegram', raw), [])).resolves.toBeUndefined()
       expect(ctx.qqClient.recallMessage).toHaveBeenCalledWith('s5')
       expect(ctx.qqClient.recallMessage).toHaveBeenCalledWith('s6')
+    })
+
+    it('marks ignoreDelete=true before recall, supports /rmt (TG-only) and /rmq (QQ-only), and deletes all multi-bubble rows', async () => {
+      const callOrder: string[] = []
+      const ctx = adminContext()
+      ;(ctx.qqClient.recallMessage as any).mockImplementation(async () => {
+        callOrder.push('qq.recall')
+      })
+      const chat = {
+        deleteMessages: mock(async () => {
+          callOrder.push('tg.delete')
+        }),
+      }
+      ;(ctx.tgBot.getChat as any).mockResolvedValue(chat)
+      ;(db.update as any).mockImplementation(() => ({
+        set: mock(() => ({
+          where: mock(async () => {
+            callOrder.push('db.ignoreDelete')
+          }),
+        })),
+      }))
+
+      // 1) Multi-bubble QQ /rm deletes all TG bubbles and marks ignoreDelete before recalling
+      ;(db.query.message.findMany as any).mockResolvedValueOnce([
+        { id: 101, tgSenderId: '999999', tgMsgId: 201n, tgChatId: 777777n, seq: 55 },
+        { id: 102, tgSenderId: '999999', tgMsgId: 202n, tgChatId: 777777n, seq: 55 },
+      ])
+      const handler = new RecallCommandHandler(ctx)
+      const qqMsg = createMessage('qq')
+      qqMsg.content.push({ type: 'reply', data: { messageId: '55' } } as any)
+      await handler.execute(qqMsg, [], 'both')
+      expect(callOrder[0]).toBe('db.ignoreDelete')
+      expect(chat.deleteMessages).toHaveBeenCalledWith([201])
+      expect(chat.deleteMessages).toHaveBeenCalledWith([202])
+
+      // 2) /rmt deletes TG only without recalling QQ
+      ;(ctx.qqClient.recallMessage as any).mockClear()
+      chat.deleteMessages.mockClear()
+      ;(db.query.message.findMany as any).mockResolvedValueOnce([
+        { id: 103, tgSenderId: '999999', tgMsgId: 301n, tgChatId: 777777n, seq: 88 },
+      ])
+      await handler.execute(createMessage('telegram', { id: 900, replyTo: { replyToMsgId: 301 } }), [], 'tg')
+      expect(chat.deleteMessages).toHaveBeenCalledWith([301])
+      expect(ctx.qqClient.recallMessage).not.toHaveBeenCalled()
+
+      // 3) /rmq recalls QQ only without deleting the target TG message
+      ;(ctx.qqClient.recallMessage as any).mockClear()
+      chat.deleteMessages.mockClear()
+      ;(db.query.message.findMany as any).mockResolvedValueOnce([
+        { id: 104, tgSenderId: '999999', tgMsgId: 302n, tgChatId: 777777n, seq: 99 },
+      ])
+      await handler.execute(createMessage('telegram', { id: 901, replyTo: { replyToMsgId: 302 } }), [], 'qq')
+      expect(ctx.qqClient.recallMessage).toHaveBeenCalledWith('99')
+      expect(chat.deleteMessages).not.toHaveBeenCalledWith([302])
     })
   })
 })

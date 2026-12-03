@@ -27,9 +27,14 @@ export interface QQInteractionResult {
 
 /**
  * 解析目标用户
- * 优先从回复消息中提取（支持文本匹配和 RichHeader 链接解析），其次从命令参数解析
+ * 优先从数据库 Message 表（tgChatId + tgMsgId + instanceId ORDER BY id DESC LIMIT 1）解析 QQ 发送者，
+ * 数据库未命中时再回退到 RichHeader 链接解析，最后尝试命令参数
  */
-export function resolveTargetUser(event: MessageEvent, args: string[]): string | undefined {
+export async function resolveTargetUser(
+    event: MessageEvent,
+    args: string[],
+    database?: unknown,
+): Promise<string | undefined> {
     let targetUin: string | undefined;
 
     // 1. 尝试从回复消息中提取
@@ -37,16 +42,46 @@ export function resolveTargetUser(event: MessageEvent, args: string[]): string |
     // 优先使用我们手动补全的 rawReply
     const repliedMsg = event.raw?.rawReply || event.raw?.replyToMessage;
 
-    if (repliedMsg || replySegment) {
-        // A. 尝试从文本中匹配 QQ: \d+
-        const replyText = (repliedMsg as any)?.text || (replySegment as any)?.data?.text || '';
+    if (repliedMsg || replySegment || event.raw?.replyTo) {
+        const replyMsgIdCandidate = (repliedMsg as any)?.id
+            ?? (event.raw as any)?.replyTo?.replyToMsgId
+            ?? (event.raw as any)?.replyTo?.id
+            ?? (replySegment as any)?.data?.messageId;
+        const replyMsgId = replyMsgIdCandidate !== undefined && replyMsgIdCandidate !== null && /^\d+$/.test(String(replyMsgIdCandidate))
+            ? String(replyMsgIdCandidate)
+            : undefined;
 
-        const match = replyText.match(/\((\d+)\)/); // 放宽匹配，不一定要冒号
-        if (match) {
-            targetUin = match[1];
+        const db = (database ?? (event as any).database) as {
+            query?: {
+                message?: {
+                    findFirst?: (opts: any) => Promise<any>;
+                };
+            };
+        } | null | undefined;
+
+        if (replyMsgId && event.channelId && db?.query?.message?.findFirst) {
+            try {
+                const instanceId = Number((event as any).instanceId ?? (event as any).instance?.id ?? 0);
+                const record = await db.query.message.findFirst({
+                    where: (msg: any, ops: any) => ops.and(
+                        ops.eq(msg.tgChatId, BigInt(event.channelId)),
+                        ops.eq(msg.tgMsgId, BigInt(replyMsgId)),
+                        ops.eq(msg.instanceId, instanceId),
+                    ),
+                    orderBy: (msg: any, ops: any) => [ops.desc(msg.id)],
+                });
+                const dbUin = record?.qqSenderId !== undefined && record?.qqSenderId !== null
+                    ? String(record.qqSenderId).trim()
+                    : '';
+                if (dbUin && dbUin !== '0' && /^\d+$/.test(dbUin)) {
+                    targetUin = dbUin;
+                }
+            } catch {
+                // DB lookup failure falls back to RichHeader URL below
+            }
         }
 
-        // B. 尝试从 RichHeader 链接中解析
+        // B. 数据库未命中时回退到 RichHeader 链接解析
         const entities = (repliedMsg as any)?.entities || [];
 
         if (!targetUin && entities.length > 0) {
@@ -59,7 +94,7 @@ export function resolveTargetUser(event: MessageEvent, args: string[]): string |
                     if (url.includes('/richHeader/')) {
                         const parts = url.split('/');
                         const uin = parts.pop()?.split('?')[0];
-                        if (uin) {
+                        if (uin && /^\d+$/.test(uin) && uin !== '0') {
                             targetUin = uin;
                             break;
                         }
@@ -73,7 +108,7 @@ export function resolveTargetUser(event: MessageEvent, args: string[]): string |
     if (!targetUin && args.length > 0) {
         // 参数可能是 QQ 号
         const arg = args[0];
-        if (/^\d+$/.test(arg)) {
+        if (/^\d+$/.test(arg) && arg !== '0') {
             targetUin = arg;
         }
     }
@@ -243,7 +278,8 @@ async function pokeGroup(
  */
 export async function sendPoke(
     event: MessageEvent,
-    args: string[]
+    args: string[],
+    database?: unknown,
 ): Promise<QQInteractionResult> {
     // 查找绑定（群 / 好友都允许）
     const bound = findBoundQQChat(event);
@@ -259,7 +295,7 @@ export async function sendPoke(
     const chatType = bound.qqChatType ?? 'group';
 
     // 解析目标用户（显式 QQ 号或回复消息里的 QQ 号）
-    const explicitTarget = resolveTargetUser(event, args);
+    const explicitTarget = await resolveTargetUser(event, args, database);
 
     if (chatType === 'private') {
         // 好友会话：默认戳当前绑定的好友
@@ -313,7 +349,11 @@ export async function handleNick(
         return { success: false, message: '❌ QQ Client API 不可用' };
     }
 
-    const botUin = event.qq.uin.toString();
+    const rawBotUin = String(event.qq.uin ?? '').trim();
+    const botUin = !rawBotUin || rawBotUin === '0' ? '' : rawBotUin;
+    if (!botUin) {
+        return { success: false, message: '❌ 无法获取机器人 QQ 号' };
+    }
 
     try {
         if (args.length === 0) {
@@ -339,7 +379,7 @@ export async function handleNick(
                 message: `✅ 已修改群名片为: \`${newCard}\``
             };
         }
-    } catch (error: any) {
+    } catch {
         return {
             success: false,
             message: '❌ 获取/设置群名片失败'
@@ -352,7 +392,8 @@ export async function handleNick(
  */
 export async function sendLike(
     event: MessageEvent,
-    args: string[]
+    args: string[],
+    database?: unknown,
 ): Promise<QQInteractionResult> {
     // 只在 Telegram 端处理
     if (event.platform !== 'tg') {
@@ -371,7 +412,7 @@ export async function sendLike(
     // 从回复消息中提取
     const hasReply = event.raw?.rawReply || event.raw?.replyToMessage;
     if (hasReply) {
-        targetUin = resolveTargetUser(event, []);
+        targetUin = await resolveTargetUser(event, [], database);
         // 第一个参数是次数
         if (args.length > 0 && /^\d+$/.test(args[0])) {
             times = Math.min(Math.max(parseInt(args[0]), 1), 10);

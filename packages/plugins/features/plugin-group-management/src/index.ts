@@ -36,21 +36,82 @@ const formatDuration = (seconds: number): string => {
     return parts.join('');
 };
 
-const extractReplySenderId = (event: MessageEvent): string | null => {
+const getReplyMsgId = (event: MessageEvent): string | null => {
     const raw = event.raw || {};
-    const replyMsg = raw.replyToMessage || raw.replyTo || raw.rawReply;
-    if (replyMsg) {
-        const candidate = replyMsg.senderId || replyMsg.userId || replyMsg.from?.id || replyMsg.sender?.id;
-        if (candidate !== undefined && candidate !== null) {
+    const replyMsg = raw.rawReply || raw.replyToMessage;
+    const candidates = [
+        replyMsg?.id,
+        raw.replyTo?.replyToMsgId,
+        raw.replyTo?.id,
+    ];
+    for (const candidate of candidates) {
+        if (candidate !== undefined && candidate !== null && /^\d+$/.test(String(candidate))) {
             return String(candidate);
         }
     }
     const segments = Array.isArray(event.message?.segments) ? event.message.segments : [];
     const replySegment = segments.find((seg): seg is ReplySegment => !!seg && seg.type === 'reply');
-    const replyData = replySegment?.data;
-    if (replyData?.senderId) return String(replyData.senderId);
-    if (replyData?.userId) return String(replyData.userId);
+    const msgId = replySegment?.data?.messageId;
+    if (msgId !== undefined && msgId !== null && /^\d+$/.test(String(msgId))) {
+        return String(msgId);
+    }
     return null;
+};
+
+const extractRichHeaderUin = (event: MessageEvent): string | null => {
+    const raw = event.raw || {};
+    const replyMsg = raw.rawReply || raw.replyToMessage;
+    const entities = Array.isArray(replyMsg?.entities) ? replyMsg.entities : [];
+    for (const entity of entities) {
+        const url = entity?.url || entity?.params?.url;
+        if (typeof url === 'string' && url.includes('/richHeader/')) {
+            const uin = url.split('/').pop()?.split('?')[0];
+            if (uin && /^\d+$/.test(uin) && uin !== '0') {
+                return uin;
+            }
+        }
+    }
+    return null;
+};
+
+const extractReplySenderId = async (event: MessageEvent, database?: unknown): Promise<string | null> => {
+    const replyMsgId = getReplyMsgId(event);
+    const db = database as {
+        query?: {
+            message?: {
+                findFirst?: (opts: any) => Promise<any>;
+            };
+        };
+    } | null | undefined;
+
+    if (replyMsgId && event.channelId && db?.query?.message?.findFirst) {
+        try {
+            const instanceId = Number((event as any).instanceId ?? (event as any).instance?.id ?? 0);
+            const record = await db.query.message.findFirst({
+                where: (msg: any, ops: any) => ops.and(
+                    ops.eq(msg.tgChatId, BigInt(event.channelId)),
+                    ops.eq(msg.tgMsgId, BigInt(replyMsgId)),
+                    ops.eq(msg.instanceId, instanceId),
+                ),
+                orderBy: (msg: any, ops: any) => [ops.desc(msg.id)],
+            });
+            const uin = record?.qqSenderId !== undefined && record?.qqSenderId !== null
+                ? String(record.qqSenderId).trim()
+                : '';
+            if (uin && uin !== '0' && /^\d+$/.test(uin)) {
+                return uin;
+            }
+        } catch {
+            // DB miss/failure falls back to RichHeader URL below
+        }
+    }
+
+    return extractRichHeaderUin(event);
+};
+
+const resolveBotUin = (qqClient: QQClientAPI | undefined): string => {
+    const raw = String(qqClient?.uin ?? '').trim();
+    return !raw || raw === '0' ? '' : raw;
 };
 
 const hasReplyMessage = (event: MessageEvent): boolean => {
@@ -71,12 +132,12 @@ const parseAction = (value: string): 'on' | 'off' | 'toggle' => {
     return 'toggle';
 };
 
-const parseUserAction = (args: string[], event: MessageEvent, hasReply: boolean) => {
+const parseUserAction = async (args: string[], event: MessageEvent, hasReply: boolean, database?: unknown) => {
     let uin: string | null = null;
     let action: 'on' | 'off' | 'toggle' = 'toggle';
 
     if (hasReply) {
-        uin = extractReplySenderId(event);
+        uin = await extractReplySenderId(event, database);
         if (args.length > 0) action = parseAction(args[0]);
     } else {
         for (const arg of args) {
@@ -92,12 +153,12 @@ const parseUserAction = (args: string[], event: MessageEvent, hasReply: boolean)
     return { uin, action };
 };
 
-const parseUserContent = (args: string[], event: MessageEvent, hasReply: boolean) => {
+const parseUserContent = async (args: string[], event: MessageEvent, hasReply: boolean, database?: unknown) => {
     let uin: string | null = null;
     let contentParts: string[] = [];
 
     if (hasReply) {
-        uin = extractReplySenderId(event);
+        uin = await extractReplySenderId(event, database);
         contentParts = args;
     } else {
         const uinIndex = args.findIndex(arg => isValidUin(arg));
@@ -180,8 +241,8 @@ const plugin = definePlugin({
             return { qqGroupId: String(pair.qqRoomId) };
         };
 
-        const ensureTargetUin = (event: MessageEvent, args: string[], argIndex: number) => {
-            const replyUin = extractReplySenderId(event);
+        const ensureTargetUin = async (event: MessageEvent, args: string[], argIndex: number) => {
+            const replyUin = await extractReplySenderId(event, ctx.database);
             if (replyUin) return replyUin;
             const arg = args[argIndex];
             if (arg && /^\d+$/.test(arg)) return arg;
@@ -192,7 +253,7 @@ const plugin = definePlugin({
             const binding = await resolveBinding(event);
             if (!binding) return;
 
-            const targetUin = ensureTargetUin(event, args, 0);
+            const targetUin = await ensureTargetUin(event, args, 0);
             if (!targetUin) {
                 await event.reply(
                     '❌ 无法识别目标用户\n\n请使用以下方式指定用户：\n• 回复目标用户的消息\n• 直接输入QQ号：/ban 123456789 [时长]',
@@ -221,7 +282,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const canManage = await canManageUser(qqClient, binding.qqGroupId, botUin, targetUin);
             if (!canManage.canManage) {
                 await event.reply(`❌ ${canManage.reason}`);
@@ -244,7 +309,7 @@ const plugin = definePlugin({
             const binding = await resolveBinding(event);
             if (!binding) return;
 
-            const targetUin = ensureTargetUin(event, args, 0);
+            const targetUin = await ensureTargetUin(event, args, 0);
             if (!targetUin) {
                 await event.reply(
                     '❌ 无法识别目标用户\n\n请使用以下方式指定用户：\n• 回复目标用户的消息\n• 直接输入QQ号：/unban 123456789',
@@ -258,7 +323,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const canManage = await canManageUser(qqClient, binding.qqGroupId, botUin, targetUin);
             if (!canManage.canManage) {
                 await event.reply(`❌ ${canManage.reason}`);
@@ -281,7 +350,7 @@ const plugin = definePlugin({
             const binding = await resolveBinding(event);
             if (!binding) return;
 
-            const targetUin = ensureTargetUin(event, args, 0);
+            const targetUin = await ensureTargetUin(event, args, 0);
             if (!targetUin) {
                 await event.reply(
                     '❌ 无法识别目标用户\n\n请使用以下方式指定用户：\n• 回复目标用户的消息\n• 直接输入QQ号：/kick 123456789',
@@ -295,7 +364,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const canManage = await canManageUser(qqClient, binding.qqGroupId, botUin, targetUin);
             if (!canManage.canManage) {
                 await event.reply(`❌ ${canManage.reason}`);
@@ -319,7 +392,7 @@ const plugin = definePlugin({
             if (!binding) return;
 
             const hasReply = hasReplyMessage(event);
-            const { uin: targetUin, content: newCard } = parseUserContent(args, event, hasReply);
+            const { uin: targetUin, content: newCard } = await parseUserContent(args, event, hasReply, ctx.database);
 
             if (!targetUin) {
                 await event.reply(
@@ -339,7 +412,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const isAdmin = await isGroupAdmin(qqClient, binding.qqGroupId, botUin);
             if (!isAdmin) {
                 await event.reply('❌ 权限不足：需要管理员或群主权限');
@@ -365,7 +442,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const isOwner = await isGroupOwner(qqClient, binding.qqGroupId, botUin);
             if (!isOwner) {
                 await event.reply('❌ 权限不足：此操作仅限群主使用');
@@ -406,7 +487,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const isOwner = await isGroupOwner(qqClient, binding.qqGroupId, botUin);
             if (!isOwner) {
                 await event.reply('❌ 权限不足：此操作仅限群主使用');
@@ -414,7 +499,7 @@ const plugin = definePlugin({
             }
 
             const hasReply = hasReplyMessage(event);
-            const { uin: targetUin, action } = parseUserAction(args, event, hasReply);
+            const { uin: targetUin, action } = await parseUserAction(args, event, hasReply, ctx.database);
             if (!targetUin) {
                 await event.reply(
                     '❌ 无法识别目标用户\n\n使用方式：\n• 回复目标用户的消息：/admin [on|off]\n• 直接指定：/admin 123456789 [on|off]\n• 参数可互换：/admin on 123456789\n• 无参数切换状态',
@@ -453,7 +538,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const isAdmin = await isGroupAdmin(qqClient, binding.qqGroupId, botUin);
             if (!isAdmin) {
                 await event.reply('❌ 权限不足：需要管理员或群主权限');
@@ -485,7 +574,11 @@ const plugin = definePlugin({
                 return;
             }
 
-            const botUin = String(qqClient.uin || '');
+            const botUin = resolveBotUin(qqClient);
+            if (!botUin) {
+                await event.reply('❌ 无法获取机器人 QQ 号');
+                return;
+            }
             const isOwner = await isGroupOwner(qqClient, binding.qqGroupId, botUin);
             if (!isOwner) {
                 await event.reply('❌ 权限不足：此操作仅限群主使用');
@@ -493,7 +586,7 @@ const plugin = definePlugin({
             }
 
             const hasReply = hasReplyMessage(event);
-            const { uin: targetUin, content: title } = parseUserContent(args, event, hasReply);
+            const { uin: targetUin, content: title } = await parseUserContent(args, event, hasReply, ctx.database);
             if (!targetUin) {
                 await event.reply(
                     '❌ 无法识别目标用户\n\n使用方式：\n• 回复目标用户的消息：/title 头衔内容\n• 直接指定：/title 123456789 头衔内容\n• 参数可互换：/title 头衔 123456789',

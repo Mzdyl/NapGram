@@ -303,5 +303,23 @@ describe('statusCommandHandler', () => {
 
       expect(mockContext.replyTG).toHaveBeenCalled()
     })
+
+    it('uses replyBoth when available and hides uin 0', async () => {
+      ;(mockContext as any).replyBoth = mock().mockResolvedValue(undefined)
+      ;(mockContext.instance as any).qqClient = {
+        ...mockQQClient,
+        uin: 0,
+        isOnline: mock().mockResolvedValue(true),
+      }
+      const msg = createMessage('/status', '999999', '777777')
+      await handler.execute(msg, [])
+
+      expect((mockContext as any).replyBoth).toHaveBeenCalledWith(
+        msg,
+        expect.stringContaining('QQ 号: 未知'),
+        'status',
+      )
+      expect(mockContext.replyTG).not.toHaveBeenCalled()
+    })
   })
 })

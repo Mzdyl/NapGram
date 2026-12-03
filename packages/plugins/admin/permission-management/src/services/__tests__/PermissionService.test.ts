@@ -50,4 +50,50 @@ describe('PermissionService', () => {
     await expect(service.getPermissionLevel('tg:u:444', 7)).resolves.toBe(PermissionLevel.ADMIN)
     expect(db.select).not.toHaveBeenCalled()
   })
+
+  it('treats Instance #0 owner as admin and isolates #0 grants from other instances', async () => {
+    const { service: ownerSvc } = createService(async (id) => (id === 0 ? { owner: '333' } : null))
+    await expect(ownerSvc.getPermissionLevel('tg:u:333', 0)).resolves.toBe(PermissionLevel.ADMIN)
+
+    // Stateful in-memory DB checking instanceId filtering (0 vs 1 vs GLOBAL_INSTANCE_ID = -1)
+    const { GLOBAL_INSTANCE_ID } = await import('../PermissionService.js')
+    expect(GLOBAL_INSTANCE_ID).toBe(-1)
+
+    const permRows = [
+      { userId: 'tg:u:555', instanceId: 0, permissionLevel: PermissionLevel.MODERATOR, customPermissions: {}, expiresAt: null },
+      { userId: 'tg:u:777', instanceId: GLOBAL_INSTANCE_ID, permissionLevel: PermissionLevel.ADMIN, customPermissions: {}, expiresAt: null },
+    ]
+    const collectValues = (node: any, out: unknown[] = []): unknown[] => {
+      if (node === null || node === undefined || typeof node !== 'object')
+        return out
+      if ('value' in node && node.value !== undefined)
+        out.push(node.value)
+      if (Array.isArray(node.queryChunks)) {
+        for (const chunk of node.queryChunks)
+          collectValues(chunk, out)
+      }
+      return out
+    }
+    const matchClause = (row: any, clause: any): boolean => {
+      const vals = collectValues(clause)
+      return vals.includes(row.userId) && vals.includes(row.instanceId)
+    }
+    const dbMock: any = {
+      select: mock(() => ({
+        from: mock(() => ({
+          where: mock((clause: any) => ({
+            limit: mock(async () => permRows.filter(r => matchClause(r, clause))),
+          })),
+        })),
+      })),
+      insert: mock(),
+      delete: mock(),
+      execute: mock(),
+    }
+
+    const svc = new PermissionService(dbMock, { debug: mock(), info: mock(), warn: mock(), error: mock() })
+    await expect(svc.getPermissionLevel('tg:u:555', 0)).resolves.toBe(PermissionLevel.MODERATOR)
+    await expect(svc.getPermissionLevel('tg:u:555', 1)).resolves.toBe(PermissionLevel.USER)
+    await expect(svc.getPermissionLevel('tg:u:777', 1)).resolves.toBe(PermissionLevel.ADMIN)
+  })
 })

@@ -1,7 +1,8 @@
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { IQQClient } from '../../../../runtime-types.js'
 import type { CommandContext } from '../CommandContext.js'
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { db } from '@napgram/db-kit'
+import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { InfoCommandHandler } from '../InfoCommandHandler.js'
 
 // Mock QQ Client
@@ -453,12 +454,28 @@ describe('infoCommandHandler', () => {
 
     it('appends replied-message info when the command replies to a message', async () => {
       withPair('11')
+      const spy = spyOn(db.query.message, 'findFirst').mockResolvedValueOnce({
+        qqSenderId: BigInt(987654321),
+        nick: 'Alice',
+        seq: 4321,
+        realSeq: 8765,
+        time: 1700000000,
+      } as any)
       const msg = createMessage('/info', '999999', '777777', 'telegram', { id: 88 })
 
-      await handler.execute(msg, [])
+      try {
+        await handler.execute(msg, [])
+      }
+      finally {
+        spy.mockRestore()
+      }
 
       expectLastReplyContains(mockContext.replyTG, { chatId: '777777', contains: '回复的消息信息' })
       expectLastReplyContains(mockContext.replyTG, { chatId: '777777', contains: '88' })
+      expectLastReplyContains(mockContext.replyTG, { chatId: '777777', contains: '987654321' })
+      expectLastReplyContains(mockContext.replyTG, { chatId: '777777', contains: 'Alice' })
+      expectLastReplyContains(mockContext.replyTG, { chatId: '777777', contains: '4321' })
+      expectLastReplyContains(mockContext.replyTG, { chatId: '777777', contains: '8765' })
     })
   })
 })

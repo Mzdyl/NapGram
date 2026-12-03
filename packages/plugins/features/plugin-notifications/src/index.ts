@@ -60,9 +60,12 @@ const plugin = definePlugin({
         const BACKOFF_INTERVALS = buildBackoffIntervals(cooldownMs);
         const RESET_THRESHOLD = cooldownMs * 2;
 
-        let backoffLevel = 0;
-        let lastNotifyTime = 0;
-        let isNotifiedDown = false;
+        type InstanceNotifyState = {
+            backoffLevel: number;
+            lastNotifyTime: number;
+            isNotifiedDown: boolean;
+        };
+        const stateByInstance = new Map<number, InstanceNotifyState>();
 
         if (!adminQQ && !adminTG) {
             ctx.logger.warn('Notifications disabled: no admin targets configured');
@@ -75,31 +78,37 @@ const plugin = definePlugin({
             }
 
             const now = Date.now();
+            const instanceId = Number(event.instanceId ?? 0);
+            let state = stateByInstance.get(instanceId);
+            if (!state) {
+                state = { backoffLevel: 0, lastNotifyTime: 0, isNotifiedDown: false };
+                stateByInstance.set(instanceId, state);
+            }
 
             if (event.noticeType === 'connection-lost') {
-                if (now - lastNotifyTime > RESET_THRESHOLD) {
-                    backoffLevel = 0;
+                if (now - state.lastNotifyTime > RESET_THRESHOLD) {
+                    state.backoffLevel = 0;
                 }
 
-                const requiredWait = BACKOFF_INTERVALS[Math.min(backoffLevel, BACKOFF_INTERVALS.length - 1)];
+                const requiredWait = BACKOFF_INTERVALS[Math.min(state.backoffLevel, BACKOFF_INTERVALS.length - 1)];
 
-                if (now - lastNotifyTime < requiredWait) {
-                    ctx.logger.debug(`Notification suppressed (Backoff: Level ${backoffLevel}, Wait ${requiredWait}ms)`);
-                    isNotifiedDown = false;
+                if (now - state.lastNotifyTime < requiredWait) {
+                    ctx.logger.debug(`Notification suppressed for instance #${instanceId} (Backoff: Level ${state.backoffLevel}, Wait ${requiredWait}ms)`);
+                    state.isNotifiedDown = false;
                     return;
                 }
 
-                backoffLevel++;
-                lastNotifyTime = now;
-                isNotifiedDown = true;
+                state.backoffLevel++;
+                state.lastNotifyTime = now;
+                state.isNotifiedDown = true;
             }
 
             if (event.noticeType === 'connection-restored') {
-                if (!isNotifiedDown) {
-                    ctx.logger.debug('Restored notification suppressed because loss was silent');
+                if (!state.isNotifiedDown) {
+                    ctx.logger.debug(`Restored notification suppressed for instance #${instanceId} because loss was silent`);
                     return;
                 }
-                isNotifiedDown = false;
+                state.isNotifiedDown = false;
             }
 
             const time = new Date(event.timestamp || now).toLocaleString('zh-CN', {
@@ -108,10 +117,14 @@ const plugin = definePlugin({
             });
 
             const message = event.noticeType === 'connection-lost'
-                ? `⚠️ NapCat 连接已断开\n时间: ${time}\n\n系统将自动尝试重连...`
-                : `✅ NapCat 连接已恢复\n时间: ${time}`;
+                ? `⚠️ 实例 #${instanceId} NapCat 连接已断开\n时间: ${time}\n\n系统将自动尝试重连...`
+                : `✅ 实例 #${instanceId} NapCat 连接已恢复\n时间: ${time}`;
 
-            await sendAdminNotifications(ctx, event.instanceId, adminQQ, alertTG, message);
+            await sendAdminNotifications(ctx, instanceId, adminQQ, alertTG, message);
+        });
+
+        ctx.onUnload?.(() => {
+            stateByInstance.clear();
         });
 
         ctx.logger.info('Notifications plugin installed');

@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test'
-import { findBoundQQChat, findBoundQQGroup, sendPoke } from '../helpers/qq-helpers.js'
+import { findBoundQQChat, findBoundQQGroup, resolveTargetUser, sendPoke } from '../helpers/qq-helpers.js'
 
 interface FakeEventOptions {
   pair?: any
@@ -243,5 +243,52 @@ describe('sendPoke - 不支持的绑定', () => {
     const result = await sendPoke(event, [])
     expect(result.success).toBe(false)
     expect(result.message).toBe('❌ QQ Client API 不可用')
+  })
+})
+
+describe('resolveTargetUser - DB priority & RichHeader fallback', () => {
+  it('prefers ctx.database qqSenderId over RichHeader URL and ignores reply.sender.id / text parens', async () => {
+    const findFirst = mock(async () => ({ qqSenderId: BigInt(777888999) }))
+    const event = createEvent({
+      rawReply: {
+        id: 42,
+        sender: { id: 999000111 }, // TG Bot ID - must be ignored
+        text: 'Name (123456)', // text parens - must be ignored
+        entities: [{ type: 'text_link', url: 'https://posts.link/richHeader/k/555666' }],
+      },
+    })
+
+    const target = await resolveTargetUser(event, [], { query: { message: { findFirst } } })
+    expect(target).toBe('777888999')
+    expect(findFirst).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls back to RichHeader URL when DB misses and still ignores reply.sender.id', async () => {
+    const findFirst = mock(async () => null)
+    const event = createEvent({
+      rawReply: {
+        id: 42,
+        sender: { id: 999000111 },
+        text: 'Name (123456)',
+        entities: [{ type: 'text_link', url: 'https://posts.link/richHeader/k/555666' }],
+      },
+    })
+
+    const target = await resolveTargetUser(event, [], { query: { message: { findFirst } } })
+    expect(target).toBe('555666')
+  })
+
+  it('returns undefined when neither DB nor RichHeader resolves even if reply.sender.id exists', async () => {
+    const event = createEvent({
+      rawReply: {
+        id: 42,
+        sender: { id: 999000111 },
+        text: 'Name (123456)',
+        entities: [],
+      },
+    })
+
+    const target = await resolveTargetUser(event, [])
+    expect(target).toBeUndefined()
   })
 })

@@ -410,4 +410,27 @@ describe('forwardControlCommandHandler', () => {
       )
     })
   })
+
+  describe('directional bitwise preservation', () => {
+    it('preserves the opposite direction bit when toggling qq or tg forward', async () => {
+      db.update.mockReturnValue({
+        set: mock(() => ({
+          where: mock().mockResolvedValue({}),
+        })),
+      })
+      mockPair.forwardMode = null
+
+      await handler.execute(createMessage('/disable_qq_forward'), [], 'disable_qq_forward')
+      expect(mockPair.forwardMode).toBe('01')
+
+      await handler.execute(createMessage('/disable_tg_forward'), [], 'disable_tg_forward')
+      expect(mockPair.forwardMode).toBe('00')
+
+      await handler.execute(createMessage('/enable_qq_forward'), [], 'enable_qq_forward')
+      expect(mockPair.forwardMode).toBe('10')
+
+      await handler.execute(createMessage('/enable_tg_forward'), [], 'enable_tg_forward')
+      expect(mockPair.forwardMode).toBe('11')
+    })
+  })
 })

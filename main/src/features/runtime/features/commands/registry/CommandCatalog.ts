@@ -22,6 +22,9 @@ export type ForwardControlAction =
   | 'disable_tg_forward'
   | 'enable_tg_forward'
 
+/** 撤回命令模式：默认双向，支持仅 TG（rmt）或仅 QQ（rmq） */
+export type RecallMode = 'both' | 'tg' | 'qq'
+
 /** 命令 → handler 的绑定方式（行为留在 CommandsFeature / handlers） */
 export type CommandBinding =
   | { readonly kind: 'workmode' }
@@ -30,7 +33,7 @@ export type CommandBinding =
   | { readonly kind: 'status' }
   | { readonly kind: 'info' }
   | { readonly kind: 'unbind' }
-  | { readonly kind: 'recall' }
+  | { readonly kind: 'recall', readonly mode?: RecallMode }
   /** chatType 省略时沿用 BindCommandHandler.execute 的默认值（group） */
   | { readonly kind: 'bind', readonly chatType?: QqChatType }
   | { readonly kind: 'addQQTarget', readonly chatType: QqChatType }
@@ -150,6 +153,20 @@ export const BUILTIN_COMMAND_DEFINITIONS: readonly BuiltinCommandDefinition[] = 
     usage: '/rm [count]',
     permission: { level: 2 },
     binding: { kind: 'recall' },
+  },
+  {
+    name: 'rmt',
+    description: '仅撤回 Telegram 消息',
+    usage: '/rmt [count]',
+    permission: { level: 2 },
+    binding: { kind: 'recall', mode: 'tg' },
+  },
+  {
+    name: 'rmq',
+    description: '仅撤回 QQ 消息',
+    usage: '/rmq [count]',
+    permission: { level: 2 },
+    binding: { kind: 'recall', mode: 'qq' },
   },
   {
     name: 'forwardoff',
