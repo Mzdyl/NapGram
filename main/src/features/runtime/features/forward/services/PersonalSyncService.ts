@@ -107,6 +107,11 @@ export class PersonalSyncService {
     if (!userBot || !userBot.isOnline)
       return
 
+    if (!(await this.isQqClientOnline())) {
+      logger.debug('QQ client offline, skipping personal mode synchronization')
+      return
+    }
+
     logger.debug('Starting personal mode synchronization...')
     const all = this.listPairs()
     if (!all.length)
@@ -159,6 +164,11 @@ export class PersonalSyncService {
     if (!userBot || !userBot.isOnline)
       return false
 
+    if (!(await this.isQqClientOnline())) {
+      logger.debug({ pairId: String(pairId) }, 'QQ client offline, skipping pair synchronization')
+      return false
+    }
+
     const pair = this.listPairs().find(candidate => String(candidate.id) === String(pairId))
     if (!pair || pair.instanceId !== this.instance.id)
       return false
@@ -195,50 +205,28 @@ export class PersonalSyncService {
     }
 
     const qqRoomId = pair.qqRoomId.toString()
-    let expectedTitle = ''
-    let avatarUrl = ''
+    const isPrivate = pair.qqChatType === 'private'
+    const avatarUrl = isPrivate
+      ? buildQqFriendAvatarUrl(qqRoomId)
+      : buildQqGroupAvatarUrl(qqRoomId)
 
-    if (pair.qqChatType === 'private') {
-      let displayName = pair.qqDisplayName || ''
-      try {
-        const info = await this.qqClient.getFriendInfo(qqRoomId)
-        if (info?.name) {
-          displayName = normalizeDisplayName(info.name)
-        }
-      }
-      catch (err) {
-        logger.debug({ err, qqRoomId }, 'Failed to get friend info from QQ')
-      }
-      // 标题格式的唯一来源是 TgTitle（群名变更事件用的是同一套）
-      expectedTitle = buildQqFriendTitle(displayName, qqRoomId)
-      avatarUrl = buildQqFriendAvatarUrl(qqRoomId)
-    }
-    else {
-      let displayName = pair.qqDisplayName || ''
-      try {
-        const info = await this.qqClient.getGroupInfo(qqRoomId)
-        if (info?.name) {
-          displayName = normalizeDisplayName(info.name)
-        }
-      }
-      catch (err) {
-        logger.debug({ err, qqRoomId }, 'Failed to get group info from QQ')
-      }
-      expectedTitle = buildQqGroupTitle(displayName, qqRoomId)
-      avatarUrl = buildQqGroupAvatarUrl(qqRoomId)
-    }
-
-    // 1. Sync title（NAME_LOCKED 置位表示用户手动锁定了群名，轮询不能覆盖）
+    // 1. Sync title（NAME_LOCKED 置位或未从 QQ 取到有效昵称/群名时，不覆盖当前 TG 群名）
     if (isNameLocked(pair, this.instance)) {
       logger.debug({ pairId: pair.id }, 'NAME_LOCKED set, keep current TG title')
     }
-    else if (tgChat.chat?.title !== expectedTitle) {
-      try {
-        await tgChat.editTitle(expectedTitle)
-        logger.info(`Updated TG title to: ${expectedTitle} for pair ${pair.id}`)
+    else {
+      const expectedTitle = await this.resolveExpectedTitle(pair, qqRoomId)
+      if (!expectedTitle) {
+        logger.debug({ pairId: pair.id, qqRoomId }, 'QQ display name unavailable, keep current TG title')
       }
-      catch (err) {
-        logger.warn({ err, expectedTitle }, 'Failed to sync title to Telegram')
+      else if (tgChat.chat?.title !== expectedTitle) {
+        try {
+          await tgChat.editTitle(expectedTitle)
+          logger.info(`Updated TG title to: ${expectedTitle} for pair ${pair.id}`)
+        }
+        catch (err) {
+          logger.warn({ err, expectedTitle }, 'Failed to sync title to Telegram')
+        }
       }
     }
 
@@ -333,6 +321,46 @@ export class PersonalSyncService {
       )
     }
     return true
+  }
+
+  /** 检查 QQ 客户端是否已建立连接且账号在线；未实现探活接口的测试替身默认放行。 */
+  private async isQqClientOnline(): Promise<boolean> {
+    const client = this.qqClient as {
+      isConnected?: () => boolean
+      isOnline?: () => Promise<boolean>
+    } | undefined
+    if (!client)
+      return false
+    if (typeof client.isConnected === 'function' && !client.isConnected())
+      return false
+    if (typeof client.isOnline === 'function')
+      return Boolean(await client.isOnline().catch(() => false))
+    return true
+  }
+
+  /**
+   * 仅在从 QQ 实际查到有效名称时返回期望标题；离线/查不到时返回 null，
+   * 避免用 qqRoomId 或旧缓存覆盖已有的 Telegram 群名。
+   */
+  private async resolveExpectedTitle(pair: TypedForwardPair, qqRoomId: string): Promise<string | null> {
+    const isPrivate = pair.qqChatType === 'private'
+    let liveName = ''
+    try {
+      const info = isPrivate
+        ? await this.qqClient.getFriendInfo(qqRoomId)
+        : await this.qqClient.getGroupInfo(qqRoomId)
+      liveName = normalizeDisplayName(info?.name)
+    }
+    catch (err) {
+      logger.debug({ err, qqRoomId, qqChatType: pair.qqChatType }, 'Failed to get display name from QQ')
+    }
+
+    if (!liveName)
+      return null
+
+    return isPrivate
+      ? buildQqFriendTitle(liveName, qqRoomId)
+      : buildQqGroupTitle(liveName, qqRoomId)
   }
 
   private async readAvatarHash(pairId: number): Promise<string | null> {

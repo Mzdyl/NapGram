@@ -338,9 +338,9 @@ describe('personalSyncService', () => {
     // Should return early from syncPair
   })
 
-  it('handles group info error gracefully', async () => {
+  it('skips title update when group info lookup fails (never falls back to room id)', async () => {
     const editTitleMock = mock()
-    const tgChat = { chat: { title: 'old' }, editTitle: editTitleMock, setProfilePhoto: mock() }
+    const tgChat = { chat: { title: '原有群名' }, editTitle: editTitleMock, setProfilePhoto: mock() }
     const tgBot = { getChat: mock().mockResolvedValue(tgChat) }
     const instance = { id: 7, workMode: 'personal', tgUserBot: { isOnline: true }, tgBot } as any
     const forwardMap = {
@@ -351,8 +351,34 @@ describe('personalSyncService', () => {
     const qqClient = { getGroupInfo: mock().mockRejectedValue(new Error('offline')) } as any
     const service = new PersonalSyncService(instance, forwardMap, qqClient)
     await service.syncAll()
-    // Should still update title with fallback name
-    expect(editTitleMock).toHaveBeenCalled()
+    expect(editTitleMock).not.toHaveBeenCalled()
+  })
+
+  it('skips syncAll and syncPairById when QQ client is offline or disconnected', async () => {
+    const getChat = mock()
+    const instance = { id: 7, workMode: 'personal', tgUserBot: { isOnline: true }, tgBot: { getChat } } as any
+    const forwardMap = {
+      getAll: mock().mockReturnValue([
+        { id: 1, instanceId: 7, qqChatType: 'private', qqRoomId: BigInt(111), tgChatId: BigInt(222) },
+      ]),
+    } as any
+
+    const offlineClient = { isOnline: mock().mockResolvedValue(false), getFriendInfo: mock() } as any
+    const offlineService = new PersonalSyncService(instance, forwardMap, offlineClient)
+    await offlineService.syncAll()
+    expect(await offlineService.syncPairById(1)).toBe(false)
+    expect(getChat).not.toHaveBeenCalled()
+    expect(offlineClient.getFriendInfo).not.toHaveBeenCalled()
+
+    const disconnectedClient = {
+      isConnected: mock().mockReturnValue(false),
+      isOnline: mock().mockResolvedValue(true),
+      getFriendInfo: mock(),
+    } as any
+    const disconnectedService = new PersonalSyncService(instance, forwardMap, disconnectedClient)
+    await disconnectedService.syncAll()
+    expect(getChat).not.toHaveBeenCalled()
+    expect(disconnectedClient.isOnline).not.toHaveBeenCalled()
   })
 
   it('skips the title when NAME_LOCKED is set (user-locked name is never overwritten)', async () => {
@@ -456,7 +482,7 @@ describe('personalSyncService', () => {
       }
     })
 
-    it('falls back to the room id when friend info fails', async () => {
+    it('keeps existing TG title when friend info lookup fails or returns null', async () => {
       const editTitle = mock().mockResolvedValue(undefined)
       const instance = {
         id: 7,
@@ -464,30 +490,42 @@ describe('personalSyncService', () => {
         tgUserBot: { isOnline: true },
         tgBot: {
           getChat: mock().mockResolvedValue({
-            chat: { title: 'old' },
+            chat: { title: 'QQ 好友 原昵称' },
             editTitle,
             setProfilePhoto: mock().mockResolvedValue(undefined),
           }),
         },
       } as any
       const forwardMap = {
-        getAll: mock().mockReturnValue([{
-          id: 2,
-          instanceId: 7,
-          qqChatType: 'private',
-          qqRoomId: '30004',
-          tgChatId: '100',
-          qqDisplayName: '',
-        }]),
+        getAll: mock().mockReturnValue([
+          {
+            id: 2,
+            instanceId: 7,
+            qqChatType: 'private',
+            qqRoomId: '30004',
+            tgChatId: '100',
+            qqDisplayName: '',
+          },
+          {
+            id: 3,
+            instanceId: 7,
+            qqChatType: 'private',
+            qqRoomId: '30005',
+            tgChatId: '101',
+            qqDisplayName: '旧缓存名',
+          },
+        ]),
       } as any
       const qqClient = {
-        getFriendInfo: mock().mockRejectedValue(new Error('offline')),
+        getFriendInfo: mock()
+          .mockRejectedValueOnce(new Error('offline'))
+          .mockResolvedValueOnce(null),
       } as any
 
       const service = new PersonalSyncService(instance, forwardMap, qqClient)
       await service.syncAll()
 
-      expect(editTitle).toHaveBeenCalledWith('QQ 好友 30004')
+      expect(editTitle).not.toHaveBeenCalled()
     })
 
     it('logs and continues when the chat lookup throws', async () => {
