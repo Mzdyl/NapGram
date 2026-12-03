@@ -3158,10 +3158,14 @@ describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner
     expect(userBot.addNewMessageEventHandler).toHaveBeenCalledTimes(1)
     const ubHandler = userBot.addNewMessageEventHandler.mock.calls[0][0]
 
-    // Non-bot or self-bot messages via userBot are ignored
+    // Non-bot, self-bot, private DM, or unbound-chat messages via userBot are ignored silently
     await ubHandler(createTgMessage({ id: 5001, sender: { id: 100, isBot: false } }))
     await ubHandler(createTgMessage({ id: 5002, sender: { id: 999, isBot: true } }))
+    await ubHandler(createTgMessage({ id: 50020, chat: { id: 2119025709, type: 'private' }, sender: { id: 888, isBot: true } }))
+    findPairByTGWithChatType.mockResolvedValueOnce(null)
+    await ubHandler(createTgMessage({ id: 50021, chat: { id: -1001982510431, type: 'supergroup' }, sender: { id: 888, isBot: true } }))
     expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+    expect(tgBot.sendMessage).not.toHaveBeenCalled()
 
     // Another bot message is forwarded once (deduped if received again)
     const otherBotMsg = createTgMessage({ id: 5003, sender: { id: 888, isBot: true, displayName: 'OtherBot' } })

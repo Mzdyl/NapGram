@@ -250,16 +250,43 @@ export class ForwardFeature {
     }
   }
 
+  private async isManagedBotSender(senderId: unknown): Promise<boolean> {
+    if (senderId === undefined || senderId === null)
+      return false
+    const target = String(senderId)
+    if (this.tgBot?.me?.id !== undefined && String(this.tgBot.me.id) === target)
+      return true
+    try {
+      const { instanceRegistry } = await import('../../instance-registry.js')
+      const instances = instanceRegistry?.getAll?.() ?? []
+      return instances.some((inst: any) => {
+        const botId = inst?.tgBot?.me?.id
+        return botId !== undefined && botId !== null && String(botId) === target
+      })
+    }
+    catch {
+      return false
+    }
+  }
+
   private handleUserBotTgMessage = async (tgMsg: Message) => {
     if (!this.acceptingMessages)
       return
     if ((env as any).DISABLE_FORWARD_OTHER_BOT)
       return
+    if ((tgMsg as any)?.chat?.type === 'private')
+      return
     const senderPeer = (tgMsg as any)?.sender
     if (senderPeer?.isBot !== true)
       return
-    const myBotId = this.tgBot?.me?.id
-    if (myBotId !== undefined && senderPeer?.id === myBotId)
+    if (await this.isManagedBotSender(senderPeer?.id))
+      return
+
+    const threadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any).raw || tgMsg)
+    const tgChatId = BigInt(tgMsg.chat.id)
+    const boundPair = await findPairByTGWithChatType(this.forwardMap, tgChatId, threadId, !threadId)
+      ?? (threadId ? await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true) : null)
+    if (!boundPair)
       return
 
     const release = inFlightTracker.enter()
