@@ -6,6 +6,8 @@ import {
   isQqMediaUrl,
   normalizeMediaUrl,
   QQ_MEDIA_DIRECT_TIMEOUT_MS,
+  QQ_MEDIA_MAX_DOWNLOAD_BYTES,
+  readResponseBytesWithLimit,
 } from '../utils/qqMediaFetch.js'
 
 /**
@@ -74,8 +76,7 @@ export async function downloadMediaBytes(url: string, deps: MediaIoDeps = {}): P
         throw new Error(`Download failed: ${response.status} ${response.statusText}`)
       }
 
-      const arrayBuffer = await response.arrayBuffer()
-      return new Uint8Array(arrayBuffer)
+      return await readResponseBytesWithLimit(response, QQ_MEDIA_MAX_DOWNLOAD_BYTES)
     }
     finally {
       clearTimeout(timeoutId)

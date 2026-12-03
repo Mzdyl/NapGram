@@ -34,18 +34,16 @@ export default {
   async decode(bufSilk: Uint8Array, outputPath: string): Promise<void> {
     // silk-wasm 解码得到 PCM 数据
     const result = await decode(bufSilk, 24000)
-    const bufPcm = Uint8Array.from(result.data)
+    const bufPcm = new Uint8Array(result.data)
 
     // 写入临时 PCM 文件
     const { path, cleanup } = await temp.file()
-    await runtimeFileIO.write(path, bufPcm)
-
-    // 使用 ffmpeg 将 PCM 转为 OGG
     try {
+      await runtimeFileIO.write(path, bufPcm)
       await conventPcmToOgg(path, outputPath)
     }
     finally {
-      cleanup()
+      await cleanup()
     }
   },
 
@@ -71,14 +69,14 @@ export default {
       ])
 
       // 2. 读取 PCM
-      const pcmUint8Array = Uint8Array.from(await runtimeFileIO.readBytes(pcmPath))
+      const pcmUint8Array = new Uint8Array(await runtimeFileIO.readBytes(pcmPath))
 
       // 3. 编码为 SILK (24000Hz)
       const result = await encode(pcmUint8Array, 24000)
-      return Uint8Array.from(result.data)
+      return new Uint8Array(result.data)
     }
     finally {
-      cleanup()
+      await cleanup()
     }
   },
 }

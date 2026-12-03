@@ -82,6 +82,21 @@ export async function callNapCatMediaApi(
   throw new Error(`qq client has no ${method} channel`)
 }
 
+/** 有些封装会把回包再包一层 `{ status, retcode, data }`。 */
+export function unwrapNapCatPayload(response: any): any {
+  if (
+    response
+    && typeof response === 'object'
+    && !(response instanceof Uint8Array)
+    && response.data
+    && typeof response.data === 'object'
+    && !(response.data instanceof Uint8Array)
+  ) {
+    return response.data
+  }
+  return response
+}
+
 /** NapCat 回包 → 字节或可读路径；每种失败都往 failures 里留一句真实原因。 */
 export async function sourceFromNapCatResponse(
   response: any,
@@ -91,10 +106,7 @@ export async function sourceFromNapCatResponse(
   deps: MediaIoDeps = {},
 ): Promise<Uint8Array | string | undefined> {
   const { logger } = deps
-  // 有些封装会把回包再包一层 { status, retcode, data }
-  const payload = (response && typeof response === 'object' && response.data && typeof response.data === 'object')
-    ? response.data
-    : response
+  const payload = unwrapNapCatPayload(response)
 
   if (!payload || typeof payload !== 'object') {
     failures.push(`${label}: empty response`)
@@ -196,6 +208,79 @@ export async function fetchMediaByCode(
     if (source)
       return source
   }
+
+  // 兜底：跨容器部署（如 napcat2 / napcat3 无共享挂载且未开 enableLocalFile2Url）走流式下载
+  const fileIO: BunFileIO = deps.fileIO ?? runtimeFileIO
+  const qq: any = client as any
+  const { logger } = deps
+
+  const readStreamResult = async (streamed: any, label: string): Promise<Uint8Array | undefined> => {
+    const local = streamed?.path
+    if (!local || typeof local !== 'string')
+      return undefined
+    const readable = (await findReadableNapCatPath(local, deps)) ?? local
+    const bytes = new Uint8Array(await fileIO.readBytes(readable))
+    if (bytes.length === 0)
+      return undefined
+    if (kind === 'video' && looksLikeStillImage(bytes)) {
+      failures.push(`${label}: stream returned a still image (thumbnail), not the video body`)
+      return undefined
+    }
+    logger?.info?.(`[${kind}] ${label} → ${bytes.length} bytes (stream)`)
+    return bytes
+  }
+
+  if (kind === 'audio' && typeof qq.downloadFileRecordStreamToFile === 'function') {
+    const label = `downloadFileRecordStreamToFile(${code})`
+    try {
+      const streamed = await withTimeout(
+        Promise.resolve(qq.downloadFileRecordStreamToFile(code, 'mp3', { chunkSize: 64 * 1024 })),
+        QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+        label,
+      )
+      const bytes = await readStreamResult(streamed, label)
+      if (bytes)
+        return bytes
+    }
+    catch (error) {
+      failures.push(`${label}: ${errorMessage(error)}`)
+    }
+  }
+
+  if (typeof qq.downloadFileStreamToFile === 'function') {
+    const label = `downloadFileStreamToFile(${code})`
+    try {
+      const streamed = await withTimeout(
+        Promise.resolve(qq.downloadFileStreamToFile(code, { chunkSize: 64 * 1024 })),
+        QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+        label,
+      )
+      const bytes = await readStreamResult(streamed, label)
+      if (bytes)
+        return bytes
+    }
+    catch (error) {
+      failures.push(`${label}: ${errorMessage(error)}`)
+    }
+  }
+  else if (typeof qq.callApi === 'function') {
+    const label = `download_file_stream(${code})`
+    try {
+      const response = await callNapCatMediaApi(
+        client,
+        'download_file_stream',
+        { file: code, chunk_size: 64 * 1024 },
+        label,
+      )
+      const source = await sourceFromNapCatResponse(response, kind, label, failures, deps)
+      if (source)
+        return source
+    }
+    catch (error) {
+      failures.push(`${label}: ${errorMessage(error)}`)
+    }
+  }
+
   return undefined
 }
 
@@ -232,46 +317,66 @@ export async function fetchNapCatFileById(
     }
 
     if (res) {
-      const fileUrl = res.url || res.file
-      if (fileUrl) {
-        // http 直链：优先直接下载；失败再尝试 download_file（要求传入 url，而不是 file_id）
-        if (/^https?:\/\//.test(fileUrl)) {
-          try {
-            return { buffer: await downloadMediaDirect(fileUrl, deps), url: fileUrl }
-          }
-          catch (error) {
-            const downloaded
-              = typeof qq.downloadFile === 'function'
-                ? await qq.downloadFile(fileUrl, 3).catch(() => null)
-                : typeof qq.callApi === 'function'
-                  ? await qq.callApi('download_file', { url: fileUrl, thread_count: 3 }).catch(() => null)
-                  : null
-            const local = downloaded?.file || downloaded?.path
-            if (local && typeof local === 'string') {
-              try {
-                return { buffer: new Uint8Array(await fileIO.readBytes(local)), path: local }
-              }
-              catch {
-                // ignore
-              }
-            }
-            throw error
-          }
-        }
-
-        // 本地路径
-        if (typeof fileUrl === 'string' && fileUrl.startsWith('/')) {
-          try {
-            return { buffer: new Uint8Array(await fileIO.readBytes(fileUrl)), path: fileUrl }
-          }
-          catch {
-            // fallthrough
-          }
-        }
+      if (res.data instanceof Uint8Array) {
+        return { buffer: res.data }
       }
 
-      if (res.data && res.data instanceof Uint8Array) {
-        return { buffer: res.data }
+      const payload = unwrapNapCatPayload(res)
+      if (payload && typeof payload === 'object') {
+        if (payload.data instanceof Uint8Array) {
+          return { buffer: payload.data }
+        }
+
+        const base64 = pickBase64FromResponse(payload)
+        if (base64) {
+          const bytes = bytesFromBase64(base64)
+          if (bytes && bytes.length > 0) {
+            return { buffer: bytes }
+          }
+        }
+
+        const fileUrl = payload.url || payload.file || payload.path
+        if (fileUrl) {
+          // http 直链：优先直接下载；失败再尝试 download_file（要求传入 url，而不是 file_id）
+          if (typeof fileUrl === 'string' && /^https?:\/\//.test(fileUrl)) {
+            try {
+              return { buffer: await downloadMediaDirect(fileUrl, deps), url: fileUrl }
+            }
+            catch (error) {
+              const downloaded
+                = typeof qq.downloadFile === 'function'
+                  ? await qq.downloadFile(fileUrl, 3).catch(() => null)
+                  : typeof qq.callApi === 'function'
+                    ? await qq.callApi('download_file', { url: fileUrl, thread_count: 3 }).catch(() => null)
+                    : null
+              const downloadedPayload = unwrapNapCatPayload(downloaded)
+              const local = downloadedPayload?.file || downloadedPayload?.path
+              if (local && typeof local === 'string') {
+                const readable = (await findReadableNapCatPath(local, deps)) ?? local
+                try {
+                  return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+                }
+                catch {
+                  // ignore
+                }
+              }
+              throw error
+            }
+          }
+
+          // 本地路径（兼容跨容器挂载路径映射）
+          if (typeof fileUrl === 'string' && fileUrl.startsWith('/')) {
+            const readable = await findReadableNapCatPath(fileUrl, deps)
+            if (readable) {
+              try {
+                return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+              }
+              catch {
+                // fallthrough
+              }
+            }
+          }
+        }
       }
     }
 
@@ -282,8 +387,33 @@ export async function fetchNapCatFileById(
         .catch(() => null)
       const local = streamed?.path
       if (local && typeof local === 'string') {
+        const readable = (await findReadableNapCatPath(local, deps)) ?? local
         try {
-          return { buffer: new Uint8Array(await fileIO.readBytes(local)), path: local }
+          return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+        }
+        catch {
+          // ignore
+        }
+      }
+    }
+    else if (typeof qq.callApi === 'function') {
+      const streamRes = await withTimeout(
+        Promise.resolve(qq.callApi('download_file_stream', { file: normalizedId, chunk_size: 64 * 1024 })).catch(() => null),
+        QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+        `download_file_stream(${normalizedId})`,
+      )
+      const streamPayload = unwrapNapCatPayload(streamRes)
+      const base64 = pickBase64FromResponse(streamPayload)
+      if (base64) {
+        const bytes = bytesFromBase64(base64)
+        if (bytes && bytes.length > 0)
+          return { buffer: bytes }
+      }
+      const local = streamPayload?.path || streamPayload?.file
+      if (local && typeof local === 'string') {
+        const readable = (await findReadableNapCatPath(local, deps)) ?? local
+        try {
+          return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
         }
         catch {
           // ignore

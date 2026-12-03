@@ -4,6 +4,7 @@ import {
   DEFAULT_NAPCAT_MEDIA_MOUNT,
   describeNapCatResponse,
   looksLikeStillImage,
+  MAX_BASE64_DECODED_BYTES,
   mediaFileCodeCandidates,
   napCatMediaPathCandidates,
   pickBase64FromResponse,
@@ -72,6 +73,8 @@ describe('base64 / 回包摘要', () => {
     expect(new TextDecoder().decode(bytesFromBase64(`base64://${btoa('hi')}`)!)).toBe('hi')
     expect(bytesFromBase64('!!!not-base64!!!')).toBeUndefined()
     expect(bytesFromBase64(undefined)).toBeUndefined()
+    const tooLargeChars = 'A'.repeat(Math.ceil(((MAX_BASE64_DECODED_BYTES + 128) * 4) / 3))
+    expect(bytesFromBase64(tooLargeChars)).toBeUndefined()
   })
 
   it('短 base64 也要认（短语音只有几十个字符）', () => {

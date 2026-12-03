@@ -33,6 +33,16 @@ function createTempFile(options?: { postfix?: string }) {
   return file
 }
 
+const transformerPng = mock().mockResolvedValue(bytes(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A))
+
+mock.module('@napi-rs/image', () => ({
+  Transformer: class {
+    png() {
+      return transformerPng()
+    }
+  },
+}))
+
 mock.module('../bun-file-io.js', () => ({ runtimeFileIO: fileIO }))
 
 mock.module('../shared-runtime.js', () => ({
@@ -139,6 +149,27 @@ describe('animation converters', () => {
 
     expect(png[0]).toBe(0x89)
     expect(ffmpegConvert).toHaveBeenCalledWith(expect.stringContaining('.gif'), expect.stringContaining('.png'), 'png')
+    expect(tempFiles.every(file => file.cleanup.mock.calls.length === 1)).toBe(true)
+  })
+
+  it('falls back to Transformer frame 0 when ffmpeg fails on animated WebP', async () => {
+    const animatedWebp = new Uint8Array([
+      ...'RIFF'.split('').map(c => c.charCodeAt(0)),
+      0x20, 0x00, 0x00, 0x00,
+      ...'WEBP'.split('').map(c => c.charCodeAt(0)),
+      ...'VP8X'.split('').map(c => c.charCodeAt(0)),
+      0x0A, 0x00, 0x00, 0x00,
+      0x02, 0x00, 0x00, 0x00,
+      0x10, 0x00, 0x00, 0x10, 0x00, 0x00,
+      ...'ANIM'.split('').map(c => c.charCodeAt(0)),
+    ])
+    ffmpegConvert.mockRejectedValueOnce(new Error('ffmpeg webp unsupported'))
+    transformerPng.mockResolvedValueOnce(bytes(0x89, 0x50, 0x4E, 0x47))
+
+    const png = await mod.toStaticPng(animatedWebp)
+
+    expect(png[0]).toBe(0x89)
+    expect(transformerPng).toHaveBeenCalledTimes(1)
     expect(tempFiles.every(file => file.cleanup.mock.calls.length === 1)).toBe(true)
   })
 })

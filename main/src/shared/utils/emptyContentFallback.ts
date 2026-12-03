@@ -23,6 +23,10 @@ import type { MessageContent } from '@napgram/message-kit'
  * 两边文案必须一致，改一处要改两处（converter 的常量注释里指回本文件）。
  */
 export const DROPPED_ELEMENT_TEXT = '[红包] 恭喜发财（NapCat 未解析的钱包元素，金额不可见）'
+export const CALL_RECORD_FALLBACK_TEXT = '[通话记录]'
+export const FACE_BUBBLE_FALLBACK_TEXT = '[表情]'
+export const SHARE_LOCATION_FALLBACK_TEXT = '[位置共享]'
+export const UNSUPPORTED_ELEMENT_TEXT = '[消息] 暂不支持展示此消息类型'
 
 /**
  * 连「元素被丢掉」都算不上（`content` 缺失 / 空数组但消息本身还在）时的通用文案。
@@ -31,21 +35,68 @@ export const DROPPED_ELEMENT_TEXT = '[红包] 恭喜发财（NapCat 未解析的
  */
 export const GENERIC_EMPTY_CONTENT_TEXT = '[消息] 内容为空（QQ 端未给出可解析的元素）'
 
+function unwrapRaw(msg: { metadata?: Record<string, any> }): any {
+  const raw = msg?.metadata?.raw
+  if (!raw || typeof raw !== 'object')
+    return undefined
+  return (raw.raw && typeof raw.raw === 'object') ? { ...raw, ...raw.raw } : raw
+}
+
+function isGrayTipRaw(raw: any): boolean {
+  if (!raw || typeof raw !== 'object')
+    return false
+  if (raw.msgType === 5)
+    return true
+  const elements = Array.isArray(raw.elements) ? raw.elements : []
+  return elements.length > 0 && elements.every((e: any) => e?.elementType === 8 || e?.grayTipElement != null)
+}
+
+function resolveEmptyContentFallbackText(raw: any): string {
+  const elements = Array.isArray(raw?.elements) ? raw.elements : []
+  if (elements.length > 0) {
+    if (raw?.msgType === 10 || elements.some((e: any) => e?.elementType === 9 || e?.walletElement != null))
+      return DROPPED_ELEMENT_TEXT
+    if (elements.some((e: any) => e?.elementType === 21 || e?.avRecordElement != null))
+      return CALL_RECORD_FALLBACK_TEXT
+    if (elements.some((e: any) => e?.elementType === 27 || e?.faceBubbleElement != null))
+      return FACE_BUBBLE_FALLBACK_TEXT
+    if (elements.some((e: any) => e?.elementType === 28 || e?.shareLocationElement != null))
+      return SHARE_LOCATION_FALLBACK_TEXT
+    return UNSUPPORTED_ELEMENT_TEXT
+  }
+  if (raw?.msgType === 10)
+    return DROPPED_ELEMENT_TEXT
+  if (raw?.msgType !== undefined && raw?.msgType !== null)
+    return UNSUPPORTED_ELEMENT_TEXT
+  // 未提供 msgType/elements 的显式空数组：保持向后兼容的钱包元素兜底
+  return DROPPED_ELEMENT_TEXT
+}
+
 /**
- * 给空 `content` 补一条可见文本，返回补进去的文案（`null` = 本来就有内容，没动它）。
+ * 给空 `content` 补一条可见文本，返回补进去的文案（`null` = 本来就有内容，或灰条通知无需补）。
  *
  * 只处理「空数组 / 缺失」这一种情形：`content` 里有段但渲染出来是空串，属于渲染层
  * 自己的问题，不在这里重复兜底（那会把 `renderContent` 的 bug 藏起来）。
  *
  * **原地改 `msg.content`**：调用方拿到的还是同一个对象，发送层读的就是它。
  */
-export function ensureNonEmptyContent(msg: { content?: MessageContent[] }): string | null {
+export function ensureNonEmptyContent(msg: { content?: MessageContent[], metadata?: Record<string, any> }): string | null {
   if (Array.isArray(msg.content) && msg.content.length > 0) {
     return null
   }
-  // 显式空数组 = 有消息、但元素被整条丢掉（红包走的就是这条）→ 用红包文案；
+  if (msg.metadata?.isGrayTip === true) {
+    return null
+  }
+  const raw = unwrapRaw(msg)
+  if (isGrayTipRaw(raw)) {
+    msg.metadata = { ...msg.metadata, isGrayTip: true }
+    return null
+  }
+  // 显式空数组 = 有消息、但元素被整条丢掉 → 按 raw 元素类型映射；
   // 连数组都不是 = 形状坏掉的适配器，什么都不知道 → 只敢说「内容为空」。
-  const text = Array.isArray(msg.content) ? DROPPED_ELEMENT_TEXT : GENERIC_EMPTY_CONTENT_TEXT
+  const text = Array.isArray(msg.content)
+    ? resolveEmptyContentFallbackText(raw)
+    : GENERIC_EMPTY_CONTENT_TEXT
   const segment = { type: 'text', data: { text } } as MessageContent
   if (Array.isArray(msg.content)) {
     msg.content.push(segment)

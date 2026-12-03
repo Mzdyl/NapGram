@@ -1,9 +1,25 @@
 export class TTLCache<K, V> {
   private readonly cache = new Map<K, { value: V, expiresAt: number }>()
 
-  constructor(private readonly defaultTtl = 60_000) {}
+  constructor(private readonly defaultTtl = 60_000, private readonly maxSize = 500) {}
 
   set(key: K, value: V, ttl = this.defaultTtl) {
+    if (this.cache.has(key)) {
+      this.cache.delete(key)
+    }
+    else if (this.maxSize > 0 && this.cache.size >= this.maxSize) {
+      const now = Date.now()
+      for (const [k, entry] of this.cache) {
+        if (entry.expiresAt < now)
+          this.cache.delete(k)
+      }
+      while (this.cache.size >= this.maxSize) {
+        const oldestKey = this.cache.keys().next().value
+        if (oldestKey === undefined)
+          break
+        this.cache.delete(oldestKey)
+      }
+    }
     this.cache.set(key, { value, expiresAt: Date.now() + ttl })
   }
 
@@ -15,6 +31,8 @@ export class TTLCache<K, V> {
       this.cache.delete(key)
       return undefined
     }
+    this.cache.delete(key)
+    this.cache.set(key, entry)
     return entry.value
   }
 
@@ -33,10 +51,10 @@ export class TTLCache<K, V> {
   getStats() {
     return {
       size: this.cache.size,
-      maxSize: this.cache.size,
+      maxSize: this.maxSize,
       totalHits: 0,
       expiredCount: 0,
-      utilization: 0,
+      utilization: this.maxSize > 0 ? this.cache.size / this.maxSize : 0,
     }
   }
 }

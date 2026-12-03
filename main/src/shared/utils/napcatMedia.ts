@@ -127,26 +127,37 @@ export function mediaFileCodeCandidates(
   return codes
 }
 
-/** base64（含 `base64://`、`data:` 前缀）→ 字节；解不出返回 undefined。 */
+export const MAX_BASE64_DECODED_BYTES = 25 * 1024 * 1024
+
+/** base64（含 `base64://`、`data:` 前缀）→ 字节；解不出或超过 25MB 上限返回 undefined。 */
 export function bytesFromBase64(value: unknown): Uint8Array | undefined {
   if (typeof value !== 'string' || !value)
     return undefined
 
   let payload = value
-  if (payload.startsWith('base64://'))
+  if (payload.startsWith('base64://')) {
     payload = payload.slice('base64://'.length)
-  else if (payload.startsWith('data:'))
-    payload = payload.slice(payload.indexOf(',') + 1)
+  }
+  else if (payload.startsWith('data:')) {
+    const commaIndex = payload.indexOf(',')
+    if (commaIndex < 0)
+      return undefined
+    payload = payload.slice(commaIndex + 1)
+  }
 
-  const cleaned = payload.replace(/\s+/g, '')
-  if (!cleaned)
+  const normalized = payload.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/')
+  if (!normalized || normalized.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized))
+    return undefined
+
+  const padding = normalized.endsWith('==') ? 2 : normalized.endsWith('=') ? 1 : 0
+  const estimatedBytes = Math.floor((normalized.length * 3) / 4) - padding
+  if (estimatedBytes <= 0 || estimatedBytes > MAX_BASE64_DECODED_BYTES)
     return undefined
 
   try {
-    const binary = atob(cleaned)
-    const bytes = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i++)
-      bytes[i] = binary.charCodeAt(i)
+    const bytes = new Uint8Array(Buffer.from(normalized, 'base64'))
+    if (bytes.length === 0 || bytes.length > MAX_BASE64_DECODED_BYTES)
+      return undefined
     return bytes
   }
   catch {

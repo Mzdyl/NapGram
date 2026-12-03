@@ -158,6 +158,22 @@ export default async function (fastify: FastifyInstance) {
     ignoreSenders: optionalText.optional(),
   })
 
+  const serializePairQqBot = (qqBot: any, instanceId: number) => {
+    if (!qqBot)
+      return null
+    const runtimeInstance = runtimeContext.getInstance(instanceId)
+    const rawUin = runtimeInstance?.qqClient?.uin
+    const uinNum = Number(rawUin)
+    const liveUin = Number.isFinite(uinNum) && uinNum > 0 ? String(rawUin).trim() : null
+    const rawNick = runtimeInstance?.qqClient?.nickname
+    const liveNickname = typeof rawNick === 'string' && rawNick.trim().length > 0 ? rawNick.trim() : null
+    return {
+      ...qqBot,
+      uin: liveUin ?? qqBot.uin?.toString() ?? null,
+      ...(liveNickname ? { nickname: liveNickname } : {}),
+    }
+  }
+
   const refreshInstanceForwardMap = async (instanceId: number) => {
     await runtimeContext.reloadForwardMap(instanceId)
     log.info({ instanceId }, 'forward map reloaded')
@@ -271,12 +287,7 @@ export default async function (fastify: FastifyInstance) {
         ? {
           ...item.instance,
           owner: item.instance.owner.toString(),
-          qqBot: item.instance.qqBot
-            ? {
-              ...item.instance.qqBot,
-              uin: item.instance.qqBot.uin?.toString() || null,
-            }
-            : null,
+          qqBot: serializePairQqBot(item.instance.qqBot, item.instanceId),
         }
         : null,
       notifyTelegram: item.notifyTelegram,
@@ -343,12 +354,7 @@ export default async function (fastify: FastifyInstance) {
           ? {
             ...pair.instance,
             owner: pair.instance.owner.toString(),
-            qqBot: pair.instance.qqBot
-              ? {
-                ...pair.instance.qqBot,
-                uin: pair.instance.qqBot.uin?.toString() || null,
-              }
-              : null,
+            qqBot: serializePairQqBot(pair.instance.qqBot, pair.instanceId),
           }
           : null,
         notifyTelegram: pair.notifyTelegram,
@@ -368,10 +374,14 @@ export default async function (fastify: FastifyInstance) {
       const body = createPairSchema.parse(request.body)
       const auth = (request as any).auth
 
+      const qqDisplayName = body.qqDisplayName
+        || await resolveQqName(body.qqChatType, body.instanceId, body.qqRoomId.toString())
+        || null
+
       const pairArr = await db.insert(schema.forwardPair).values({
         qqChatType: body.qqChatType,
         qqRoomId: body.qqRoomId,
-        qqDisplayName: body.qqDisplayName || null,
+        qqDisplayName,
         tgChatId: body.tgChatId,
         tgThreadId: body.tgThreadId || null,
         tgProvisionedByUserSessionId: body.tgProvisionedByUserSessionId || null,

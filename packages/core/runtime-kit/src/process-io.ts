@@ -2,6 +2,7 @@ export interface BunSpawnProcess {
   stdout?: { text(): Promise<string> } | null
   stderr?: { text(): Promise<string> } | null
   exited: Promise<number>
+  kill?: (signal?: number | NodeJS.Signals) => void
 }
 
 export interface BunSpawnRuntime {
@@ -56,17 +57,62 @@ export async function spawnFileWithBun(
   runtime: BunSpawnRuntime = detectRuntime(),
 ): Promise<BunSpawnResult> {
   const argv = [command, ...args]
-  const process = runtime.spawn(argv, {
+  const proc = runtime.spawn(argv, {
     ...options,
     stdout: 'pipe',
     stderr: 'pipe',
   })
-  const [stdout, stderr, exitCode] = await Promise.all([
-    readOutput(process.stdout),
-    readOutput(process.stderr),
-    process.exited,
+
+  const timeoutMs = typeof options.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0
+    ? options.timeout
+    : undefined
+
+  let timedOut = false
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+
+  const runPromise = Promise.all([
+    readOutput(proc.stdout),
+    readOutput(proc.stderr),
+    proc.exited,
   ])
+
+  let stdout: string
+  let stderr: string
+  let exitCode: number
+
+  try {
+    if (timeoutMs !== undefined) {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => {
+          timedOut = true
+          try {
+            proc.kill?.()
+          }
+          catch {
+            // ignore kill errors
+          }
+          reject(new BunSpawnError(
+            `Command timed out after ${timeoutMs}ms: ${command}`,
+            { command: argv, stdout: '', stderr: '', exitCode: -1 },
+          ))
+        }, timeoutMs)
+      })
+      ;[stdout, stderr, exitCode] = await Promise.race([runPromise, timeoutPromise])
+    }
+    else {
+      ;[stdout, stderr, exitCode] = await runPromise
+    }
+  }
+  finally {
+    if (timeoutId !== undefined)
+      clearTimeout(timeoutId)
+  }
+
   const result = { command: argv, stdout, stderr, exitCode }
+
+  if (timedOut) {
+    throw new BunSpawnError(`Command timed out after ${timeoutMs}ms: ${command}`, result)
+  }
 
   if (exitCode !== 0) {
     const detail = stderr.trim() || `exit code ${exitCode}`

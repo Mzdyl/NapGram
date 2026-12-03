@@ -5,6 +5,7 @@ import { runFfmpegGated } from './ffmpeg-gate.js'
 const logger = getLogger('convertWithFfmpeg')
 
 export default async function (sourcePath: string, targetPath: string, format: string, srcFormat?: string, videoFilter?: string) {
+  const stagingPath = `${targetPath}.part-${process.pid}-${Math.random().toString(36).slice(2)}`
   try {
     const args: string[] = ['-y']
     if (srcFormat) {
@@ -23,28 +24,26 @@ export default async function (sourcePath: string, targetPath: string, format: s
       args.push('-c:v', 'libvpx-vp9')
     }
     if (format === 'png') {
-      args.push('-frames:v', '1', '-c:v', 'png', '-f', 'image2', targetPath)
+      args.push('-frames:v', '1', '-c:v', 'png', '-f', 'image2', stagingPath)
     }
     else {
-      args.push('-f', format, targetPath)
+      args.push('-f', format, stagingPath)
     }
 
     logger.debug(`正在启动 ffmpeg: ffmpeg ${args.join(' ')}`)
     // 统一过进程级闸门：超过 FFMPEG_CONCURRENCY（默认 2）的任务在这里排队，不再无限 fork
     await runFfmpegGated(args)
+    await runtimeFileIO.rename(stagingPath, targetPath)
   }
   catch (e) {
     logger.error(e, 'ffmpeg 转换失败')
-    try {
-      const stats = await runtimeFileIO.stat(targetPath)
-      logger.debug(`转换结果文件大小: ${stats.size}`)
-      if (!stats.size) {
-        logger.error(new Error('转换结果文件为空'), `转换结果文件为空: ${targetPath}`)
-        await runtimeFileIO.remove(targetPath)
+    for (const file of [stagingPath, targetPath]) {
+      try {
+        await runtimeFileIO.remove(file, { force: true })
       }
-    }
-    catch (cleanupError) {
-      logger.warn(cleanupError, `无法清理转换结果文件: ${targetPath}`)
+      catch (cleanupError) {
+        logger.warn(cleanupError, `无法清理转换结果文件: ${file}`)
+      }
     }
     throw e
   }

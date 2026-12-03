@@ -1,5 +1,6 @@
 import type { BunFileIO } from '@napgram/runtime-kit'
 import type { PublishMediaOptions, TempFileCreator } from './types.js'
+import { randomUUID } from 'node:crypto'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import { basename, joinPath } from '../utils/path.js'
 import { createMediaCache } from './cache.js'
@@ -66,7 +67,7 @@ export async function publishMediaBytes(
     return options.forceLocal ? published : publishedUrl(basename(published), options)
   }
 
-  const filename = `${Date.now()}-${Math.random().toString(36).substring(7)}${options.ext || ''}`
+  const filename = `${Date.now()}-${randomUUID()}${options.ext || ''}`
   await fileIO.mkdir(tempDir, { recursive: true })
   const tempPath = joinPath(tempDir, filename)
   await fileIO.write(tempPath, file)

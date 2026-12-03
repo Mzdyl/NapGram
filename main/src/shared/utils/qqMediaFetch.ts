@@ -25,6 +25,8 @@ export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 8_000
 export const QQ_MEDIA_VIDEO_TIMEOUT_MS = 20_000
 /** NapCat `get_file` 预算：8s，且只调用 1 次（不再重试）。 */
 export const QQ_MEDIA_NAPCAT_TIMEOUT_MS = 8_000
+/** HTTP 下载最大字节限制（60MB），防止大文件把 512MB 容器打进 OOM。 */
+export const QQ_MEDIA_MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 
 /** 图片彻底拿不到时发给 TG 的占位文案（用户必须看得出来「这里原本有图」）。 */
 export const IMAGE_FETCH_FAILED_TEXT = '[图片获取失败]'
@@ -143,10 +145,70 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: st
 
 export interface FetchQqMediaOptions {
   timeoutMs?: number
+  maxBytes?: number
   fetchImpl?: typeof fetch
   logger?: MediaFetchLogger
   /** 便于日志定位（qqMsgId 之类）。 */
   label?: string
+}
+
+/**
+ * 带最大字节数上限地读取 HTTP Response body（先查 Content-Length，再按流块累加计数）。
+ * 兼容没有 `headers` / `body` 的测试桩 Response（回退到 `arrayBuffer()` 再判大小）。
+ */
+export async function readResponseBytesWithLimit(
+  response: Pick<Response, 'arrayBuffer'> & { headers?: Headers | null, body?: ReadableStream<Uint8Array> | null },
+  maxBytes: number = QQ_MEDIA_MAX_DOWNLOAD_BYTES,
+): Promise<Uint8Array> {
+  const rawLength = response.headers?.get?.('content-length')
+  if (rawLength !== null && rawLength !== undefined && rawLength !== '') {
+    const declared = Number(rawLength)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new Error(`Download exceeds max size (${declared} > ${maxBytes} bytes)`)
+    }
+  }
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const buffer = new Uint8Array(await response.arrayBuffer())
+    if (buffer.length > maxBytes) {
+      throw new Error(`Download exceeds max size (${buffer.length} > ${maxBytes} bytes)`)
+    }
+    return buffer
+  }
+
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done)
+        break
+      if (!value)
+        continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`Download exceeds max size (> ${maxBytes} bytes)`)
+      }
+      chunks.push(value)
+    }
+  }
+  finally {
+    try {
+      reader.releaseLock()
+    }
+    catch {}
+  }
+
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 /**
@@ -159,6 +221,7 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
     throw new MediaFetchError(`unsupported media url: ${truncateCodeUnits(String(rawUrl), 120)}`, { url: String(rawUrl) })
 
   const timeoutMs = options.timeoutMs ?? QQ_MEDIA_DIRECT_TIMEOUT_MS
+  const maxBytes = options.maxBytes ?? QQ_MEDIA_MAX_DOWNLOAD_BYTES
   const fetchImpl = options.fetchImpl ?? fetch
   const startedAt = Date.now()
   const label = options.label ? ` ${options.label}` : ''
@@ -207,10 +270,10 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
 
   let buffer: Uint8Array
   try {
-    buffer = new Uint8Array(await response.arrayBuffer())
+    buffer = await readResponseBytesWithLimit(response, maxBytes)
   }
   catch (error) {
-    throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(url, 160)}`, {
+    throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(url, 160)} (${errorMessage(error)})`, {
       url,
       elapsedMs: Date.now() - startedAt,
       cause: error,

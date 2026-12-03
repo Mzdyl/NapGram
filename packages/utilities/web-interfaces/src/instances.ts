@@ -113,13 +113,19 @@ export default async function (fastify: FastifyInstance) {
     return masked as T & Record<string, boolean | null>
   }
 
-  const serializeQqBot = (qqBot: any) => {
+  const serializeQqBot = (qqBot: any, runtimeInstance?: any) => {
     if (!qqBot) {
       return null
     }
+    const rawUin = runtimeInstance?.qqClient?.uin
+    const uinNum = Number(rawUin)
+    const liveUin = Number.isFinite(uinNum) && uinNum > 0 ? String(rawUin).trim() : null
+    const rawNick = runtimeInstance?.qqClient?.nickname
+    const liveNickname = typeof rawNick === 'string' && rawNick.trim().length > 0 ? rawNick.trim() : null
     return maskQqBotSecrets({
       ...qqBot,
-      uin: qqBot.uin?.toString() ?? null,
+      uin: liveUin ?? qqBot.uin?.toString() ?? null,
+      ...(liveNickname ? { nickname: liveNickname } : {}),
     })
   }
 
@@ -269,7 +275,8 @@ export default async function (fastify: FastifyInstance) {
       items.map((item: any) => {
         const isDefaultInstance = item.id === 0
         const owner = resolveDefaultOwner(item.owner, isDefaultInstance)
-        const qqBot = serializeQqBot(item.qqBot ?? createBootstrapQqBot())
+        const runtimeInstance = runtimeContext.getInstance(item.id)
+        const qqBot = serializeQqBot(item.qqBot ?? createBootstrapQqBot(), runtimeInstance)
 
         return runtimeContext.describeInstance(item, {
           owner,
@@ -316,7 +323,8 @@ export default async function (fastify: FastifyInstance) {
 
     const isDefaultInstance = instance.id === 0
     const owner = resolveDefaultOwner(instance.owner, isDefaultInstance)
-    const qqBot = serializeQqBot(instance.qqBot ?? createBootstrapQqBot())
+    const runtimeInstance = runtimeContext.getInstance(instance.id)
+    const qqBot = serializeQqBot(instance.qqBot ?? createBootstrapQqBot(), runtimeInstance)
 
     return {
       success: true,
@@ -490,7 +498,6 @@ export default async function (fastify: FastifyInstance) {
       return reply.code(404).send(
         ApiResponse.error('Instance update failed'),
       )
-      throw error
     }
   })
 
@@ -612,7 +619,12 @@ export default async function (fastify: FastifyInstance) {
 
     return {
       success: true,
-      data: bots.map((bot: any) => serializeQqBot(bot)),
+      data: bots.map((bot: any) => {
+        const runtimeInstance = Array.isArray(bot.instances)
+          ? bot.instances.map((inst: any) => runtimeContext.getInstance(inst.id)).find((rt: any) => rt?.qqClient)
+          : undefined
+        return serializeQqBot(bot, runtimeInstance)
+      }),
     }
   })
 

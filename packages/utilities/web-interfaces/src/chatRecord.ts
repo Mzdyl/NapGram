@@ -205,19 +205,45 @@ function nestedForwardLink(uuid: string): ChatRecordMessageLink {
   return { label: NESTED_FORWARD_LABEL, url: `/chatRecord?uuid=${encodeURIComponent(uuid)}` }
 }
 
+function decodeXmlBasicEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, '\'')
+    .replace(/&amp;/g, '&')
+}
+
+function isForwardJsonCard(parsed: unknown): parsed is Record<string, any> {
+  if (!isRecord(parsed))
+    return false
+  const type = String(parsed.type ?? '').trim().toLowerCase()
+  const app = String(parsed.app ?? '').trim().toLowerCase()
+  return type === 'forward' || app === 'com.tencent.multimsg'
+}
+
 /**
  * 从一段里挖出「内层合并转发」的句柄。
  *
- * 两种形状都要认：
- *  - 线上 QQ 的 json 段：`data` 是 JSON 字符串，解析出 `{ type: 'forward', resId }`；
+ * 支持形状：
+ *  - 线上 QQ 的 json 段：`{ type: 'forward', resId }` 或 `{ app: 'com.tencent.multimsg', meta: { detail: { resid } } }`；
+ *  - 线上 QQ 的 xml 段：`action="viewMultiMsg"` + `m_resid="..."`；
  *  - 我方 `processNestedForward` 改写后的形状：`{ type: 'forward', uuid }`（uuid 已落库）。
- * 其余 json 卡一律返回 null（别把普通卡片的 `uuid` 字段当转发）。
  */
-function extractNestedForward(segment: Record<string, any>, payload: Record<string, any>): { uuid: string, resId: string } | null {
+function extractNestedForward(
+  segment: Record<string, any>,
+  payload: Record<string, any>,
+): { uuid: string, resId: string, fileName?: string } | null {
   const sources: Record<string, any>[] = []
   const parsed = parseJsonPayload(payload.data)
-  if (isRecord(parsed))
+  if (isRecord(parsed)) {
     sources.push(parsed)
+    if (isRecord(parsed.meta)) {
+      sources.push(parsed.meta)
+      if (isRecord(parsed.meta.detail))
+        sources.push(parsed.meta.detail)
+    }
+  }
   sources.push(payload, segment)
 
   const pick = (keys: string[]): string => {
@@ -232,10 +258,43 @@ function extractNestedForward(segment: Record<string, any>, payload: Record<stri
   }
 
   const uuid = pick(['uuid'])
-  const resId = pick(['resId', 'resid', 'res_id'])
+  let resId = pick(['resId', 'resid', 'res_id'])
+  let fileName = pick(['fileName', 'filename', 'm_fileName'])
+
+  if (!uuid && !resId) {
+    const rawXml = typeof payload.data === 'string'
+      ? payload.data
+      : typeof segment.data === 'string'
+        ? segment.data
+        : ''
+    if (rawXml && /\baction\s*=\s*(?:"viewMultiMsg"|'viewMultiMsg')/i.test(rawXml)) {
+      const resMatch = rawXml.match(/\bm_resid\s*=\s*(?:"([^"]+)"|'([^']+)')/i)
+      resId = decodeXmlBasicEntities((resMatch?.[1] ?? resMatch?.[2] ?? '').trim())
+      if (!fileName) {
+        const fileMatch = rawXml.match(/\bm_fileName\s*=\s*(?:"([^"]+)"|'([^']+)')/i)
+        fileName = decodeXmlBasicEntities((fileMatch?.[1] ?? fileMatch?.[2] ?? '').trim())
+      }
+    }
+  }
+
   if (!uuid && !resId)
     return null
-  return { uuid, resId }
+  return { uuid, resId, ...(fileName ? { fileName } : {}) }
+}
+
+function isNestedForwardSegment(segment: Record<string, any>, payload: Record<string, any>): boolean {
+  const type = typeof segment.type === 'string' ? segment.type : ''
+  if (type === 'forward')
+    return true
+  if (type === 'xml') {
+    const rawXml = typeof payload.data === 'string' ? payload.data : ''
+    return Boolean(rawXml && /\baction\s*=\s*(?:"viewMultiMsg"|'viewMultiMsg')/i.test(rawXml))
+  }
+  if (type === 'json' || type === 'markdown') {
+    const parsed = parseJsonPayload(payload.data)
+    return isForwardJsonCard(parsed)
+  }
+  return false
 }
 
 /** `payload.data` 可能是 JSON 字符串，也可能已经是对象 */
@@ -327,14 +386,44 @@ export function normalizeForwardNodes(nodes: unknown, options: NormalizeForwardO
           texts.push(`[文件${payload.name ? `: ${payload.name}` : ''}]`)
           break
         case 'forward': {
-          // 内层合并转发：能拿到 uuid（落库过）就给可点链接，拿不到才退回死文本
+          // 内层合并转发：能拿到 uuid（落库过）就给可点链接；若有内联展开的 content/nodes，直接展开渲染；拿不到才退回死文本
           const nested = extractNestedForward(segment, payload)
           const uuid = nested?.uuid || (nested?.resId ? options.resolveForwardUuid?.(nested.resId) ?? '' : '')
+          const inlineNodes = Array.isArray(payload.content)
+            ? payload.content
+            : Array.isArray(payload.nodes)
+              ? payload.nodes
+              : Array.isArray(segment.content)
+                ? segment.content
+                : Array.isArray(segment.nodes)
+                  ? segment.nodes
+                  : null
+
           if (uuid) {
             texts.push(NESTED_FORWARD_LABEL)
             links.push(nestedForwardLink(uuid))
           }
-          else {
+
+          if (inlineNodes && inlineNodes.length > 0) {
+            const expanded = normalizeForwardNodes(inlineNodes, options)
+            if (expanded.length > 0) {
+              const lines = expanded
+                .map(item => [item.senderName ? `${item.senderName}:` : '', item.text].filter(Boolean).join(' '))
+                .filter(Boolean)
+              if (lines.length > 0) {
+                const prefix = texts.length > 0 && !texts[texts.length - 1]?.endsWith('\n') ? '\n' : ''
+                texts.push(`${prefix}${lines.join('\n')}`)
+              }
+              for (const item of expanded) {
+                images.push(...item.images)
+                if (item.links?.length)
+                  links.push(...item.links)
+              }
+              break
+            }
+          }
+
+          if (!uuid) {
             texts.push('[转发消息]')
           }
           break
@@ -342,8 +431,18 @@ export function normalizeForwardNodes(nodes: unknown, options: NormalizeForwardO
         case 'json':
         case 'markdown': {
           const parsed = parseJsonPayload(payload.data)
-          const isForwardCard = isRecord(parsed) && String(parsed.type ?? '').toLowerCase() === 'forward'
-          const nested = isForwardCard ? extractNestedForward(segment, payload) : null
+          const nested = isForwardJsonCard(parsed) ? extractNestedForward(segment, payload) : null
+          const uuid = nested?.uuid || (nested?.resId ? options.resolveForwardUuid?.(nested.resId) ?? '' : '')
+          if (uuid) {
+            texts.push(NESTED_FORWARD_LABEL)
+            links.push(nestedForwardLink(uuid))
+            break
+          }
+          texts.push('[卡片消息]')
+          break
+        }
+        case 'xml': {
+          const nested = extractNestedForward(segment, payload)
           const uuid = nested?.uuid || (nested?.resId ? options.resolveForwardUuid?.(nested.resId) ?? '' : '')
           if (uuid) {
             texts.push(NESTED_FORWARD_LABEL)
@@ -419,8 +518,8 @@ export async function resolveForwardInstanceId(entry: any): Promise<number | nul
  * 命不中（比如内层是订阅前的老转发）就返回空的解析器，页面退化成 `[转发消息]` 死文本。
  * 查询失败只 warn 不抛：翻不出 uuid 不该让整页 500。
  */
-async function resolveNestedForwardUuids(nodes: unknown): Promise<NormalizeForwardOptions> {
-  const resIds = new Set<string>()
+async function resolveNestedForwardUuids(nodes: unknown, fromPairId?: number): Promise<NormalizeForwardOptions> {
+  const resIds = new Map<string, string>()
   for (const node of Array.isArray(nodes) ? nodes : []) {
     if (!isRecord(node))
       continue
@@ -433,19 +532,29 @@ async function resolveNestedForwardUuids(nodes: unknown): Promise<NormalizeForwa
       if (!isRecord(segment))
         continue
       const payload: Record<string, any> = isRecord(segment.data) ? segment.data : segment
+      if (!isNestedForwardSegment(segment, payload))
+        continue
       const nested = extractNestedForward(segment, payload)
-      if (nested?.resId)
-        resIds.add(nested.resId)
+      if (nested?.resId && !resIds.has(nested.resId))
+        resIds.set(nested.resId, nested.fileName || '')
     }
   }
 
   const index = new Map<string, string>()
-  for (const resId of [...resIds].slice(0, MAX_NESTED_FORWARD_LOOKUPS)) {
+  for (const [resId, fileName] of [...resIds.entries()].slice(0, MAX_NESTED_FORWARD_LOOKUPS)) {
     try {
       const row = await db.query.forwardMultiple.findFirst({
         where: eq(schema.forwardMultiple.resId, resId),
       })
-      const uuid = String((row as any)?.id ?? '').trim()
+      let uuid = String((row as any)?.id ?? '').trim()
+      if (!uuid && fromPairId !== undefined && Number.isFinite(fromPairId) && typeof (db as any).insert === 'function') {
+        const inserted = await (db as any).insert(schema.forwardMultiple).values({
+          resId,
+          fileName: fileName || '',
+          fromPairId,
+        }).returning()
+        uuid = String(inserted?.[0]?.id ?? '').trim()
+      }
       if (uuid)
         index.set(resId, uuid)
     }
@@ -479,7 +588,13 @@ async function loadForwardMessages(
       entry.fileName || undefined,
       { timeoutMs: FETCH_TIMEOUT_MS },
     )
-    const messages = normalizeForwardNodes(nodes, await resolveNestedForwardUuids(nodes))
+    const rawPairId = (entry as any)?.fromPairId ?? (entry as any)?.fromPair?.id
+    const fromPairId = rawPairId !== undefined && rawPairId !== null && rawPairId !== '' ? Number(rawPairId) : undefined
+    const nestedOptions = await resolveNestedForwardUuids(
+      nodes,
+      Number.isFinite(fromPairId) ? fromPairId : undefined,
+    )
+    const messages = normalizeForwardNodes(nodes, nestedOptions)
     if (messages.length > 0) {
       forwardViewCache.set(entry.id, messages)
       return { messages }

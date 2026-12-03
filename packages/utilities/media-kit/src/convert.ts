@@ -56,7 +56,16 @@ async function cachedConvert(key: string, convert: (outputPath: string) => Promi
     const produced = await outputWriteFlight.run<string | undefined>(convertedPath, async () => {
         // 拿到「执行权」后再确认一次：上一路可能刚好在这一刻写完
         if (!await runtimeFileIO.exists(convertedPath)) {
-            await convert(convertedPath)
+            const stagingPath = `${convertedPath}.part-${process.pid}-${Math.random().toString(36).slice(2)}`
+            try {
+                await convert(stagingPath)
+                await runtimeFileIO.rename(stagingPath, convertedPath)
+            }
+            catch (err) {
+                await runtimeFileIO.remove(stagingPath, { force: true }).catch(() => {})
+                await runtimeFileIO.remove(convertedPath, { force: true }).catch(() => {})
+                throw err
+            }
         }
         return convertedPath
     })
@@ -241,7 +250,13 @@ const convert = {
                         logger.error(`[tgs2gif] Output GIF file not found: ${convertedPath}`)
                         throw new Error('TGS to GIF conversion produced no output file')
                     }
-
+                }
+                catch (e) {
+                    logger.error(e, `[tgs2gif] Conversion failed for key: ${key}`)
+                    logger.error(`[tgs2gif] Error details: ${e instanceof Error ? e.stack : String(e)}`)
+                    throw e
+                }
+                finally {
                     // Cleanup temp files
                     try {
                         await runtimeFileIO.unlink(tempTgsPath)
@@ -250,11 +265,6 @@ const convert = {
                     catch (cleanupErr) {
                         logger.warn(cleanupErr, '[tgs2gif] Failed to cleanup temp TGS file')
                     }
-                }
-                catch (e) {
-                    logger.error(e, `[tgs2gif] Conversion failed for key: ${key}`)
-                    logger.error(`[tgs2gif] Error details: ${e instanceof Error ? e.stack : String(e)}`)
-                    throw e
                 }
             }
             else if (typeof src === 'string' && /\.tgs$/i.test(src)) {

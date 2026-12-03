@@ -77,18 +77,22 @@ describe('mediaSegmentConverter', () => {
       })
     })
 
-    it('should extract real url from rawMessage', () => {
-      const data = { url: 'http://thumb.com', file: 'thumb' }
-      const raw = '[CQ:video,url=http://real.com/video.mp4]'
+    it('preserves segment url and file instead of matching rawMessage globally', () => {
+      const data = { url: 'http://video.com/1.mp4', file: 'code-123', qq_file_code: 'code-123' }
+      const raw = '[CQ:image,url=http://other-image.com/a.jpg][CQ:video,file=code-123]'
       const result = converter.convertVideo(data, raw)
-      expect(result.data.url).toBe('http://real.com/video.mp4')
+      expect(result.data.url).toBe('http://video.com/1.mp4')
+      expect(result.data.file).toBe('code-123')
+      expect(result.data.qq_file_code).toBe('code-123')
     })
 
-    it('should extract and decode url from rawMessage', () => {
-      const data = { url: 'thumb' }
-      const raw = '[CQ:video,url=http://real.com/video.mp4?a=1&amp;b=2]'
-      const result = converter.convertVideo(data, raw)
-      expect(result.data.url).toBe('http://real.com/video.mp4?a=1&b=2')
+    it('preserves qq_file_code and qq_local_path when video has no http url', () => {
+      const data = { file: 'video-code', qq_file_code: 'video-code', qq_local_path: '/app/.config/QQ/1.mp4' }
+      const result = converter.convertVideo(data, '[CQ:image,url=http://wrong.com/a.jpg][CQ:video,file=video-code]')
+      expect(result.data.url).toBe('video-code')
+      expect(result.data.file).toBe('video-code')
+      expect(result.data.qq_file_code).toBe('video-code')
+      expect(result.data.qq_local_path).toBe('/app/.config/QQ/1.mp4')
     })
 
     it('should handle video url fallback priority', () => {
@@ -211,11 +215,13 @@ describe('mediaSegmentConverter', () => {
   })
 
   describe('convertFile', () => {
-    it('should extract raw url if present', () => {
-      const data = { file: 'local' }
-      const raw = '[CQ:file,url=http://real.com/file.zip]'
+    it('preserves file code and does not hijack url from rawMessage', () => {
+      const data = { file: 'local-code', qq_file_code: 'local-code' }
+      const raw = '[CQ:image,url=http://wrong.com/a.jpg][CQ:file,file=local-code]'
       const result = converter.convertFile(data, raw)
-      expect(result.data.url).toBe('http://real.com/file.zip')
+      expect(result.data.url).toBe('local-code')
+      expect(result.data.file).toBe('local-code')
+      expect(result.data.qq_file_code).toBe('local-code')
     })
 
     it('should handle regex match failure in rawMessage for file', () => {
@@ -226,11 +232,12 @@ describe('mediaSegmentConverter', () => {
       expect(result.data.url).toBe('default')
     })
 
-    it('should decode entities in raw url', () => {
-      const data = { file: 'local' }
-      const raw = '[CQ:file,url=http://real.com/file.zip?a=1&amp;b=2]'
+    it('prefers http url on file segment data over rawMessage', () => {
+      const data = { url: 'http://real.com/file.zip?a=1&b=2', file: 'local-code' }
+      const raw = '[CQ:image,url=http://other.com/x.jpg][CQ:file,file=local-code]'
       const result = converter.convertFile(data, raw)
       expect(result.data.url).toBe('http://real.com/file.zip?a=1&b=2')
+      expect(result.data.file).toBe('local-code')
     })
 
     it('should fallback to data.url if no rawUrl', () => {

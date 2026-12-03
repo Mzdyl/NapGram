@@ -20,6 +20,7 @@ const fileIOMocks = {
   readdir: mock(),
   remove: mock().mockResolvedValue(undefined),
   unlink: mock().mockResolvedValue(undefined),
+  rename: mock().mockResolvedValue(undefined),
 }
 
 const envMock = (() => ({
@@ -138,13 +139,17 @@ describe('convert', () => {
     mock.restore()
     fileIOMocks.exists.mockReturnValue(false)
     fileIOMocks.readBytes.mockResolvedValue(bytes('cached'))
+    fileIOMocks.rename.mockResolvedValue(undefined)
+    fileIOMocks.remove.mockResolvedValue(undefined)
+    fileIOMocks.unlink.mockResolvedValue(undefined)
   })
 
   it('caches conversion when missing', async () => {
     const handler = mock().mockResolvedValue(undefined)
     const result = await convert.cached('item', handler)
 
-    expect(handler).toHaveBeenCalledWith('/cache/item')
+    expect(handler).toHaveBeenCalledWith(expect.stringMatching(/^\/cache\/item\.part-/))
+    expect(fileIOMocks.rename).toHaveBeenCalledWith(expect.stringMatching(/^\/cache\/item\.part-/), '/cache/item')
     expect(result).toBe('/cache/item')
   })
 
@@ -161,7 +166,8 @@ describe('convert', () => {
   it('writes cached buffer to disk', async () => {
     await convert.cachedBuffer('buffer', async () => bytes('data'))
 
-    expect(fileIOMocks.write).toHaveBeenCalledWith('/cache/buffer', expect.any(Uint8Array))
+    expect(fileIOMocks.write).toHaveBeenCalledWith(expect.stringMatching(/^\/cache\/buffer\.part-/), expect.any(Uint8Array))
+    expect(fileIOMocks.rename).toHaveBeenCalledWith(expect.stringMatching(/^\/cache\/buffer\.part-/), '/cache/buffer')
   })
 
   it('converts webp to png with the native image transformer', async () => {
@@ -180,7 +186,7 @@ describe('convert', () => {
 
     expect(result).toBe('/cache/video.gif')
     expect(fileIOMocks.write).toHaveBeenCalledWith('/tmp/video', expect.any(Uint8Array))
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video', '/cache/video.gif', 'gif', 'libvpx-vp9', GIF_MAX_FILTER)
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video', expect.stringMatching(/^\/cache\/video\.gif\.part-/), 'gif', 'libvpx-vp9', GIF_MAX_FILTER)
     expect(cleanup).toHaveBeenCalled()
   })
 
@@ -191,7 +197,7 @@ describe('convert', () => {
     const result = await convert.video2gif('video-default', async () => bytes('webm'), false)
 
     expect(result).toBe('/cache/video-default.gif')
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video-default', '/cache/video-default.gif', 'gif', undefined, GIF_MAX_FILTER)
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/video-default', expect.stringMatching(/^\/cache\/video-default\.gif\.part-/), 'gif', undefined, GIF_MAX_FILTER)
     expect(cleanup).toHaveBeenCalled()
   })
 
@@ -207,8 +213,8 @@ describe('convert', () => {
 
     expect(result).toBe('/cache/video-budget.gif')
     expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledTimes(2)
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenNthCalledWith(1, '/tmp/video-budget', '/cache/video-budget.gif', 'gif', undefined, GIF_MAX_FILTER)
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenNthCalledWith(2, '/tmp/video-budget', '/cache/video-budget.gif', 'gif', undefined, 'fps=10,scale=min(240\\,iw):-2:flags=lanczos')
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenNthCalledWith(1, '/tmp/video-budget', expect.stringMatching(/^\/cache\/video-budget\.gif\.part-/), 'gif', undefined, GIF_MAX_FILTER)
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenNthCalledWith(2, '/tmp/video-budget', expect.stringMatching(/^\/cache\/video-budget\.gif\.part-/), 'gif', undefined, 'fps=10,scale=min(240\\,iw):-2:flags=lanczos')
 
     fileIOMocks.stat.mockResolvedValue({ size: 10 } as any)
   })
@@ -254,7 +260,7 @@ describe('convert', () => {
     const result = await convert.tgs2gif('sticker', async () => '/tmp/file.tgs')
 
     expect(result).toBe('/cache/sticker.gif')
-    expect(tgsMocks.tgsToGif).toHaveBeenCalledWith('/tmp/file.tgs', '/cache/sticker.gif')
+    expect(tgsMocks.tgsToGif).toHaveBeenCalledWith('/tmp/file.tgs', expect.stringMatching(/^\/cache\/sticker\.gif\.part-/))
   })
 
   it('chooses webm conversion for gif input', async () => {
@@ -292,13 +298,16 @@ describe('convert', () => {
     expect(result).toBe('/cache/emoji@50.png')
   })
 
-  it('tgs2gif handles conversion failure', async () => {
+  it('tgs2gif handles conversion failure and still cleans up temp TGS file', async () => {
     tgsMocks.tgsToGif.mockRejectedValueOnce(new Error('Conversion failed'))
     // Spy on logger
     const loggerSpy = loggerMocks.error
 
     await expect(convert.tgs2gif('fail', async () => bytes('tgs'))).rejects.toThrow('Conversion failed')
     expect(loggerSpy).toHaveBeenCalled()
+    expect(fileIOMocks.unlink).toHaveBeenCalledWith(expect.stringContaining('/data/temp/sticker-'))
+    expect(fileIOMocks.remove).toHaveBeenCalledWith(expect.stringMatching(/^\/cache\/fail\.gif\.part-/), { force: true })
+    expect(fileIOMocks.remove).toHaveBeenCalledWith('/cache/fail.gif', { force: true })
   })
 
   it('tgs2gif logs non-error failures', async () => {
@@ -365,7 +374,7 @@ describe('convert', () => {
     const res = await convert.customEmoji('e2', async () => bytes('tgs'), true)
 
     expect(res).toBe('/cache/e2@50.gif')
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/cache/e2.gif', '/cache/e2@50.gif', 'gif', undefined, 'scale=50:-1')
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/cache/e2.gif', expect.stringMatching(/^\/cache\/e2@50\.gif\.part-/), 'gif', undefined, 'scale=50:-1')
   })
 
   it('normalizes webp input to PNG for Telegram photo compatibility', async () => {
@@ -380,7 +389,7 @@ describe('convert', () => {
     // ffmpeg call
     const res = await convert.webm('wb1', '/tmp/in.webm')
     expect(res).toBe('/cache/wb1.webm')
-    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/in.webm', '/cache/wb1.webm', 'webm')
+    expect(ffmpegMocks.convertWithFfmpeg).toHaveBeenCalledWith('/tmp/in.webm', expect.stringMatching(/^\/cache\/wb1\.webm\.part-/), 'webm')
   })
 
   it('customEmoji returns existing normal size', async () => {
@@ -436,6 +445,7 @@ describe('cachedConvert 与 main 的 MediaCache 共用一张 in-flight 表', () 
     fileIOMocks.unlink.mockResolvedValue(undefined)
     fileIOMocks.remove.mockResolvedValue(undefined)
     fileIOMocks.readBytes.mockResolvedValue(bytes('cached'))
+    fileIOMocks.rename.mockResolvedValue(undefined)
     ffmpegMocks.convertWithFfmpeg.mockResolvedValue(undefined)
     tempMocks.file.mockResolvedValue({ path: '/tmp/convert-flight', cleanup: mock().mockResolvedValue(undefined) })
     outputWriteFlight.clear()

@@ -106,6 +106,24 @@ describe('loadRichHeaderView 缓存', () => {
     expect(view.displayName).toBe('QQ用户')
     expect(view.profileSource).toBe('none')
   })
+
+  it('displayName 优先级：card > remark > friendInfo.name > memberInfo.nickname > strangerInfo.nickname', async () => {
+    const client = createClient({
+      getGroupMemberInfo: mock(async () => null),
+      getFriendInfo: mock(async () => ({ id: '1', name: '好友名', remark: '好友备注' })),
+      getUserInfo: mock(async () => ({ nickname: '陌生人昵称', remark: '陌生人备注' })),
+    })
+    const privateView = await loadRichHeaderView(client, { chatType: 'private', roomId: '1', userId: '1' })
+    expect(privateView.displayName).toBe('好友备注')
+
+    clearRichHeaderCaches()
+    const groupClient = createClient({
+      getGroupMemberInfo: mock(async () => ({ nickname: '群昵称', card: '', role: 'member' })),
+      getUserInfo: mock(async () => ({ nickname: '陌生人昵称', remark: '陌生人备注' })),
+    })
+    const groupView = await loadRichHeaderView(groupClient, { chatType: 'group', roomId: '2', userId: '2' })
+    expect(groupView.displayName).toBe('陌生人备注')
+  })
 })
 
 /**

@@ -42,6 +42,9 @@ const silentLogger = {
 
 const findFirstMock = mock(async () => state.entry)
 const pairFindFirstMock = mock(async () => state.pair)
+const insertReturningMock = mock(async () => [{ id: 'uuid-inserted' }])
+const insertValuesMock = mock((_vals: any) => ({ returning: insertReturningMock }))
+const insertMock = mock((_table: any) => ({ values: insertValuesMock }))
 
 mock.module('../runtime-context.js', () => ({
   createMessageBridgeContext: () => ({ getInstance: getInstanceMock }),
@@ -65,6 +68,7 @@ mock.module('../web-deps.js', () => {
         forwardMultiple: { findFirst: findFirstMock },
         forwardPair: { findFirst: pairFindFirstMock },
       },
+      insert: insertMock,
     },
     eq: (left: any, right: any) => ({ left, right }),
     schema: {
@@ -97,6 +101,10 @@ beforeEach(() => {
   getInstanceMock.mockClear()
   findFirstMock.mockClear()
   pairFindFirstMock.mockClear()
+  insertMock.mockClear()
+  insertValuesMock.mockClear()
+  insertReturningMock.mockClear()
+  insertReturningMock.mockImplementation(async () => [{ id: 'uuid-inserted' }])
 })
 
 describe('normalizeForwardNodes', () => {
@@ -178,6 +186,52 @@ describe('normalizeForwardNodes', () => {
     expect(messages[0].text).toBe('[卡片消息]')
     expect(messages[0].links).toBeUndefined()
   })
+
+  it('识别 com.tencent.multimsg meta.detail.resid、XML m_resid 与内联展开 content', () => {
+    const jsonCard = normalizeForwardNodes([{
+      user_id: 10001,
+      nickname: '张三',
+      time: 1_700_000_000,
+      message: [{
+        type: 'json',
+        data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail: { resid: 'res-multi' } } }),
+      }],
+    }], {
+      resolveForwardUuid: resId => (resId === 'res-multi' ? 'uuid-multi' : undefined),
+    })
+    expect(jsonCard[0].links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-multi' }])
+
+    const xmlCard = normalizeForwardNodes([{
+      user_id: 10001,
+      nickname: '张三',
+      time: 1_700_000_000,
+      message: [{
+        type: 'xml',
+        data: { data: '<msg action="viewMultiMsg" m_resid="res-xml" m_fileName="f.xml"></msg>' },
+      }],
+    }], {
+      resolveForwardUuid: resId => (resId === 'res-xml' ? 'uuid-xml' : undefined),
+    })
+    expect(xmlCard[0].links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-xml' }])
+
+    const expanded = normalizeForwardNodes([{
+      user_id: 10001,
+      nickname: '张三',
+      time: 1_700_000_000,
+      message: [{
+        type: 'forward',
+        data: {
+          content: [{
+            user_id: 10002,
+            nickname: '李四',
+            time: 1_700_000_010,
+            message: [{ type: 'text', text: '内联消息' }],
+          }],
+        },
+      }],
+    }])
+    expect(expanded[0].text).toBe('李四: 内联消息')
+  })
 })
 
 describe('GET /api/forward/:uuid', () => {
@@ -258,6 +312,40 @@ describe('GET /api/forward/:uuid', () => {
     const message = response.json().data.messages[0]
     expect(message.text).toBe('[嵌套转发消息]')
     expect(message.links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-inner' }])
+    ;(findFirstMock as any).mockImplementation(async () => state.entry)
+  })
+
+  it('内层转发缺失且存在 fromPairId 时自动插入 ForwardMultiple 记录并生成链接', async () => {
+    state.entry = { id: 'uuid-insert-outer', resId: 'res-outer-2', fromPairId: 55, fromPair: { instanceId: 7 } }
+    const getForwardMsg = mock(async () => [
+      {
+        user_id: 10001,
+        nickname: '张三',
+        time: 1_700_000_000,
+        seq: 1,
+        message: [{
+          type: 'json',
+          data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail: { resid: 'res-new-inner', fileName: 'inner.json' } } }),
+        }],
+      },
+    ])
+    state.instance = { qqClient: { getForwardMsg } }
+    ;(findFirstMock as any).mockImplementation(async (args: any) =>
+      args?.where?.right === 'res-new-inner' ? null : state.entry,
+    )
+
+    const app = await createApp()
+    const response = await app.inject({ method: 'GET', url: '/api/forward/uuid-insert-outer' })
+    await app.close()
+
+    const message = response.json().data.messages[0]
+    expect(insertMock).toHaveBeenCalledTimes(1)
+    expect(insertValuesMock).toHaveBeenCalledWith({
+      resId: 'res-new-inner',
+      fileName: 'inner.json',
+      fromPairId: 55,
+    })
+    expect(message.links).toEqual([{ label: '[嵌套转发消息]', url: '/chatRecord?uuid=uuid-inserted' }])
     ;(findFirstMock as any).mockImplementation(async () => state.entry)
   })
 

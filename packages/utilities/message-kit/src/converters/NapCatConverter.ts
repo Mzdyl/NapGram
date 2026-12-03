@@ -37,6 +37,39 @@ const CQ_TAG = /\[CQ:([\w.-]+)((?:,[^\]]*)?)\]/g
  * 光写 `[红包]` 会让用户以为桥接把金额吞了，实际是 QQ 端元素没被解析。
  */
 const DROPPED_ELEMENT_TEXT = '[红包] 恭喜发财（NapCat 未解析的钱包元素，金额不可见）'
+const CALL_RECORD_FALLBACK_TEXT = '[通话记录]'
+const FACE_BUBBLE_FALLBACK_TEXT = '[表情]'
+const SHARE_LOCATION_FALLBACK_TEXT = '[位置共享]'
+const UNSUPPORTED_ELEMENT_TEXT = '[消息] 暂不支持展示此消息类型'
+
+function isGrayTipRaw(raw: any): boolean {
+  if (!raw || typeof raw !== 'object')
+    return false
+  if (raw.msgType === 5)
+    return true
+  const elements = Array.isArray(raw.elements) ? raw.elements : []
+  return elements.length > 0 && elements.every((e: any) => e?.elementType === 8 || e?.grayTipElement != null)
+}
+
+function resolveEmptySegmentFallbackText(raw: any): string {
+  const elements = Array.isArray(raw?.elements) ? raw.elements : []
+  if (elements.length > 0) {
+    if (raw?.msgType === 10 || elements.some((e: any) => e?.elementType === 9 || e?.walletElement != null))
+      return DROPPED_ELEMENT_TEXT
+    if (elements.some((e: any) => e?.elementType === 21 || e?.avRecordElement != null))
+      return CALL_RECORD_FALLBACK_TEXT
+    if (elements.some((e: any) => e?.elementType === 27 || e?.faceBubbleElement != null))
+      return FACE_BUBBLE_FALLBACK_TEXT
+    if (elements.some((e: any) => e?.elementType === 28 || e?.shareLocationElement != null))
+      return SHARE_LOCATION_FALLBACK_TEXT
+    return UNSUPPORTED_ELEMENT_TEXT
+  }
+  if (raw?.msgType === 10)
+    return DROPPED_ELEMENT_TEXT
+  if (raw?.msgType !== undefined && raw?.msgType !== null)
+    return UNSUPPORTED_ELEMENT_TEXT
+  return DROPPED_ELEMENT_TEXT
+}
 
 /** CQ 段类型 → 可读标签。**只用于渲染占位**，不会造出真实媒体段。 */
 const CQ_TYPE_LABELS: Record<string, string> = {
@@ -236,12 +269,26 @@ export class NapCatConverter extends BaseConverter {
     // 用户连「有个红包」都不知道。这里给一句可读、可检索的文案。
     // 只认**显式空数组**：`undefined` / 空白 CQ 字符串属于畸形输入，交给上游的
     // 转发层兜底（`ForwardFeature` 的 `ensureNonEmptyContent`），不在这里瞎猜。
+    const rawSource = (napCatMsg?.raw && typeof napCatMsg.raw === 'object')
+      ? { ...napCatMsg, ...napCatMsg.raw }
+      : napCatMsg
+    const isGrayTip = isGrayTipRaw(rawSource)
+
     if (content.length === 0 && Array.isArray(napCatMsg.message) && napCatMsg.message.length === 0) {
-      this.logger.warn(
-        { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type },
-        'NapCat message arrived with an empty segment array (element dropped, e.g. ElementType.WALLET); using red-packet fallback text',
-      )
-      content.push(this.textSegment(DROPPED_ELEMENT_TEXT))
+      if (isGrayTip) {
+        this.logger.debug(
+          { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type },
+          'NapCat gray-tip message arrived with empty segments; skipping fallback text',
+        )
+      }
+      else {
+        const fallbackText = resolveEmptySegmentFallbackText(rawSource)
+        this.logger.warn(
+          { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type, fallbackText },
+          'NapCat message arrived with an empty segment array (element dropped); using fallback text',
+        )
+        content.push(this.textSegment(fallbackText))
+      }
     }
 
     // 接龙：整条消息换成 `[接龙] 主题 / 1. 张三 … / 共 N 人`。
@@ -277,6 +324,7 @@ export class NapCatConverter extends BaseConverter {
         raw: napCatMsg,
         messageType: napCatMsg.message_type,
         subType: napCatMsg.sub_type,
+        ...(isGrayTip ? { isGrayTip: true } : {}),
       },
     }
   }
@@ -382,22 +430,8 @@ export class NapCatConverter extends BaseConverter {
         return this.textConverter.convertMarkdown(data, segment)
 
         // Media types
-      case 'image': {
-        // NapCat often reports a path inside *its own* container
-        // (e.g. /app/.config/QQ/.../nt_data/Pic/...), which a separate bridge
-        // container cannot read. The same CQ payload still carries a public
-        // URL, so prefer it whenever the file value is a local path.
-        const imageData: any = { ...data }
-        if (typeof imageData.file === 'string' && imageData.file.startsWith('/') && typeof rawMessage === 'string') {
-          const matched = rawMessage.match(/url=([^,\]]+)/)
-          if (matched && /^https?:\/\//.test(matched[1])) {
-            const realUrl = matched[1].replace(/&amp;/g, '&')
-            imageData.url = realUrl
-            imageData.file = realUrl
-          }
-        }
-        return this.mediaConverter.convertImage(imageData)
-      }
+      case 'image':
+        return this.mediaConverter.convertImage(data)
 
       case 'video':
         return this.mediaConverter.convertVideo(data, rawMessage)
@@ -450,17 +484,7 @@ export class NapCatConverter extends BaseConverter {
         return this.textSegment(this.buildMiniappText(data))
 
       case 'forward':
-        // 合并转发：QQ 只发一个 ResID，这里保持同步、不碰网络。
-        // 正文由转发的处理路径现取 —— TelegramSender.ensureForwardMessages() 拿到
-        // `data.id` 后调 `get_forward_msg`，把结果填回 `data.messages`（UnifiedMessage[]）；
-        // 拉不到时保持空数组，渲染层降级成 `[转发消息]`。
-        return {
-          type: 'forward',
-          data: {
-            id: data.id, // ResID for get_forward_msg
-            messages: [], // 待 TelegramSender.ensureForwardMessages() 填充
-          },
-        }
+        return this.convertForward(data)
 
       default: {
         // 剩下的段类型（contact / music / node / 新版本新增的…）以前在这里 return null，
@@ -492,9 +516,42 @@ export class NapCatConverter extends BaseConverter {
     return { type: 'text', data: { text } }
   }
 
-  /** xml 卡片（红包 / 转账 / 群公告 / 老式分享卡）→ 一行可读占位。 */
+  /** 合并转发段：保留内联展开的 `content`（或 `nodes`）以便下游直接渲染或继续解包。 */
+  private convertForward(data: any): MessageContent {
+    const inlineContent = data?.content !== undefined
+      ? data.content
+      : data?.nodes !== undefined
+        ? data.nodes
+        : undefined
+    return {
+      type: 'forward',
+      data: {
+        id: data?.id, // ResID for get_forward_msg
+        messages: [], // 待 TelegramSender.ensureForwardMessages() 填充
+        ...(inlineContent !== undefined ? { content: inlineContent } : {}),
+      },
+    }
+  }
+
+  /** xml 卡片（合并转发 / MD5 图片 / 红包 / 转账 / 群公告 / 老式分享卡）。 */
   private convertXmlCard(data: any): MessageContent {
-    return this.textSegment(this.buildCardText(this.cardPayload(data), data))
+    const payload = this.cardPayload(data)
+    if (/\baction\s*=\s*(?:"viewMultiMsg"|'viewMultiMsg')/i.test(payload)) {
+      const mResidMatch = payload.match(/\bm_resid\s*=\s*(?:"([^"]+)"|'([^']+)')/i)
+      const resid = this.decodeXmlEntities((mResidMatch?.[1] ?? mResidMatch?.[2] ?? '').trim())
+      if (resid) {
+        return { type: 'forward', data: { id: resid, messages: [] } }
+      }
+    }
+
+    const md5Match = payload.match(/<image\b[^>]*\bmd5\s*=\s*(?:"([A-Fa-f\d]{32})"|'([A-Fa-f\d]{32})')/i)
+    const md5 = (md5Match?.[1] ?? md5Match?.[2] ?? '').trim()
+    if (md5) {
+      const url = `https://gchat.qpic.cn/gchatpic_new/0/0-0-${md5.toUpperCase()}/0`
+      return this.mediaConverter.convertImage({ url, file: url })
+    }
+
+    return this.textSegment(this.buildCardText(payload, data))
   }
 
   /**

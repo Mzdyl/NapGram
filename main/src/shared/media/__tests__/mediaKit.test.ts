@@ -32,7 +32,9 @@ mock.module('../../utils/napcatMedia.js', () => ({
 const {
   detectMediaType,
   downloadMediaBytes,
+  fetchMediaByCode,
   fetchMediaBytesLoose,
+  fetchNapCatFileById,
   fetchRemoteMediaBytes,
   publishMediaBytes,
   readLocalMediaWithFallback,
@@ -352,5 +354,57 @@ describe('resolveQqMedia（QQ → TG 唯一入口）', () => {
     await expect(resolveQqMedia({ data: {} }, 'image', { client, fileIO: fileIOMocks as any, logger }))
       .rejects
       .toThrow(/No image source available/)
+  })
+
+  it('HTTP 下载超 60MB 上限时拒绝并防 OOM', async () => {
+    const cancel = mock().mockResolvedValue(undefined)
+    ;(globalThis.fetch as any).mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers({ 'content-length': String(70 * 1024 * 1024) }),
+      body: { cancel },
+    })
+
+    await expect(downloadMediaBytes('https://x/huge.bin', { fileIO: fileIOMocks as any, logger }))
+      .rejects
+      .toThrow(/exceeds max size/)
+    expect(cancel).toHaveBeenCalled()
+  })
+
+  it('fetchNapCatFileById 支持解包 data、base64 与挂载路径', async () => {
+    const clientBase64 = {
+      getFile: mock().mockResolvedValue({ data: { base64: Buffer.from('abc').toString('base64') } }),
+    }
+    const r1 = await fetchNapCatFileById(clientBase64, 'f1', { fileIO: fileIOMocks as any, logger })
+    expect(Buffer.from(r1.buffer!).toString()).toBe('abc')
+
+    fileIOMocks.access.mockImplementation(async (p: string) => {
+      if (!p.startsWith('/app/napcat-data'))
+        throw new Error('ENOENT')
+    })
+    fileIOMocks.readBytes.mockResolvedValueOnce(new Uint8Array([9, 8]))
+    const clientMount = {
+      getFile: mock().mockResolvedValue({ data: { file: '/app/.config/QQ/nt_qq/nt_data/File/a.bin' } }),
+    }
+    const r2 = await fetchNapCatFileById(clientMount, 'f2', { fileIO: fileIOMocks as any, logger })
+    expect(r2.buffer).toEqual(new Uint8Array([9, 8]))
+    expect(r2.path).toBe('/app/napcat-data/File/a.bin')
+  })
+
+  it('fetchMediaByCode 在常规通道无可用源时回退 downloadFileStreamToFile', async () => {
+    fileIOMocks.access.mockImplementation(async (p: string) => {
+      if (p !== '/tmp/streamed.mp4')
+        throw new Error('ENOENT')
+    })
+    fileIOMocks.readBytes.mockResolvedValueOnce(new Uint8Array([1, 2, 3, 4]))
+    const client = {
+      callApiWithOptions: mock().mockResolvedValue({ file: '/app/.config/QQ/nt_qq/nt_data/Video/a.mp4' }),
+      downloadFileStreamToFile: mock().mockResolvedValue({ path: '/tmp/streamed.mp4' }),
+    }
+    const failures: string[] = []
+    const res = await fetchMediaByCode(client, 'video', 'a.mp4', failures, { fileIO: fileIOMocks as any, logger })
+    expect(res).toEqual(new Uint8Array([1, 2, 3, 4]))
+    expect(client.downloadFileStreamToFile).toHaveBeenCalledWith('a.mp4', { chunkSize: 64 * 1024 })
   })
 })

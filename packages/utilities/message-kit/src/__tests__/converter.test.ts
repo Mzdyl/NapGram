@@ -230,10 +230,11 @@ describe('messageConverter', () => {
     },
     {
       label: 'audio',
-      media: { type: 'audio', duration: 8 },
+      media: { type: 'audio', duration: 8, fileName: 'song.mp3', mimeType: 'audio/mpeg' },
       assert: (item: any, media: any) => {
-        expect(item.type).toBe('audio')
-        expect(item.data.duration).toBe(8)
+        expect(item.type).toBe('file')
+        expect(item.data.filename).toBe('song.mp3')
+        expect(item.data.mimeType).toBe('audio/mpeg')
         expect(item.data.file).toBe(media)
       },
     },
@@ -1152,6 +1153,40 @@ describe('messageConverter', () => {
     expect(result[0].data.title).toBe('Loc')
     expect(result[1].type).toBe('text')
     stringifySpy.mockRestore()
+  })
+
+  it('toNapCat at segment supports targetId, qq, and userId', async () => {
+    const converter = new MessageConverter()
+    const segments = await converter.toNapCat(buildUnified([
+      { type: 'at', data: { targetId: '101' } },
+      { type: 'at', data: { qq: '202' } },
+      { type: 'at', data: { userId: '303' } },
+    ]))
+
+    expect(segments).toEqual([
+      { type: 'at', data: { qq: '101' } },
+      { type: 'at', data: { qq: '202' } },
+      { type: 'at', data: { qq: '303' } },
+    ])
+  })
+
+  it('saveUint8ArrayToTemp falls back safely to base64:// on EROFS', async () => {
+    const converter = new MessageConverter()
+    fsMocks.existsSync.mockResolvedValue(false)
+    fsMocks.mkdir.mockRejectedValue(Object.assign(new Error('EROFS'), { code: 'EROFS' }))
+
+    const payload = bytes('hello')
+    const segments = await converter.toNapCat(buildUnified([
+      { type: 'image', data: { file: payload } },
+    ]))
+
+    expect(segments[0]).toEqual({
+      type: 'image',
+      data: {
+        file: `base64://${Buffer.from(payload).toString('base64')}`,
+        sub_type: 0,
+      },
+    })
   })
 })
 

@@ -7,9 +7,13 @@ const logger = getLogger('QQAvatar')
 export default async function (fastify: FastifyInstance) {
   const handler = async (request: any, reply: any) => {
     const { userId } = request.params
+    const trimmed = typeof userId === 'string' ? userId.trim() : String(userId ?? '').trim()
+    if (!/^[1-9]\d{4,14}$/.test(trimmed)) {
+      return ErrorResponses.badRequest(reply, 'Invalid QQ userId')
+    }
     try {
-      const url = `https://q1.qlogo.cn/g?b=qq&nk=${userId}&s=0`
-      const response = await fetch(url)
+      const url = `https://q1.qlogo.cn/g?b=qq&nk=${trimmed}&s=140`
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) })
 
       if (!response.ok) {
         throw new Error(`Fetch failed: ${response.status}`)
@@ -25,7 +29,7 @@ export default async function (fastify: FastifyInstance) {
       return new Uint8Array(arrayBuffer)
     }
     catch (e) {
-      logger.error(`Failed to fetch avatar for ${userId}:`, e)
+      logger.error(`Failed to fetch avatar for ${trimmed}:`, e)
       return ErrorResponses.notFound(reply, 'Avatar not found')
     }
   }

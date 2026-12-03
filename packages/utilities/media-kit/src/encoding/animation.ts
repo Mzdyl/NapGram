@@ -1,3 +1,4 @@
+import { Transformer } from '@napi-rs/image'
 import { runtimeFileIO } from '../bun-file-io.js'
 import { env, getLogger, temp } from '../shared-runtime.js'
 import { runFfmpegGated } from './ffmpeg-gate.js'
@@ -241,6 +242,19 @@ export async function toTelegramAnimationMp4(
   }
 }
 
+/** 判断是否动图 WebP（RIFF....WEBP 且含 ANIM/ANMF chunk）。 */
+function isAnimatedWebp(data: Uint8Array): boolean {
+  if (!startsWith(data, RIFF_HEADER) || !startsWith(data, WEBP_TAG, 8) || data.length < 16)
+    return false
+  const ANIM = [0x41, 0x4E, 0x49, 0x4D]
+  const ANMF = [0x41, 0x4E, 0x4D, 0x46]
+  for (let i = 12; i + 4 <= data.length; i++) {
+    if (startsWith(data, ANIM, i) || startsWith(data, ANMF, i))
+      return true
+  }
+  return false
+}
+
 /** 动图转不动（没 ffmpeg / 编码失败）时的静态兜底：取第一帧 PNG，仍然按 photo 发 */
 export async function toStaticPng(source: Uint8Array | string): Promise<Uint8Array> {
   const input = await temp.createTempFile({ postfix: '.gif' })
@@ -254,12 +268,22 @@ export async function toStaticPng(source: Uint8Array | string): Promise<Uint8Arr
       throw new Error('static: empty source')
 
     await runtimeFileIO.write(input.path, buffer)
-    await convertWithFfmpeg(input.path, output.path, 'png')
-
-    const png = new Uint8Array(await runtimeFileIO.readBytes(output.path))
-    if (png.length === 0)
-      throw new Error('static: ffmpeg produced an empty png')
-    return png
+    try {
+      await convertWithFfmpeg(input.path, output.path, 'png')
+      const png = new Uint8Array(await runtimeFileIO.readBytes(output.path))
+      if (png.length === 0)
+        throw new Error('static: ffmpeg produced an empty png')
+      return png
+    }
+    catch (ffmpegErr) {
+      if (!isAnimatedWebp(buffer))
+        throw ffmpegErr
+      logger.warn(ffmpegErr, '[animation] ffmpeg failed on animated WebP, extracting frame 0 with Transformer')
+      const png = new Uint8Array(await new Transformer(buffer).png())
+      if (png.length === 0)
+        throw new Error('static: Transformer produced an empty png')
+      return png
+    }
   }
   finally {
     await input.cleanup()

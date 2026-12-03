@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  CALL_RECORD_FALLBACK_TEXT,
   DROPPED_ELEMENT_TEXT,
   ensureNonEmptyContent,
+  FACE_BUBBLE_FALLBACK_TEXT,
   GENERIC_EMPTY_CONTENT_TEXT,
+  SHARE_LOCATION_FALLBACK_TEXT,
+  UNSUPPORTED_ELEMENT_TEXT,
 } from '../emptyContentFallback.js'
 
 /**
@@ -54,5 +58,34 @@ describe('ensureNonEmptyContent', () => {
     expect(ensureNonEmptyContent(msg)).toBe(DROPPED_ELEMENT_TEXT)
     expect(ensureNonEmptyContent(msg)).toBeNull()
     expect(msg.content).toHaveLength(1)
+  })
+
+  it('灰条消息（msgType=5 或 elementType=8）返回 null 且标记 metadata.isGrayTip，不伪造红包', () => {
+    const byMsgType: any = { id: '4', content: [], metadata: { raw: { msgType: 5 } } }
+    expect(ensureNonEmptyContent(byMsgType)).toBeNull()
+    expect(byMsgType.content).toEqual([])
+    expect(byMsgType.metadata.isGrayTip).toBe(true)
+
+    const byElem: any = {
+      id: '5',
+      content: [],
+      metadata: { raw: { elements: [{ elementType: 8, grayTipElement: {} }] } },
+    }
+    expect(ensureNonEmptyContent(byElem)).toBeNull()
+    expect(byElem.metadata.isGrayTip).toBe(true)
+  })
+
+  it('显式非钱包元素按元素类型映射，不再误报 [红包]', () => {
+    const callMsg: any = { id: '6', content: [], metadata: { raw: { elements: [{ elementType: 21 }] } } }
+    expect(ensureNonEmptyContent(callMsg)).toBe(CALL_RECORD_FALLBACK_TEXT)
+
+    const faceMsg: any = { id: '7', content: [], metadata: { raw: { elements: [{ elementType: 27 }] } } }
+    expect(ensureNonEmptyContent(faceMsg)).toBe(FACE_BUBBLE_FALLBACK_TEXT)
+
+    const locMsg: any = { id: '8', content: [], metadata: { raw: { elements: [{ elementType: 28 }] } } }
+    expect(ensureNonEmptyContent(locMsg)).toBe(SHARE_LOCATION_FALLBACK_TEXT)
+
+    const otherMsg: any = { id: '9', content: [], metadata: { raw: { msgType: 2, elements: [{ elementType: 99 }] } } }
+    expect(ensureNonEmptyContent(otherMsg)).toBe(UNSUPPORTED_ELEMENT_TEXT)
   })
 })

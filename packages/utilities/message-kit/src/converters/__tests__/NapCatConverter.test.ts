@@ -77,7 +77,7 @@ describe('napCatConverter', () => {
         { type: 'poke', data: { name: 'Bob' } },
         { type: 'markdown', data: { content: 'md' } },
         { type: 'image', data: { url: 'https://img.example.com', file: 'img', sub_type: '1' } },
-        { type: 'video', data: { url: 'thumb', file: 'thumb' } },
+        { type: 'video', data: { url: 'https://cdn.example.com/v.mp4&token=1', file: 'video_code.mp4', qq_file_code: 'video_code.mp4', qq_local_path: '/app/.config/QQ/v.mp4' } },
         { type: 'record', data: { url: 'https://audio.example.com', file: 'audio' } },
         { type: 'flash', data: { url: 'https://flash.example.com', file: 'flash' } },
         { type: 'file', data: { url: 'https://file.example.com', file: '/tmp/file', file_id: '/fid', file_size: '7' } },
@@ -118,6 +118,9 @@ describe('napCatConverter', () => {
 
     const video = result.content.find(item => item.type === 'video')
     expect(video?.data.url).toBe('https://cdn.example.com/v.mp4&token=1')
+    expect(video?.data.file).toBe('video_code.mp4')
+    expect(video?.data.qq_file_code).toBe('video_code.mp4')
+    expect(video?.data.qq_local_path).toBe('/app/.config/QQ/v.mp4')
 
     const forward = result.content.find(item => item.type === 'forward')
     expect(forward).toEqual({
@@ -360,8 +363,6 @@ describe('napCatConverter', () => {
   // **唯一**的一段：解析不出标题时若产出空文本，发送侧会当成空正文整条丢掉，
   // 用户那边就只剩一个没有任何内容的气泡。所以这里锁死「永远非空 + 可读」。
   describe('cash cards (红包 / 转账 / 小程序)', () => {
-    const fixture = loadFixture
-    const convertEvent = contentOfFixture
     const textOf = fixtureTextOf
 
     it('renders a typical group red packet xml as `[红包] …`', () => {
@@ -932,5 +933,122 @@ describe('群接龙 (chain message)', () => {
     const text = textOfMessage([{ type: 'text', data: { text: '明天接龙，我先报个名\n1. 我先' } }])
 
     expect(text).toBe('明天接龙，我先报个名\n1. 我先')
+  })
+})
+
+describe('NapCatConverter fixes (gray-tip, elements, forward, xml, media fileCode)', () => {
+  const baseMsg = (overrides: Record<string, any> = {}) => ({
+    message_id: 100,
+    message_type: 'group',
+    time: 10,
+    group_id: 200,
+    sender: { user_id: 300, nickname: 'U' },
+    message: [],
+    ...overrides,
+  })
+
+  it('skips red-packet fallback and marks metadata.isGrayTip for gray-tip messages', () => {
+    const converter = new NapCatConverter()
+    const byMsgType = converter.fromNapCat(baseMsg({ msgType: 5 }))
+    expect(byMsgType.content).toEqual([])
+    expect(byMsgType.metadata?.isGrayTip).toBe(true)
+
+    const byElements = converter.fromNapCat(baseMsg({
+      elements: [{ elementType: 8, grayTipElement: { subElementType: 1 } }],
+    }))
+    expect(byElements.content).toEqual([])
+    expect(byElements.metadata?.isGrayTip).toBe(true)
+  })
+
+  it('maps explicit non-wallet elementType and keeps wallet fallback for elementType 9 / msgType 10', () => {
+    const converter = new NapCatConverter()
+
+    const wallet = converter.fromNapCat(baseMsg({ msgType: 10, elements: [{ elementType: 9 }] }))
+    expect(wallet.content[0].data.text).toContain('[红包]')
+
+    const callRecord = converter.fromNapCat(baseMsg({ elements: [{ elementType: 21, avRecordElement: {} }] }))
+    expect(callRecord.content[0].data.text).toBe('[通话记录]')
+
+    const faceBubble = converter.fromNapCat(baseMsg({ elements: [{ elementType: 27, faceBubbleElement: {} }] }))
+    expect(faceBubble.content[0].data.text).toBe('[表情]')
+
+    const shareLoc = converter.fromNapCat(baseMsg({ elements: [{ elementType: 28, shareLocationElement: {} }] }))
+    expect(shareLoc.content[0].data.text).toBe('[位置共享]')
+
+    const other = converter.fromNapCat(baseMsg({ msgType: 2, elements: [{ elementType: 99 }] }))
+    expect(other.content[0].data.text).toBe('[消息] 暂不支持展示此消息类型')
+  })
+
+  it('preserves inline content/nodes in forward segments', () => {
+    const converter = new NapCatConverter()
+    const inlineNodes = [{ user_id: 1, nickname: 'A', message: [{ type: 'text', data: { text: 'hi' } }] }]
+    const res = converter.fromNapCat(baseMsg({
+      message: [{ type: 'forward', data: { id: 'r1', content: inlineNodes } }],
+    }))
+    expect(res.content[0]).toEqual({
+      type: 'forward',
+      data: { id: 'r1', messages: [], content: inlineNodes },
+    })
+
+    const resNodes = converter.fromNapCat(baseMsg({
+      message: [{ type: 'forward', data: { id: 'r2', nodes: inlineNodes } }],
+    }))
+    expect(resNodes.content[0]).toEqual({
+      type: 'forward',
+      data: { id: 'r2', messages: [], content: inlineNodes },
+    })
+  })
+
+  it('parses XML viewMultiMsg m_resid and <image md5="...">', () => {
+    const converter = new NapCatConverter()
+    const fwd = converter.fromNapCat(baseMsg({
+      message: [{
+        type: 'xml',
+        data: { data: '<msg serviceID="35" action="viewMultiMsg" m_resid="XML_RESID_1"></msg>' },
+      }],
+    }))
+    expect(fwd.content[0]).toEqual({ type: 'forward', data: { id: 'XML_RESID_1', messages: [] } })
+
+    const md5 = '0123456789abcdef0123456789abcdef'
+    const img = converter.fromNapCat(baseMsg({
+      message: [{
+        type: 'xml',
+        data: { data: `<msg><item><image md5="${md5}" /></item></msg>` },
+      }],
+    }))
+    expect(img.content[0].type).toBe('image')
+    expect(img.content[0].data.url).toBe(`https://gchat.qpic.cn/gchatpic_new/0/0-0-${md5.toUpperCase()}/0`)
+  })
+
+  it('does not leak raw_message url= across segments and preserves file/qq_file_code/qq_local_path', () => {
+    const converter = new NapCatConverter()
+    const res = converter.fromNapCat(baseMsg({
+      raw_message: '[CQ:text,text=url=https://wrong.example.com/a][CQ:image,file=/app/.config/QQ/pic.jpg]',
+      message: [
+        { type: 'image', data: { file: '/app/.config/QQ/pic.jpg' } },
+        { type: 'video', data: { url: 'https://cdn.example.com/v.mp4', file: 'code.mp4', qq_file_code: 'code.mp4', qq_local_path: '/local/v.mp4' } },
+        { type: 'record', data: { file: 'voice.amr', qq_file_code: 'voice.amr', qq_local_path: '/local/v.amr' } },
+        { type: 'file', data: { url: 'https://cdn.example.com/doc.pdf', file: 'doc_code', qq_file_code: 'doc_code', qq_local_path: '/local/doc.pdf' } },
+      ],
+    }))
+
+    expect(res.content[0].data.url).toBe('/app/.config/QQ/pic.jpg')
+    expect(res.content[1].data).toMatchObject({
+      url: 'https://cdn.example.com/v.mp4',
+      file: 'code.mp4',
+      qq_file_code: 'code.mp4',
+      qq_local_path: '/local/v.mp4',
+    })
+    expect(res.content[2].data).toMatchObject({
+      file: 'voice.amr',
+      qq_file_code: 'voice.amr',
+      qq_local_path: '/local/v.amr',
+    })
+    expect(res.content[3].data).toMatchObject({
+      url: 'https://cdn.example.com/doc.pdf',
+      file: 'doc_code',
+      qq_file_code: 'doc_code',
+      qq_local_path: '/local/doc.pdf',
+    })
   })
 })

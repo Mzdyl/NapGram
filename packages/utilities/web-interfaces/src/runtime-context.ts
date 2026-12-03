@@ -52,6 +52,21 @@ function buildPersonalModeDiagnostics(instance: any, runtimeInstance?: any) {
   }
 }
 
+function overlayLiveQqBot(qqBot: any, runtimeInstance?: any) {
+  if (!qqBot || typeof qqBot !== 'object')
+    return qqBot
+  const rawUin = runtimeInstance?.qqClient?.uin
+  const uinNum = Number(rawUin)
+  const liveUin = Number.isFinite(uinNum) && uinNum > 0 ? String(rawUin).trim() : null
+  const rawNick = runtimeInstance?.qqClient?.nickname
+  const liveNickname = typeof rawNick === 'string' && rawNick.trim().length > 0 ? rawNick.trim() : null
+  return {
+    ...qqBot,
+    uin: liveUin ?? (qqBot.uin !== undefined && qqBot.uin !== null ? String(qqBot.uin) : null),
+    ...(liveNickname ? { nickname: liveNickname } : {}),
+  }
+}
+
 function getBridge(host: FastifyInstance) {
   return getWebRuntimeBridge(host)
 }
@@ -65,9 +80,15 @@ export function createInstanceRuntimeContext(host: FastifyInstance) {
     listInstances: () => bridge.listInstances() as any[],
     describeInstance: (instance: any, extra: Record<string, any> = {}, runtimeInstance = getInstance(instance.id)) => {
       const personalMode = buildPersonalModeDiagnostics(instance, runtimeInstance)
-      return {
+      const merged = {
         ...toJsonSafe(instance),
         ...extra,
+      }
+      if (merged.qqBot) {
+        merged.qqBot = overlayLiveQqBot(merged.qqBot, runtimeInstance)
+      }
+      return {
+        ...merged,
         runtimeStatus: runtimeInstance?.status ?? 'stopped',
         hasQqClient: Boolean(runtimeInstance?.qqClient),
         hasTgBot: Boolean(runtimeInstance?.tgBot),

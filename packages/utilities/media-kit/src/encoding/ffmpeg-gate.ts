@@ -150,11 +150,15 @@ export async function withFfmpegSlot<T>(task: () => Promise<T> | T): Promise<T> 
   }
 }
 
+export const DEFAULT_FFMPEG_TIMEOUT_MS = 45_000
+
 export interface RunFfmpegGatedOptions {
   /** 测试注入用；生产一律走 detectRuntime() 的 Bun.spawn */
   runtime?: BunSpawnRuntime
   /** 测试注入用：完全替换 spawn 实现，避免受同进程其它测试文件的 module mock 影响 */
   spawn?: (args: string[]) => Promise<BunSpawnResult>
+  /** 子进程超时（毫秒），默认 45_000 */
+  timeout?: number
 }
 
 /** 所有 ffmpeg 调用的唯一入口：过闸门 + 统一日志 */
@@ -163,10 +167,11 @@ export async function runFfmpegGated(
   options: RunFfmpegGatedOptions = {},
 ): Promise<BunSpawnResult> {
   const argv = [...args]
+  const timeout = options.timeout ?? DEFAULT_FFMPEG_TIMEOUT_MS
   const spawn = options.spawn
     ?? ((argv: string[]) => (options.runtime
-      ? spawnFileWithBun('ffmpeg', argv, {}, options.runtime)
-      : spawnFileWithBun('ffmpeg', argv)))
+      ? spawnFileWithBun('ffmpeg', argv, { timeout }, options.runtime)
+      : spawnFileWithBun('ffmpeg', argv, { timeout })))
 
   return withFfmpegSlot(async () => {
     logger.debug(`[ffmpeg-gate] 启动 ffmpeg（active=${getState().active}/${getState().limit}）: ffmpeg ${argv.join(' ')}`)

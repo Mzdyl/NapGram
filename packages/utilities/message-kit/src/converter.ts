@@ -2,6 +2,7 @@ import type { Message } from '@mtcute/core'
 import type { MessageContent, MessageContentType, UnifiedMessage } from './types.js'
 export type { UnifiedMessage }
 
+import { tmpdir } from 'node:os'
 import { Transformer } from '@napi-rs/image'
 import { fileTypeFromBuffer } from 'file-type'
 import { runtimeFileIO } from '@napgram/runtime-kit'
@@ -376,10 +377,11 @@ export class MessageConverter {
       }
       else if (media.type === 'audio') {
         content.push({
-          type: 'audio',
+          type: 'file',
           data: {
             file: media,
-            duration: media.duration,
+            filename: media.fileName || 'audio.mp3',
+            mimeType: media.mimeType,
           },
         })
       }
@@ -587,7 +589,13 @@ export class MessageConverter {
     const sharedRoot = '/app/.config/QQ'
     const napcatTempDir = joinPath(sharedRoot, 'NapCat', 'temp')
     const sharedDir = joinPath(sharedRoot, 'temp_napgram_share')
-    const sharedRootExists = await runtimeFileIO.exists(sharedRoot)
+    let sharedRootExists = false
+    try {
+      sharedRootExists = await runtimeFileIO.exists(sharedRoot)
+    }
+    catch (e) {
+      logger.warn('Failed to check shared NapCat root:', e)
+    }
     const name = filename || `${type}-${Date.now()}-${Math.random().toString(16).slice(2)}${ext}`
     logger.debug('Forward media buffer', {
       type,
@@ -614,14 +622,28 @@ export class MessageConverter {
       }
     }
 
-    // 回退到本地临时目录 (QQ 端可能无法访问)
-    const tempDir = joinPath(env.DATA_DIR, 'temp')
-    logger.warn('Forward media fallback to local temp dir', { tempDir })
-    await runtimeFileIO.mkdir(tempDir, { recursive: true })
-    const filePath = joinPath(tempDir, name)
-    await runtimeFileIO.write(filePath, buffer)
-    logger.warn('Saved forward media to local temp path', { filePath })
-    return filePath
+    // 回退到本地临时目录（DATA_DIR/temp 优先，只读/不可写时再退回 os.tmpdir()，最终兜底 base64://）
+    const candidateTempDirs = [
+      env.DATA_DIR ? joinPath(env.DATA_DIR, 'temp') : '',
+      tmpdir(),
+    ].filter((dir, index, arr) => Boolean(dir) && arr.indexOf(dir) === index)
+
+    for (const tempDir of candidateTempDirs) {
+      try {
+        logger.warn('Forward media fallback to local temp dir', { tempDir })
+        await runtimeFileIO.mkdir(tempDir, { recursive: true })
+        const filePath = joinPath(tempDir, name)
+        await runtimeFileIO.write(filePath, buffer)
+        logger.warn('Saved forward media to local temp path', { filePath })
+        return filePath
+      }
+      catch (e) {
+        logger.warn(`Failed to write to temp dir ${tempDir}:`, e)
+      }
+    }
+
+    logger.warn('All temp directories failed (EROFS/unwritable), falling back to base64:// URI')
+    return `base64://${Buffer.from(buffer).toString('base64')}`
   }
 
   /**
@@ -910,7 +932,7 @@ export class MessageConverter {
         case 'at':
           segments.push({
             type: 'at',
-            data: { qq: content.data.targetId },
+            data: { qq: String(content.data?.targetId ?? content.data?.qq ?? content.data?.userId ?? '') },
           })
           break
 

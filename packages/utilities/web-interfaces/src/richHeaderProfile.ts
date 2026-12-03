@@ -41,7 +41,7 @@ export type RichHeaderChatType = 'group' | 'private' | 'channel' | 'stranger'
  */
 export interface RichHeaderProfileClient {
   getGroupMemberInfo?: (groupId: string, userId: string) => Promise<any>
-  getFriendInfo?: (uin: string) => Promise<{ id: string, name: string } | null>
+  getFriendInfo?: (uin: string) => Promise<{ id: string, name: string, remark?: string } | null>
   getUserInfo?: (userId: string) => Promise<any>
   callApi?: (method: string, params?: any) => Promise<any>
 }
@@ -66,7 +66,7 @@ export interface RichHeaderView {
   roomId: string
   memberInfo: any | null
   strangerInfo: any | null
-  friendInfo: { id?: string, name?: string } | null
+  friendInfo: { id?: string, name?: string, remark?: string } | null
   displayName: string
   nickname: string
   card: string
@@ -256,7 +256,7 @@ async function getCachedStrangerInfo(client: RichHeaderProfileClient, userId: st
 }
 
 /** 好友资料：失败/缺能力都降级成 `null`（好友资料是 `get_stranger_info` 的包装）。 */
-async function getFriendInfoSafe(client: RichHeaderProfileClient, userId: string): Promise<{ id?: string, name?: string } | null> {
+async function getFriendInfoSafe(client: RichHeaderProfileClient, userId: string): Promise<{ id?: string, name?: string, remark?: string } | null> {
   if (typeof client.getFriendInfo !== 'function')
     return null
   try {
@@ -358,8 +358,9 @@ async function fetchRichHeaderView(
   const strangerInfo = await getCachedStrangerInfo(client, userId)
 
   const card = pickText(memberInfo?.card)
+  const remark = pickText(friendInfo?.remark, strangerInfo?.remark)
   const nickname = pickText(memberInfo?.nickname, friendInfo?.name, strangerInfo?.nickname)
-  const displayName = pickText(card, memberInfo?.nickname, friendInfo?.name, strangerInfo?.nickname)
+  const displayName = pickText(card, remark, friendInfo?.name, memberInfo?.nickname, strangerInfo?.nickname)
     || RICH_HEADER_ANONYMOUS_NAME
 
   const title = pickText(memberInfo?.title)
