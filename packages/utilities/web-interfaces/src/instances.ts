@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { requirePermission } from '@napgram/auth-kit'
-import { ApiResponse, count, db, desc, env, eq, getSystemOwners, or, runtimeFileIO, schema } from './web-deps.js'
+import { ApiResponse, count, db, desc, env, eq, getSystemOwners, inArray, or, runtimeFileIO, schema } from './web-deps.js'
 import { joinPath } from './path-utils.js'
 import { createInstanceRuntimeContext } from './runtime-context.js'
 
@@ -271,6 +271,19 @@ export default async function (fastify: FastifyInstance) {
     ])
     const total = totalResult[0].value
 
+    const instanceIds = items.map((item: any) => item.id)
+    const pairCountMap = new Map<number, number>()
+    if (instanceIds.length > 0) {
+      const countRows = await db
+        .select({ instanceId: schema.forwardPair.instanceId, value: count() })
+        .from(schema.forwardPair)
+        .where(inArray(schema.forwardPair.instanceId, instanceIds))
+        .groupBy(schema.forwardPair.instanceId)
+      for (const row of countRows) {
+        pairCountMap.set(Number(row.instanceId), Number(row.value ?? 0))
+      }
+    }
+
     return ApiResponse.paginated(
       items.map((item: any) => {
         const isDefaultInstance = item.id === 0
@@ -288,7 +301,7 @@ export default async function (fastify: FastifyInstance) {
             tgThreadId: pair.tgThreadId?.toString() || null,
             qqFromGroupId: pair.qqFromGroupId?.toString() || null,
           })),
-          pairCount: item.forwardPairs.length,
+          pairCount: pairCountMap.get(item.id) ?? item.forwardPairs.length,
         })
       }),
       total,

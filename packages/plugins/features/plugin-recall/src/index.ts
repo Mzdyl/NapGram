@@ -105,6 +105,7 @@ type RecallNativeInstance = PluginRuntimeInstance & {
   tgUserBot?: RecallTgBot | null
   forwardPairs?: {
     findByQQ?: (target: { type: string, id: string | number | bigint }) => { tgThreadId?: bigint | number | null } | undefined
+    findByTG?: (tgChatId: string | number | bigint, tgThreadId?: bigint, allowFallback?: boolean) => unknown
   } | null
   on?: (event: string, listener: (...args: any[]) => void) => unknown
   off?: (event: string, listener: (...args: any[]) => void) => unknown
@@ -1058,6 +1059,12 @@ function createInstanceRecallBinding(
       }
 
       const { chatId, messageIds } = normalized
+      if (chatId !== undefined && typeof instance.forwardPairs?.findByTG === 'function') {
+        if (!instance.forwardPairs.findByTG(chatId, undefined, true)) {
+          return
+        }
+      }
+
       ctx.logger.debug(
         { instanceId: instance.id, chatId: chatId === undefined ? null : String(chatId), messageIds: messageIds.map(String) },
         'TG delete event received',
@@ -1108,6 +1115,17 @@ function createInstanceRecallBinding(
   let userBotPollTimer: ReturnType<typeof setInterval> | undefined
 
   const rebindDeleteSource = () => {
+    if (!env.ENABLE_AUTO_RECALL) {
+      if (boundDeleteSource) {
+        boundDeleteSource.removeDeletedMessageEventHandler?.(handleTGDelete)
+        boundDeleteSource = undefined
+      }
+      if (userBotPollTimer) {
+        clearInterval(userBotPollTimer)
+        userBotPollTimer = undefined
+      }
+      return
+    }
     const preferred = instance.tgUserBot ?? tgBot
     if (!preferred || typeof preferred.addDeletedMessageEventHandler !== 'function') {
       return
@@ -1136,7 +1154,7 @@ function createInstanceRecallBinding(
   rebindDeleteSource()
   instance.on?.('userbot-online', handleUserBotOnline)
 
-  if (!instance.tgUserBot && instance.workMode === 'personal') {
+  if (env.ENABLE_AUTO_RECALL && !instance.tgUserBot && instance.workMode === 'personal') {
     let attempts = 0
     userBotPollTimer = setInterval(() => {
       attempts++

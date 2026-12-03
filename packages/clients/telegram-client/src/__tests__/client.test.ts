@@ -119,6 +119,7 @@ describe('Telegram client connect/disconnect & logging', () => {
     await dispatcherHandlers.onDeleteMessage?.({ chatId: 2, messageIds: [1] })
 
     expect(logger.debug).not.toHaveBeenCalledWith(expect.stringContaining('[TG] recv'))
+    expect(logger.debug).not.toHaveBeenCalledWith(expect.stringContaining('[TG] message deleted'))
     expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('[TG] message deleted'))
 
     const recvHandler = mock(async () => {})
@@ -132,7 +133,8 @@ describe('Telegram client connect/disconnect & logging', () => {
     expect(recvHandler).toHaveBeenCalledTimes(1)
     expect(delHandler).toHaveBeenCalledTimes(1)
     expect(logger.debug).toHaveBeenCalledWith('[TG] recv 3 from 4')
-    expect(logger.info).toHaveBeenCalledWith('[TG] message deleted in 4: 3')
+    expect(logger.debug).toHaveBeenCalledWith('[TG] message deleted in 4: 3')
+    expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('[TG] message deleted'))
 
     await bot.disconnect()
   })

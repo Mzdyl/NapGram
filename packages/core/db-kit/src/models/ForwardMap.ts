@@ -230,12 +230,6 @@ export class ForwardMap {
   findByTG(tgChatId: string | number | bigint, tgThreadId?: bigint, allowFallback = true): ForwardPairRecord | undefined {
     const key = this.getTgKey(tgChatId, tgThreadId)
     const exact = this.byTG.get(key)
-
-    if (!exact && this.byTG.size > 0) {
-      logger.debug(`[ForwardMap] findByTG failed. Key: "${key}", Total keys: ${this.byTG.size}`)
-      logger.debug(`[ForwardMap] Available keys: ${Array.from(this.byTG.keys()).join(', ')}`)
-    }
-
     if (exact) return exact
     return allowFallback ? this.byTG.get(String(tgChatId)) : undefined
   }

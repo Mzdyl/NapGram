@@ -84,6 +84,7 @@ describe('plugin-recall', () => {
 
   beforeEach(() => {
     mock.clearAllMocks()
+    envMock.ENABLE_AUTO_RECALL = true
     recallHandler = undefined
     deleteHandler = undefined
     unloadCallback = undefined
@@ -721,5 +722,38 @@ describe('plugin-recall', () => {
     expect(fakeClient.editMessage.mock.calls[1][0].message).toBe(102)
     expect(fakeChat.sendMessage).toHaveBeenCalledWith('🗑️ 此消息已被撤回', { replyTo: 102 })
     expect(fakeChat.sendMessage).toHaveBeenCalledWith('🗑️ 此消息已被撤回', { replyTo: 321 })
+  })
+
+  it('skips attaching TG delete listener when ENABLE_AUTO_RECALL is false while keeping QQ recall tombstone active', async () => {
+    envMock.ENABLE_AUTO_RECALL = false
+    const fakeTgUserBot = {
+      me: { id: SELF_ID, isBot: false },
+      getChat: mock().mockResolvedValue(fakeChat),
+      addDeletedMessageEventHandler: mock(),
+      removeDeletedMessageEventHandler: mock(),
+    }
+    fakeInstance.workMode = 'personal'
+    fakeInstance.tgUserBot = fakeTgUserBot
+
+    await plugin.install(ctx)
+
+    expect(fakeQqClient.on).toHaveBeenCalledWith('recall', expect.any(Function))
+    expect(fakeTgBot.addDeletedMessageEventHandler).not.toHaveBeenCalled()
+    expect(fakeTgUserBot.addDeletedMessageEventHandler).not.toHaveBeenCalled()
+  })
+
+  it('ignores TG delete updates from unbound chats without querying DB when forwardPairs.findByTG is present', async () => {
+    const findByTG = mock(() => undefined)
+    fakeInstance.forwardPairs = { findByTG }
+
+    await plugin.install(ctx)
+    await deleteHandler?.({
+      channelId: BigInt('-100999888777'),
+      messageIds: [42],
+    })
+
+    expect(findByTG).toHaveBeenCalledWith(BigInt('-100999888777'), undefined, true)
+    expect(dbMocks.query.message.findFirst).not.toHaveBeenCalled()
+    expect(fakeQqClient.recallMessage).not.toHaveBeenCalled()
   })
 })

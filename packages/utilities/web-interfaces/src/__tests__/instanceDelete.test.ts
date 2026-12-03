@@ -25,6 +25,8 @@ const dbState: {
   instances: any[]
   instanceRefs: any[]
   pairCount: { value: number }[]
+  pairCountByInstance: { instanceId: number, value: number }[]
+  instanceTotal: { value: number }[]
   deletedInstance: any[]
   deletedSessions: any[]
   existingFiles: Set<string>
@@ -34,6 +36,8 @@ const dbState: {
   instances: [],
   instanceRefs: [],
   pairCount: [{ value: 0 }],
+  pairCountByInstance: [],
+  instanceTotal: [{ value: 0 }],
   deletedInstance: [],
   deletedSessions: [],
   existingFiles: new Set(),
@@ -49,7 +53,7 @@ mock.module('../runtime-context.js', () => ({
   createInstanceRuntimeContext: () => ({
     getInstance: getInstanceMock,
     listInstances: () => [],
-    describeInstance: (instance: any) => instance,
+    describeInstance: (instance: any, extra?: Record<string, unknown>) => ({ ...instance, ...(extra ?? {}) }),
     syncInstance: async () => {},
     reloadForwardMap: async () => {},
     startUserBot: async () => false,
@@ -85,6 +89,7 @@ mock.module('../web-deps.js', () => {
     return {
       limit: async () => rows(),
       returning: async () => rows(),
+      groupBy: async () => rows(),
       then: (onFulfilled: any, onRejected: any) => resolve().then(onFulfilled, onRejected),
       catch: (onRejected: any) => resolve().catch(onRejected),
       finally: (onFinally: any) => resolve().finally(onFinally),
@@ -107,11 +112,16 @@ mock.module('../web-deps.js', () => {
     db: {
       select: (fields?: any) => ({
         from: (t: any) => ({
+          ...builder(() => {
+            if (t.__table === 'instance')
+              return dbState.instanceTotal
+            return []
+          }),
           where: () => builder(() => {
             if (t.__table === 'instance')
               return fields ? dbState.instanceRefs : dbState.instances
             if (t.__table === 'forwardPair')
-              return dbState.pairCount
+              return fields && 'instanceId' in fields ? dbState.pairCountByInstance : dbState.pairCount
             return []
           }),
         }),
@@ -125,7 +135,7 @@ mock.module('../web-deps.js', () => {
           return dbState.deletedSessions
         }),
       }),
-      query: { instance: { findFirst: async () => dbState.instanceRow, findMany: async () => [] } },
+      query: { instance: { findFirst: async () => dbState.instanceRow, findMany: async () => dbState.instances } },
     },
     schema: {
       instance: table('instance'),
@@ -135,6 +145,7 @@ mock.module('../web-deps.js', () => {
     },
     env: { DATA_DIR },
     eq: (left: any, right: any) => ({ left, right }),
+    inArray: (left: any, right: any) => ({ left, right }),
     or: (...conditions: any[]) => ({ conditions }),
     desc: (value: any) => value,
     count: () => 'count(*)',
@@ -290,5 +301,54 @@ describe('stopInstanceRuntime / cleanupInstanceSessions', () => {
 
     expect(result.sessions).toEqual([7])
     expect(result.files).toEqual([`${DATA_DIR}/session-7.db`])
+  })
+})
+
+describe('GET /api/admin/instances', () => {
+  it('返回按 instanceId 聚合的真实 pairCount，而不是 limit: 5 截断后的预览长度', async () => {
+    const previewPairs = Array.from({ length: 5 }, (_, idx) => ({
+      id: idx + 1,
+      qqRoomId: BigInt(1000 + idx),
+      tgChatId: BigInt(-1002000 - idx),
+      tgThreadId: null,
+      qqFromGroupId: null,
+    }))
+    dbState.instances = [
+      {
+        id: 2,
+        owner: 316110842n,
+        workMode: 'personal',
+        qqBot: null,
+        forwardPairs: previewPairs,
+      },
+      {
+        id: 1,
+        owner: 316110842n,
+        workMode: 'personal',
+        qqBot: null,
+        forwardPairs: previewPairs.slice(0, 4),
+      },
+    ]
+    dbState.instanceTotal = [{ value: 2 }]
+    dbState.pairCountByInstance = [
+      { instanceId: 2, value: 26 },
+      { instanceId: 1, value: 4 },
+    ]
+
+    const app = await createApp()
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/admin/instances',
+    })
+    await app.close()
+
+    expect(response.statusCode).toBe(200)
+    const body = JSON.parse(response.payload)
+    expect(body.success).toBe(true)
+    expect(body.items).toHaveLength(2)
+    expect(body.items[0].forwardPairs).toHaveLength(5)
+    expect(body.items[0].pairCount).toBe(26)
+    expect(body.items[1].forwardPairs).toHaveLength(4)
+    expect(body.items[1].pairCount).toBe(4)
   })
 })

@@ -390,7 +390,7 @@ export default class Telegram {
       return
     }
     const ids = update.messageIds || update.messages || []
-    this.logger.info(`[TG] message deleted in ${update.channelId || update.chatId}: ${ids.join(', ')}`)
+    this.logger.debug(`[TG] message deleted in ${update.channelId || update.chatId}: ${ids.join(', ')}`)
     for (const handler of this.onDeletedMessageHandlers) {
       await handler(update)
     }

@@ -86,6 +86,7 @@ mock.module('../web-deps.js', () => {
     schema: { instance: { id: 'instance.id' }, session: { id: 'session.id' } },
     env: {},
     eq: (left: any, right: any) => ({ left, right }),
+    inArray: (left: any, right: any) => ({ left, right }),
     desc: (value: any) => value,
     count: (value: any) => value,
     getSystemOwners: () => ({}),
