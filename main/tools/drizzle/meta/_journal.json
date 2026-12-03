@@ -71,6 +71,13 @@
       "when": 1796000000000,
       "tag": "0009_forward_catchup_cursor",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796320000000,
+      "tag": "0010_message_real_seq_and_request_idx",
+      "breakpoints": true
     }
   ]
 }

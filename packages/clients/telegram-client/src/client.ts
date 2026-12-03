@@ -62,6 +62,7 @@ export default class Telegram {
   private tempPath!: string
 
   private static existedBots = {} as { [id: number]: Telegram }
+  private static connectingBots = new Map<number, Promise<Telegram>>()
 
   private resolveProxyType(raw?: string): 'socks5' | 'http' | 'https' {
     const normalized = (raw || 'socks5').trim().toLowerCase()
@@ -268,56 +269,78 @@ export default class Telegram {
       }
       delete this.existedBots[sessionId]
     }
-    const deps = getTelegramClientDependencies()
-    const session = deps.sessionFactory(sessionId)
-    await session.load()
 
-    const bot = new this(session, appName, deps)
-    if (session.dbId !== undefined) {
-      Telegram.existedBots[session.dbId] = bot
+    if (!qrCodeHandler) {
+      const inflight = this.connectingBots.get(sessionId)
+      if (inflight) {
+        return inflight
+      }
     }
 
-    if (session.sessionString) {
-      await bot.client.importSession(session.sessionString, true)
+    const connectPromise = (async () => {
+      const deps = getTelegramClientDependencies()
+      const session = deps.sessionFactory(sessionId)
+      await session.load()
+
+      const bot = new this(session, appName, deps)
+      const resolvedSessionId = session.dbId ?? sessionId
+
+      if (session.sessionString) {
+        await bot.client.importSession(session.sessionString, true)
+      }
+
+      const env = resolveTelegramEnv(deps.env)
+      const authMode = normalizeAuthMode(typeof botTokenOrOptions === 'object' ? botTokenOrOptions.authMode : undefined)
+      const explicitBotToken = typeof botTokenOrOptions === 'string' ? botTokenOrOptions : botTokenOrOptions?.botToken
+      const effectiveBotToken = authMode === 'user' ? undefined : explicitBotToken ?? env.TG_BOT_TOKEN
+
+      const phoneOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.phone : undefined
+      const codeOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.code : undefined
+      const passwordOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.password : undefined
+
+      try {
+        bot.logger.info(authMode === 'user' ? '开始登录 TG User（已有 session）' : '开始登录 TG Bot（已有 session）')
+        await bot.client.start({
+          ...(effectiveBotToken ? { botToken: effectiveBotToken } : {}),
+          ...(phoneOpt ? { phone: phoneOpt } : {}),
+          ...(codeOpt ? { code: codeOpt } : {}),
+          ...(passwordOpt ? { password: passwordOpt } : {}),
+          ...(qrCodeHandler ? { qrCodeHandler } : {}),
+          ...(abortSignal ? { abortSignal } : {}),
+        })
+        bot.logger.info(authMode === 'user' ? 'TG User 登录成功' : 'TG Bot 登录成功')
+        const sessionStr = await bot.client.exportSession()
+        await session.save(sessionStr)
+      }
+      catch (err) {
+        bot.logger.error(authMode === 'user' ? 'TG User 登录失败' : 'TG Bot 登录失败', err)
+        if (Telegram.existedBots[resolvedSessionId] === bot) {
+          delete Telegram.existedBots[resolvedSessionId]
+        }
+        if (qrCodeHandler) {
+          // 二维码流程失败/中断时释放掉这个半登录实例，避免它占着 sqlite 句柄、
+          // 也避免下一次 QR 登录命中一个尚未授权的缓存实例。
+          await bot.client.destroy().catch(() => {})
+        }
+        throw err
+      }
+      await bot.config()
+      Telegram.existedBots[resolvedSessionId] = bot
+      return bot
+    })()
+
+    if (!qrCodeHandler) {
+      this.connectingBots.set(sessionId, connectPromise)
     }
-
-    const env = resolveTelegramEnv(deps.env)
-    const authMode = normalizeAuthMode(typeof botTokenOrOptions === 'object' ? botTokenOrOptions.authMode : undefined)
-    const explicitBotToken = typeof botTokenOrOptions === 'string' ? botTokenOrOptions : botTokenOrOptions?.botToken
-    const effectiveBotToken = authMode === 'user' ? undefined : explicitBotToken ?? env.TG_BOT_TOKEN
-
-    const phoneOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.phone : undefined
-    const codeOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.code : undefined
-    const passwordOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.password : undefined
 
     try {
-      bot.logger.info(authMode === 'user' ? '开始登录 TG User（已有 session）' : '开始登录 TG Bot（已有 session）')
-      await bot.client.start({
-        ...(effectiveBotToken ? { botToken: effectiveBotToken } : {}),
-        ...(phoneOpt ? { phone: phoneOpt } : {}),
-        ...(codeOpt ? { code: codeOpt } : {}),
-        ...(passwordOpt ? { password: passwordOpt } : {}),
-        ...(qrCodeHandler ? { qrCodeHandler } : {}),
-        ...(abortSignal ? { abortSignal } : {}),
-      })
-      bot.logger.info(authMode === 'user' ? 'TG User 登录成功' : 'TG Bot 登录成功')
-      const sessionStr = await bot.client.exportSession()
-      await session.save(sessionStr)
+      return await connectPromise
     }
-    catch (err) {
-      bot.logger.error(authMode === 'user' ? 'TG User 登录失败' : 'TG Bot 登录失败', err)
-      if (qrCodeHandler) {
-        // 二维码流程失败/中断时释放掉这个半登录实例，避免它占着 sqlite 句柄、
-        // 也避免下一次 QR 登录命中一个尚未授权的缓存实例。
-        if (session.dbId !== undefined && Telegram.existedBots[session.dbId] === bot) {
-          delete Telegram.existedBots[session.dbId]
-        }
-        await bot.client.destroy().catch(() => {})
+    finally {
+      if (!qrCodeHandler && this.connectingBots.get(sessionId) === connectPromise) {
+        this.connectingBots.delete(sessionId)
       }
-      throw err
     }
-    await bot.config()
-    return bot
   }
 
   /**
@@ -344,6 +367,9 @@ export default class Telegram {
   }
 
   private onMessage = async (msg: Message) => {
+    if (this.onMessageHandlers.length === 0) {
+      return
+    }
     this.logger.debug(`[TG] recv ${msg.id} from ${msg.chat.id}`)
     for (const handler of this.onMessageHandlers) {
       const result = await handler(msg)
@@ -360,6 +386,9 @@ export default class Telegram {
   }
 
   private onDeleteMessage = async (update: any) => {
+    if (this.onDeletedMessageHandlers.length === 0) {
+      return
+    }
     const ids = update.messageIds || update.messages || []
     this.logger.info(`[TG] message deleted in ${update.channelId || update.chatId}: ${ids.join(', ')}`)
     for (const handler of this.onDeletedMessageHandlers) {
@@ -518,6 +547,11 @@ export default class Telegram {
     catch (error) {
       this.logger.error('Error during disconnect:', error)
       throw error
+    }
+    finally {
+      if (this.sessionId !== undefined && Telegram.existedBots[this.sessionId] === this) {
+        delete Telegram.existedBots[this.sessionId]
+      }
     }
   }
 }

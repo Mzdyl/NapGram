@@ -33,8 +33,18 @@ export class EventEmitter {
     const handlers = this.listeners.get(event)
     if (!handlers)
       return false
-    for (const handler of [...handlers])
+    for (const handler of Array.from(handlers))
       handler(...args)
     return true
+  }
+
+  removeAllListeners(event?: string): this {
+    if (event !== undefined) {
+      this.listeners.delete(event)
+    }
+    else {
+      this.listeners.clear()
+    }
+    return this
   }
 }

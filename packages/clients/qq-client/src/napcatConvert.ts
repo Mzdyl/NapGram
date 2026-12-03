@@ -15,9 +15,9 @@ export function napCatForwardMultiple(messages: WSSendReturn['get_forward_msg'][
 
     return {
       group_id: it.message_type === 'group' ? it.group_id : undefined,
-      nickname: it.sender.card || it.sender.nickname,
+      nickname: it.sender?.card || it.sender?.nickname || '',
       time: it.time,
-      user_id: it.sender.user_id,
+      user_id: it.sender?.user_id,
       seq: it.message_id,
       raw_message: it.raw_message,
       message: validContent.map(napCatReceiveToMessageElem).filter((elem: any) => elem != null),
@@ -102,8 +102,10 @@ function napCatReceiveToMessageElem(data: Receive[keyof Receive]): any {
     case 'forward':
       return {
         type,
-        file: anyData.data.file || anyData.data.url,
-        url: anyData.data.url || anyData.data.file,
+        id: anyData.data?.id,
+        content: Array.isArray(anyData.data?.content)
+          ? napCatForwardMultiple(anyData.data.content)
+          : undefined,
       }
     case 'dice':
     case 'rps':

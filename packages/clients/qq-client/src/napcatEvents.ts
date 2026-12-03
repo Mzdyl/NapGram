@@ -21,7 +21,7 @@ export interface NapCatEventBridgeDeps {
   /** Emit a normalized event on the adapter's EventEmitter surface. */
   emit: (event: string, ...args: any[]) => void
   /** Refresh cached self info (uin/nickname) after (re)connect. */
-  refreshSelfInfo: () => void
+  refreshSelfInfo: () => Promise<void> | void
 }
 
 /**
@@ -55,9 +55,9 @@ function extractPokeMeta(data: any): PokeEventMeta | undefined {
 export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
   const { client, logger, emit, refreshSelfInfo } = deps
 
-  client.on('connect', () => {
+  client.on('connect', async () => {
+    await refreshSelfInfo()
     emit('online')
-    refreshSelfInfo()
   })
 
   client.on('disconnect', () => {
@@ -71,8 +71,9 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
     emit('connection:lost', { timestamp, reason })
   })
 
-  client.on('connection:restored', (data: any) => {
+  client.on('connection:restored', async (data: any) => {
     const timestamp = typeof data?.timestamp === 'number' ? data.timestamp : Date.now()
+    await refreshSelfInfo()
     emit('connection:restored', { timestamp })
   })
 

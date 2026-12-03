@@ -157,6 +157,7 @@ describe('connectionSupervisor 认证类失败', () => {
 
   it('① 连续 401 → 只试 2 次就停，打一条检查 wsToken 的 error，不再后台重连', async () => {
     const client = makeFakeClient()
+    client.logout = mock().mockResolvedValue(undefined)
     client.login.mockRejectedValue(unauthorizedError())
     qqFactory.create.mockResolvedValue(client)
 
@@ -172,6 +173,7 @@ describe('connectionSupervisor 认证类失败', () => {
     await supervisor.login('token')
 
     expect(client.login).toHaveBeenCalledTimes(2)
+    expect(client.logout).toHaveBeenCalledTimes(1)
     // 只等一次 3s 重试第 2 次，然后停手：不会跑满 3/6/12/24 的 5 次调度
     expect(sleeps).toEqual([3_000])
     expect(host.status).toBe('error')

@@ -1,4 +1,4 @@
-import { pgTable, serial, integer, text, boolean, bigint, timestamp, json, customType, uniqueIndex, index, pgEnum } from 'drizzle-orm/pg-core';
+import { pgTable, serial, integer, text, boolean, bigint, timestamp, customType, uniqueIndex, index, pgEnum } from 'drizzle-orm/pg-core';
 import { relations, sql } from 'drizzle-orm';
 
 function stringifyBigInts(obj: any): any {
@@ -135,6 +135,7 @@ export const message = pgTable('Message', {
     time: integer('time').notNull(),
     brief: text('brief'),
     seq: integer('seq').notNull(),
+    realSeq: text('realSeq'),
     rand: bigint('rand', { mode: 'bigint' }).notNull(),
     pktnum: integer('pktnum').notNull(),
     tgChatId: bigint('tgChatId', { mode: 'bigint' }).notNull(),
@@ -394,7 +395,7 @@ export const qqRequest = pgTable('QQRequest', {
     rejectReason: text('rejectReason'),
     createdAt: timestamp('createdAt').defaultNow().notNull(),
 }, (t) => ({
-    uniqueFlag: uniqueIndex('QQRequest_flag_key').on(t.flag),
+    uniqueFlag: uniqueIndex('QQRequest_instanceId_flag_key').on(t.instanceId, t.flag),
     idxInstanceStatus: index('QQRequest_instanceId_status_idx').on(t.instanceId, t.status),
     idxFlag: index('QQRequest_flag_idx').on(t.flag),
     idxCreated: index('QQRequest_createdAt_idx').on(t.createdAt),

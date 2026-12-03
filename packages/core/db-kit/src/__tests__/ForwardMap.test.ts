@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach, mock } from 'bun:test'
+import { describe, expect, it, beforeEach, mock } from 'bun:test'
 
 // Mock database
 const mockDb = {
@@ -256,6 +256,42 @@ describe('ForwardMap', () => {
       const map = new (ForwardMap as any)(pairs, 1)
       const all = map.getAll()
       expect(all).toHaveLength(2)
+    })
+  })
+
+  describe('remove & change tracking', () => {
+    it('removes entries from both maps, bumps version, and notifies listeners', async () => {
+      const { ForwardMap } = await import('../models/ForwardMap.js')
+      const pairs = [
+        {
+          id: 10,
+          qqChatType: 'private' as const,
+          qqRoomId: BigInt(111222),
+          tgChatId: BigInt(-100999),
+          tgThreadId: null,
+          flags: 0,
+          instanceId: 1,
+          apiKey: 'k10',
+        },
+      ]
+
+      const map = new (ForwardMap as any)(pairs, 1)
+      const events: any[] = []
+      const unsub = map.onChange((evt: any) => events.push(evt))
+
+      expect(map.version).toBe(0)
+      const removed = await map.remove({ type: 'private', id: '111222' })
+      expect(removed).toBe(true)
+      expect(map.findByQQ({ type: 'private', id: '111222' })).toBeUndefined()
+      expect(map.findByTG(-100999)).toBeUndefined()
+      expect(map.version).toBe(1)
+      expect(events).toHaveLength(1)
+      expect(events[0]).toMatchObject({ type: 'remove', instanceId: 1 })
+      expect(events[0].record?.id).toBe(10)
+
+      unsub()
+      expect(await map.remove({ type: 'private', id: '111222' })).toBe(false)
+      expect(map.version).toBe(1)
     })
   })
 })

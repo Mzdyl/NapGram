@@ -58,6 +58,10 @@ export interface AccountHealthHost {
   readonly owner?: number
   /** 实例功能位掩码（判断 `DISABLE_OFFLINE_NOTICE`）。 */
   readonly flags?: number
+  readonly qq?: {
+    uin?: bigint | number | string | null
+    name?: string | null
+  } | null
   qqClient?: IQQClient
   tgBot?: Telegram
 }
@@ -226,11 +230,19 @@ export class QQAccountHealthMonitor {
       if (probe.online) {
         const wasNotified = this.offlineNotified
         this.offlineStreak = 0
-        this.offlineNotified = false
-        const notified = wasNotified && await this.notifyOwner('restored')
-          ? 'restored' as const
-          : null
-        return this.finish({ checked: true, online: true, consecutiveOffline: 0, notified })
+        if (!wasNotified) {
+          return this.finish({ checked: true, online: true, consecutiveOffline: 0, notified: null })
+        }
+        const sent = await this.notifyOwner('restored')
+        if (sent) {
+          this.offlineNotified = false
+        }
+        return this.finish({
+          checked: true,
+          online: true,
+          consecutiveOffline: 0,
+          notified: sent ? 'restored' as const : null,
+        })
       }
 
       this.offlineStreak += 1
@@ -241,12 +253,21 @@ export class QQAccountHealthMonitor {
         return this.finish({ checked: true, online: false, consecutiveOffline: this.offlineStreak, notified: null, reason: probe.reason })
       }
 
-      // 达到阈值：记住"已经进入告警态"，之后恢复在线才知道要补一条「已恢复」。
-      this.offlineNotified = true
-      const notified = await this.notifyOwner('offline', probe.reason)
-        ? 'offline' as const
-        : null
-      return this.finish({ checked: true, online: false, consecutiveOffline: this.offlineStreak, notified, reason: probe.reason })
+      if (this.offlineNotified) {
+        return this.finish({ checked: true, online: false, consecutiveOffline: this.offlineStreak, notified: null, reason: probe.reason })
+      }
+
+      const sent = await this.notifyOwner('offline', probe.reason)
+      if (sent) {
+        this.offlineNotified = true
+      }
+      return this.finish({
+        checked: true,
+        online: false,
+        consecutiveOffline: this.offlineStreak,
+        notified: sent ? 'offline' as const : null,
+        reason: probe.reason,
+      })
     }
     finally {
       this.probing = false
@@ -336,11 +357,21 @@ export class QQAccountHealthMonitor {
     return this.now() - last >= this.notifyCooldownMs
   }
 
-  private buildNoticeText(kind: 'offline' | 'restored', reason?: string): string {
+  private formatAccountLabel(): string {
     const client = this.host.qqClient
-    const uin = client?.uin ? String(client.uin) : '未知'
-    const nickname = String(client?.nickname ?? '').trim()
-    const account = `QQ ${uin}${nickname ? `（${nickname}）` : ''}`
+    const rawClientUin = client?.uin
+    const hasClientUin = rawClientUin !== undefined && rawClientUin !== null && Number(rawClientUin) > 0
+    const rawHostUin = this.host.qq?.uin
+    const hasHostUin = rawHostUin !== undefined && rawHostUin !== null && Number(rawHostUin) > 0
+    const uin = hasClientUin
+      ? String(rawClientUin)
+      : (hasHostUin ? String(rawHostUin) : '未知')
+    const nickname = String((client?.nickname || this.host.qq?.name) ?? '').trim()
+    return `QQ ${uin}${nickname ? `（${nickname}）` : ''}`
+  }
+
+  private buildNoticeText(kind: 'offline' | 'restored', reason?: string): string {
+    const account = this.formatAccountLabel()
     const instance = `实例 #${this.host.id}`
 
     if (kind === 'restored') {

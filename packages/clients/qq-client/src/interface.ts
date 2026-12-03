@@ -229,7 +229,7 @@ export interface IQQClient extends EventEmitter {
   getGroupDetailInfo?: (groupId: string) => Promise<any>
   getGroupIgnoredNotifies?: () => Promise<any>
   getGroupShutList?: (groupId: string) => Promise<any>
-  sendPrivateForwardMessage?: (params: any) => Promise<any>
+  sendPrivateForwardMessage?: (params: any) => Promise<MessageReceipt>
   forwardFriendSingleMsg?: (userId: string, messageId: string) => Promise<any>
   forwardGroupSingleMsg?: (groupId: string, messageId: string) => Promise<any>
   sendForwardMsg?: (params: any) => Promise<any>
@@ -308,6 +308,7 @@ export interface IQQClient extends EventEmitter {
   & ((event: 'online', listener: () => void) => this)
   & ((event: 'connection:lost', listener: (data: { timestamp: number, reason: string }) => void) => this)
   & ((event: 'connection:restored', listener: (data: { timestamp: number }) => void) => this)
+  & ((event: 'self-info', listener: (data: { uin: number, nickname: string }) => void) => this)
   & ((event: 'request.friend', listener: (data: FriendRequestEvent) => void) => this)
   & ((event: 'request.group', listener: (data: GroupRequestEvent) => void) => this)
 

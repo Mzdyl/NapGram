@@ -255,7 +255,7 @@ describe('napCatAdapter', () => {
     })
     // NapLink's built-in retry amplifies permanent errors (retcode 1200) into
     // four useless requests, so the adapter disables it and retries selectively.
-    expect(config.api).toEqual({ timeout: 1_800_000, retries: 0 })
+    expect(config.api).toEqual({ timeout: 30_000, retries: 0 })
   })
 
   it('should let NapLink finish an initial reconnect without calling connect again', async () => {
@@ -291,18 +291,29 @@ describe('napCatAdapter', () => {
     expect(mockLogger.error).toHaveBeenCalledWith('error-msg', expect.any(Error))
   })
 
-  it('should handle connect event', () => {
-    const onOnline = mock()
+  it('should handle connect event', async () => {
+    const events: string[] = []
+    const onOnline = mock(() => {
+      events.push('online')
+      expect(adapter.uin).toBe(123456)
+    })
+    const onSelfInfo = mock((info: any) => {
+      events.push('self-info')
+      expect(info).toEqual({ uin: 123456, nickname: 'TestUser' })
+    })
     adapter.on('online', onOnline)
+    adapter.on('self-info', onSelfInfo)
 
     mockNapLinkInstance.getLoginInfo.mockResolvedValue({ user_id: 123456, nickname: 'TestUser' })
 
     triggerClientEvent('connect')
+    await waitTick()
 
-    expect(onOnline).toHaveBeenCalled()
     expect(mockNapLinkInstance.getLoginInfo).toHaveBeenCalled()
-    // We can't check adapter.uin directly unless getting it via getter
-    expect(adapter.uin).toBe(0) // It's async, so initially 0. Wait for promise?
+    expect(onSelfInfo).toHaveBeenCalledTimes(1)
+    expect(onOnline).toHaveBeenCalledTimes(1)
+    expect(events).toEqual(['self-info', 'online'])
+    expect(adapter.uin).toBe(123456)
   })
 
   it('should update self info on connect', async () => {
@@ -338,10 +349,12 @@ describe('napCatAdapter', () => {
     expect(onLost).toHaveBeenCalledWith({ timestamp: 1000, reason: expect.stringContaining('exceeded (5)') })
   })
 
-  it('should handle connection restored', () => {
+  it('should handle connection restored', async () => {
     const onRestored = mock()
     adapter.on('connection:restored', onRestored)
     triggerClientEvent('connection:restored', { timestamp: 2000 })
+    await waitTick()
+    expect(mockNapLinkInstance.getLoginInfo).toHaveBeenCalled()
     expect(onRestored).toHaveBeenCalledWith({ timestamp: 2000 })
   })
 
@@ -816,17 +829,27 @@ describe('napCatAdapter', () => {
     it('should get friend list', async () => {
       mockNapLinkInstance.getFriendList.mockResolvedValue([
         { user_id: 1, nickname: 'n1', remark: 'r1' },
+        { user_id: 2, nickname: 'n2', remark: '' },
+        { user_id: 3, nickname: '', remark: '' },
       ])
       const list = await adapter.getFriendList()
-      expect(list).toEqual([{ id: '1', name: 'n1' }])
+      expect(list).toEqual([
+        { id: '1', name: 'r1', remark: 'r1', nickname: 'n1' },
+        { id: '2', name: 'n2', remark: undefined, nickname: 'n2' },
+        { id: '3', name: '3', remark: undefined, nickname: undefined },
+      ])
     })
 
     it('should get group list', async () => {
       mockNapLinkInstance.getGroupList.mockResolvedValue([
         { group_id: 10, group_name: 'g1' },
+        { group_id: 11, group_name: 'g2', group_remark: 'remark2' },
       ])
       const list = await adapter.getGroupList()
-      expect(list).toEqual([{ id: '10', type: 'group', name: 'g1' }])
+      expect(list).toEqual([
+        { id: '10', type: 'group', name: 'g1', remark: undefined, rawName: 'g1' },
+        { id: '11', type: 'group', name: 'remark2', remark: 'remark2', rawName: 'g2' },
+      ])
     })
 
     it('should get group member list', async () => {
@@ -839,18 +862,26 @@ describe('napCatAdapter', () => {
     })
 
     it('should get friend info', async () => {
-      mockNapLinkInstance.getStrangerInfo.mockResolvedValue({ user_id: 3, nickname: 'n3' })
+      mockNapLinkInstance.getStrangerInfo.mockResolvedValueOnce({ user_id: 3, nickname: 'n3' })
       const info = await adapter.getFriendInfo('3')
-      expect(info).toEqual({ id: '3', name: 'n3' })
+      expect(info).toEqual({ id: '3', name: 'n3', remark: undefined, nickname: 'n3' })
+
+      mockNapLinkInstance.getStrangerInfo.mockResolvedValueOnce({ user_id: 5, nickname: 'n5', remark: 'r5' })
+      const infoWithRemark = await adapter.getFriendInfo('5')
+      expect(infoWithRemark).toEqual({ id: '5', name: 'r5', remark: 'r5', nickname: 'n5' })
 
       mockNapLinkInstance.getStrangerInfo.mockRejectedValue(new Error('no'))
       expect(await adapter.getFriendInfo('4')).toBeNull()
     })
 
     it('should get group info', async () => {
-      mockNapLinkInstance.getGroupInfo.mockResolvedValue({ group_id: 11, group_name: 'g11' })
+      mockNapLinkInstance.getGroupInfo.mockResolvedValueOnce({ group_id: 11, group_name: 'g11' })
       const info = await adapter.getGroupInfo('11')
-      expect(info).toEqual({ id: '11', type: 'group', name: 'g11' })
+      expect(info).toEqual({ id: '11', type: 'group', name: 'g11', remark: undefined, rawName: 'g11' })
+
+      mockNapLinkInstance.getGroupInfo.mockResolvedValueOnce({ group_id: 12, group_name: 'g12', group_remark: 'gr12' })
+      const infoWithRemark = await adapter.getGroupInfo('12')
+      expect(infoWithRemark).toEqual({ id: '12', type: 'group', name: 'gr12', remark: 'gr12', rawName: 'g12' })
 
       mockNapLinkInstance.getGroupInfo.mockRejectedValue(new Error('no'))
       expect(await adapter.getGroupInfo('12')).toBeNull()
@@ -988,7 +1019,6 @@ describe('napCatAdapter', () => {
         'getGroupDetailInfo',
         'getGroupIgnoredNotifies',
         'getGroupShutList',
-        'sendPrivateForwardMessage',
         'forwardFriendSingleMsg',
         'forwardGroupSingleMsg',
         'sendForwardMsg',
@@ -1022,6 +1052,93 @@ describe('napCatAdapter', () => {
         // Verify delegation
         expect((mockNapLinkInstance.api as any)[method]).toHaveBeenCalled()
         expect(res).toBe('success')
+      }
+    })
+
+    it('should normalize sendPrivateForwardMessage receipt and enrich realSeq', async () => {
+      mockNapLinkInstance.api.sendPrivateForwardMessage.mockResolvedValue({
+        status: 'ok',
+        retcode: 0,
+        data: { message_id: 777 },
+      })
+      mockNapLinkInstance.getMessage.mockResolvedValue({
+        message_id: 777,
+        time: 1700000100,
+        seq: 888,
+        real_seq: '999001',
+        sender: { user_id: 123456 },
+      })
+
+      const receipt = await adapter.sendPrivateForwardMessage({ user_id: '20002', messages: [] })
+
+      expect(mockNapLinkInstance.api.sendPrivateForwardMessage).toHaveBeenCalledWith(
+        { user_id: '20002', messages: [] },
+        { timeout: 600_000, retries: 0 },
+      )
+      expect(mockNapLinkInstance.getMessage).toHaveBeenCalledWith('777')
+      expect(receipt).toEqual(expect.objectContaining({
+        success: true,
+        messageId: '777',
+        message_id: '777',
+        seq: 888,
+        realSeq: '999001',
+        time: 1700000100,
+        senderId: '123456',
+      }))
+
+      mockNapLinkInstance.api.sendPrivateForwardMessage.mockRejectedValueOnce(new Error('private forward boom'))
+      const failed = await adapter.sendPrivateForwardMessage({ user_id: '20002', messages: [] })
+      expect(failed).toEqual(expect.objectContaining({
+        success: false,
+        messageId: '',
+        error: 'private forward boom',
+      }))
+    })
+
+    it('should pass explicit forward timeout via apiClient for heavy operations and call dispose on teardown', async () => {
+      const apiCall = mock().mockResolvedValue({ status: 'ok', retcode: 0, data: { message_id: 42 } })
+      ;(mockNapLinkInstance as any).apiClient = { call: apiCall }
+      try {
+        await adapter.sendPrivateForwardMessage({ user_id: '10', messages: [] })
+        expect(apiCall).toHaveBeenCalledWith('send_private_forward_msg', { user_id: '10', messages: [] }, {
+          timeout: 600_000,
+          retries: 0,
+        })
+
+        await adapter.uploadGroupFile('g1', '/tmp/a.bin', 'a.bin')
+        expect(apiCall).toHaveBeenCalledWith('upload_group_file', expect.objectContaining({ group_id: 'g1', file: '/tmp/a.bin', name: 'a.bin' }), {
+          timeout: 600_000,
+          retries: 0,
+        })
+
+        await adapter.uploadPrivateFile('u1', '/tmp/b.bin', 'b.bin')
+        expect(apiCall).toHaveBeenCalledWith('upload_private_file', expect.objectContaining({ user_id: 'u1', file: '/tmp/b.bin', name: 'b.bin' }), {
+          timeout: 600_000,
+          retries: 0,
+        })
+
+        await adapter.downloadFile('https://example.com/a.bin', 4)
+        expect(apiCall).toHaveBeenCalledWith('download_file', expect.objectContaining({ url: 'https://example.com/a.bin', thread_count: 4 }), {
+          timeout: 600_000,
+          retries: 0,
+        })
+      }
+      finally {
+        delete (mockNapLinkInstance as any).apiClient
+      }
+
+      const dispose = mock()
+      ;(mockNapLinkInstance as any).dispose = dispose
+      const listener = mock()
+      adapter.on('online', listener)
+      try {
+        await adapter.destroy()
+        expect(dispose).toHaveBeenCalledTimes(1)
+        ;(adapter as any).emit('online')
+        expect(listener).not.toHaveBeenCalled()
+      }
+      finally {
+        delete (mockNapLinkInstance as any).dispose
       }
     })
   })

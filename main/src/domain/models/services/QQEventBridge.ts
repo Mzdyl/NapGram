@@ -162,7 +162,7 @@ export function bridgeQQEvents(
       return
     const chatId = String(evt?.chatId ?? '')
     const operatorId = String(evt?.operatorId ?? '')
-    const noticeType = chatId && operatorId && chatId === operatorId ? 'friend-recall' : 'group-recall'
+    const noticeType = evt?.chatType === 'private' ? 'friend-recall' : 'group-recall'
     eventPublisher.publishNotice({
       instanceId,
       platform: 'qq',

@@ -146,6 +146,8 @@ export type ChatType = 'private' | 'group' | 'discuss' | 'channel'
 export interface Sender {
   id: string
   name: string
+  remark?: string
+  nickname?: string
   avatar?: string
   isBot?: boolean
 }
@@ -154,6 +156,8 @@ export interface Chat {
   id: string
   type: ChatType
   name?: string
+  remark?: string
+  rawName?: string
   avatar?: string
 }
 
@@ -174,10 +178,12 @@ export interface UnifiedMessage {
 
 export interface MessageReceipt {
   messageId: string
+  message_id?: string | number
   timestamp: number
   success: boolean
   error?: string
   seq?: number
+  realSeq?: string
   rand?: number | string
   time?: number
   pktnum?: number
@@ -196,6 +202,7 @@ export interface InputStatusEvent {
 export interface RecallEvent {
   messageId: string
   chatId: string
+  chatType?: 'private' | 'group' | 'channel'
   operatorId: string
   timestamp: number
 }

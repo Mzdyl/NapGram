@@ -284,8 +284,8 @@ describe('instance', () => {
     expect(qqMocks.client.handleGroupRequest).toHaveBeenCalledWith('g1', 'invite', false, 'deny')
 
     const recallHandler = qqMocks.handlers.get('recall')
-    await recallHandler({ chatId: '11', operatorId: '22', timestamp: 1 })
-    await recallHandler({ chatId: '33', operatorId: '33' })
+    await recallHandler({ chatId: '11', chatType: 'group', operatorId: '22', timestamp: 1 })
+    await recallHandler({ chatId: '33', chatType: 'private', operatorId: '33' })
     const noticeCalls = eventPublisherMocks.publishNotice.mock.calls.map(call => call[0])
     expect(noticeCalls.find(call => call.noticeType === 'group-recall'))
       .toEqual(expect.objectContaining({ groupId: '11', operatorId: '22' }))
@@ -480,7 +480,7 @@ describe('instance', () => {
     Object.defineProperty(qqMocks.client, 'uin', { value: '123456' })
 
     expect(instance.owner).toBe(99)
-    expect(instance.qq).toEqual({ id: 10, wsUrl: 'ws://' })
+    expect(instance.qq).toEqual({ id: 10, wsUrl: 'ws://', uin: 123456n, name: null })
     expect(instance.qqUin as any).toBe('123456')
     expect(instance.isSetup).toBe(true)
     expect(instance.workMode).toBe('personal')

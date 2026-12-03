@@ -137,8 +137,38 @@ describe('napCatForwardMultiple', () => {
     })
 
     it('should convert forward', () => {
-      const res = napCatForwardMultiple(makeMsg({ type: 'forward', data: { url: 'u' } }) as any)
-      expect(res[0].message[0]).toEqual({ type: 'forward', url: 'u', file: 'u' })
+      const res = napCatForwardMultiple(makeMsg({
+        type: 'forward',
+        data: {
+          id: 'res-123',
+          content: [
+            {
+              message_type: 'group',
+              group_id: 456,
+              sender: baseSender,
+              time: 1234567890,
+              message_id: 2001,
+              raw_message: 'nested',
+              message: [{ type: 'text', data: { text: 'inside forward' } }],
+            },
+          ],
+        },
+      }) as any)
+      expect(res[0].message[0]).toEqual({
+        type: 'forward',
+        id: 'res-123',
+        content: [
+          {
+            group_id: 456,
+            nickname: 'User',
+            time: 1234567890,
+            user_id: 123,
+            seq: 2001,
+            raw_message: 'nested',
+            message: [{ type: 'text', text: 'inside forward' }],
+          },
+        ],
+      })
     })
 
     it('should convert dice/rps', () => {
@@ -248,19 +278,11 @@ describe('napCatForwardMultiple', () => {
       })
 
       it('should handle forward segment priority', () => {
-        // file || url
-        const res1 = napCatForwardMultiple(makeMsg({ type: 'forward', data: { file: 'f' } }) as any)
-        expect(res1[0].message[0]).toMatchObject({ file: 'f' })
+        const res1 = napCatForwardMultiple(makeMsg({ type: 'forward', data: { id: 'f-id' } }) as any)
+        expect(res1[0].message[0]).toEqual({ type: 'forward', id: 'f-id', content: undefined })
 
-        const res2 = napCatForwardMultiple(makeMsg({ type: 'forward', data: { url: 'u' } }) as any)
-        expect(res2[0].message[0]).toMatchObject({ file: 'u' })
-
-        // url: url || file
-        const res3 = napCatForwardMultiple(makeMsg({ type: 'forward', data: { url: 'u2' } }) as any)
-        expect(res3[0].message[0]).toMatchObject({ url: 'u2' })
-
-        const res4 = napCatForwardMultiple(makeMsg({ type: 'forward', data: { file: 'f2' } }) as any)
-        expect(res4[0].message[0]).toMatchObject({ url: 'f2' })
+        const res2 = napCatForwardMultiple(makeMsg({ type: 'forward' }) as any)
+        expect(res2[0].message[0]).toEqual({ type: 'forward', id: undefined, content: undefined })
       })
     })
 

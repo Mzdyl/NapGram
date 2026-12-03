@@ -141,7 +141,7 @@ describe('connectionSupervisor', () => {
     expect(tgFactory.connect).toHaveBeenCalled()
     expect(qqFactory.create).toHaveBeenCalledWith(expect.objectContaining({ type: 'qqofficial' }))
     expect(official.login).toHaveBeenCalledTimes(1)
-    expect(bridgeQQEvents).toHaveBeenCalledTimes(2) // router + official
+    expect(bridgeQQEvents).toHaveBeenCalledTimes(1)
     expect(host.status).toBe('running')
     expect(host.qqClient).toBe(official) // 单客户端直接返回原对象
   })
@@ -169,7 +169,7 @@ describe('connectionSupervisor', () => {
     expect(tgFactory.create).toHaveBeenCalled()
     expect(host.botSessionId).toBe(9)
     expect(enableDiagnostics).toHaveBeenCalledWith(napcat, host.log)
-    expect(bridgeQQEvents).toHaveBeenCalledTimes(2)
+    expect(bridgeQQEvents).toHaveBeenCalledTimes(1)
 
     // 事件处理器在 router 上注册；workMode 未配置时提前返回
     const offlineHandlers = napcat.__handlers.get('offline') || []
@@ -237,5 +237,49 @@ describe('connectionSupervisor', () => {
     const supervisor = new ConnectionSupervisor(host, makeService())
     await expect(supervisor.login('token')).resolves.toBeUndefined()
     expect(host.status).toBe('running')
+  })
+
+  it('deduplicates online and connection:restored notices in the same reconnect', async () => {
+    tgFactory.create.mockResolvedValue({ sessionId: 9 })
+    const napcat = makeFakeClient()
+    qqFactory.create.mockResolvedValue(napcat)
+
+    const host = makeHost({ qq: { wsUrl: 'ws://napcat' } })
+    const supervisor = new ConnectionSupervisor(host, makeService())
+    await supervisor.login('token-x')
+
+    const handlers = napcat.__handlers
+    await (handlers.get('offline') || [])[0]()
+    eventPublisher.publishNotice.mockClear()
+
+    await (handlers.get('online') || [])[0]()
+    await (handlers.get('connection:restored') || [])[0]({ timestamp: Date.now() })
+
+    const restoredCalls = eventPublisher.publishNotice.mock.calls.filter(
+      (call: any[]) => call[0]?.noticeType === 'connection-restored',
+    )
+    expect(restoredCalls).toHaveLength(1)
+  })
+
+  it('updates host.qq uin and nickname on login, self-info, and online', async () => {
+    tgFactory.create.mockResolvedValue({ sessionId: 9 })
+    const napcat = makeFakeClient()
+    napcat.uin = 10001
+    napcat.nickname = 'BotOne'
+    qqFactory.create.mockResolvedValue(napcat)
+
+    const host = makeHost({ qq: { id: 5, wsUrl: 'ws://napcat' }, qqBotId: 5 })
+    const supervisor = new ConnectionSupervisor(host, makeService())
+    await supervisor.login('token-x')
+
+    expect(host.qq?.uin).toBe(10001n)
+    expect(host.qq?.name).toBe('BotOne')
+
+    const selfInfoHandler = (napcat.__handlers.get('self-info') || [])[0]
+    expect(selfInfoHandler).toBeDefined()
+    selfInfoHandler({ uin: 20002, nickname: 'BotTwo' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(host.qq?.uin).toBe(20002n)
+    expect(host.qq?.name).toBe('BotTwo')
   })
 })

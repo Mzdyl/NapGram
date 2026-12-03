@@ -159,6 +159,24 @@ describe('QQClientRouter', () => {
     await router.getMessage('a')
     expect(official.getMessage).toHaveBeenCalledTimes(1)
   })
+
+  it('forwards logout and destroy to all underlying clients', async () => {
+    napcat.logout = mock().mockResolvedValue(undefined)
+    official.logout = mock().mockResolvedValue(undefined)
+    napcat.destroy = mock().mockResolvedValue(undefined)
+    official.destroy = mock().mockResolvedValue(undefined)
+
+    const router = new QQClientRouter(napcat, official)
+    const client = router.asClient()
+
+    await client.logout()
+    expect(napcat.logout).toHaveBeenCalledTimes(1)
+    expect(official.logout).toHaveBeenCalledTimes(1)
+
+    await client.destroy()
+    expect(napcat.destroy).toHaveBeenCalledTimes(1)
+    expect(official.destroy).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('createQQClientRouter', () => {

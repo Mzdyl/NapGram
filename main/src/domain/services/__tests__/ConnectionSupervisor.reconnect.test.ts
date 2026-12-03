@@ -287,4 +287,31 @@ describe('connectionSupervisor 启动连接重试', () => {
     await expect(supervisor.login('token')).rejects.toThrow('未配置')
     expect(client.login).toHaveBeenCalledTimes(1)
   })
+
+  it('NapCatAdapter 不启动竞争的 60s 后台重连循环，等待 NapLink 事件恢复', async () => {
+    const client = makeFakeClient() as any
+    client.clientType = 'napcat'
+    client.login.mockRejectedValue(new Error('ConnectionError: 连接超时 (15000ms)'))
+    qqFactory.create.mockResolvedValue(client)
+
+    const host = makeHost()
+    supervisor = new ConnectionSupervisor(host, makeService(), {
+      sleep: async () => {},
+      connectRetry: { maxAttempts: 1, delaysMs: [1] },
+      reconnectIntervalMs: 5,
+    })
+
+    await supervisor.login('token')
+    expect(client.login).toHaveBeenCalledTimes(1)
+    expect(host.status).toBe('error')
+
+    // 等多个重连周期：不该额外调 client.login()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(client.login).toHaveBeenCalledTimes(1)
+
+    // NapLink 恢复后发 connection:restored → 回到 running
+    await emit(client, 'connection:restored', { timestamp: 999 })
+    expect(host.status).toBe('running')
+    expect(supervisor.connectionPhase).toBe('connected')
+  })
 })

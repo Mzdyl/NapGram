@@ -126,7 +126,7 @@ describe('qqAccountHealthMonitor', () => {
     expect(text).toContain('online=false, good=false')
   })
 
-  it('同一实例同类提醒 10 分钟内只发一条', async () => {
+  it('同一次离线期间只提醒一次，即使超过去重窗口也不重复刷屏', async () => {
     let clock = 1_000_000
     const client = makeClient({
       getStatus: mock().mockResolvedValue({ online: false }),
@@ -138,17 +138,65 @@ describe('qqAccountHealthMonitor', () => {
     await monitor.checkOnce()
     expect(host.tgBot!.sendText).toHaveBeenCalledTimes(1)
 
-    // 第 3、4 次仍在 10 分钟窗口内：不再重复提醒
+    // 第 3 次仍在 10 分钟窗口内：不再重复提醒
     clock += 60_000
     const third = await monitor.checkOnce()
     expect(third.notified).toBeNull()
     expect(host.tgBot!.sendText).toHaveBeenCalledTimes(1)
 
-    // 窗口过去后才会再提醒一次
+    // 即使超过 10 分钟窗口，同一次故障期间仍只提醒一次
     clock += DEFAULT_ACCOUNT_HEALTH_NOTIFY_COOLDOWN_MS
     const fourth = await monitor.checkOnce()
-    expect(fourth.notified).toBe('offline')
-    expect(host.tgBot!.sendText).toHaveBeenCalledTimes(2)
+    expect(fourth.notified).toBeNull()
+    expect(host.tgBot!.sendText).toHaveBeenCalledTimes(1)
+  })
+
+  it('恢复通知发送失败时不清除 offlineNotified，下次巡检会重试补发', async () => {
+    const client = makeClient({
+      getStatus: mock().mockResolvedValue({ online: false }),
+    })
+    const tgBot = makeTgBot()
+    const host = makeHost({ qqClient: client, tgBot })
+    const monitor = new QQAccountHealthMonitor(host)
+
+    await monitor.checkOnce()
+    await monitor.checkOnce()
+    expect(tgBot.sendText).toHaveBeenCalledTimes(1)
+
+    // 恢复在线但 TG 临时报错
+    client.getStatus.mockResolvedValue({ online: true })
+    tgBot.sendText.mockRejectedValueOnce(new Error('telegram 502'))
+    const failedRestore = await monitor.checkOnce()
+    expect(failedRestore.notified).toBeNull()
+
+    // 下次巡检补发成功
+    const retriedRestore = await monitor.checkOnce()
+    expect(retriedRestore.notified).toBe('restored')
+    expect(tgBot.sendText).toHaveBeenCalledTimes(3)
+
+    // 再下次不再重复
+    const stable = await monitor.checkOnce()
+    expect(stable.notified).toBeNull()
+    expect(tgBot.sendText).toHaveBeenCalledTimes(3)
+  })
+
+  it('client.uin 为 0 时回退使用 host.qq.uin 格式化账号标签', async () => {
+    const client = makeClient({
+      uin: 0,
+      nickname: '',
+      getStatus: mock().mockResolvedValue({ online: false }),
+    })
+    const host = makeHost({
+      qqClient: client,
+      qq: { uin: 987654321n, name: '备用昵称' },
+    })
+    const monitor = new QQAccountHealthMonitor(host)
+
+    await monitor.checkOnce()
+    await monitor.checkOnce()
+
+    const [, text] = host.tgBot!.sendText.mock.calls[0]
+    expect(text).toContain('QQ 987654321（备用昵称）')
   })
 
   it('恢复在线补一条「已恢复」，之后不再重复', async () => {

@@ -5,7 +5,7 @@ import type { CommandsFeature, ForwardFeature, MediaFeature } from '../../featur
 import type { IQQClient } from '../../infrastructure/clients/qq'
 import type { InstanceLifecycleStatus, WorkMode } from '../models/instance-types.js'
 import type { PersonalUserBotService } from './PersonalUserBotService.js'
-import { ForwardMap as ForwardMapModel } from '@napgram/db-kit'
+import { db, eq, ForwardMap as ForwardMapModel, schema } from '@napgram/db-kit'
 import { env } from '@napgram/env-kit'
 import { telemetry } from '@napgram/logger-kit'
 import { messageConverter } from '@napgram/message-kit'
@@ -32,11 +32,15 @@ export interface ConnectionSupervisorHost {
   readonly id: number
   readonly log: AppLogger
   readonly qq?: {
+    id?: number
+    uin?: bigint | null
+    name?: string | null
     wsUrl?: string
     wsToken?: string
     officialAppId?: string
     officialAppSecret?: string
   } | null
+  readonly qqBotId?: number
   tgBot?: Telegram
   tgUserBot?: Telegram
   qqClient?: IQQClient
@@ -88,6 +92,8 @@ export class ConnectionSupervisor {
   private napcatClient?: IQQClient
   /** 连续认证失败次数（401 / token 不匹配）：达到 {@link AUTH_CONNECT_MAX_ATTEMPTS} 就停手。 */
   private authFailureCount = 0
+  private lastPersistedBotInfo?: { botId: number, uin: bigint, name: string | null }
+  private lastRestoreNotice?: { event: 'online' | 'connection:restored', at: number }
   /** QQ 账号健康巡检（NapCat 活着但 QQ 掉线时唯一能发现问题的路径）。 */
   private readonly accountHealth: QQAccountHealthMonitor
 
@@ -208,10 +214,6 @@ export class ConnectionSupervisor {
         const eventPublisher = getEventPublisher()
         await eventPublisher.publishInstanceStatus({ instanceId: this.host.id, status: 'starting' })
         bridgeQQEvents(this.host.id, qqClient, eventPublisher, this.host.log, this.host as any)
-        // 官方客户端是独立事件源，需单独桥接，否则频道消息不会上报给插件
-        if (officialClient) {
-          bridgeQQEvents(this.host.id, officialClient, eventPublisher, this.host.log, this.host as any)
-        }
       }
       catch (error) {
         this.host.log.warn('Plugin event bridge init failed:', error)
@@ -223,6 +225,7 @@ export class ConnectionSupervisor {
 
       if (officialClient) {
         await officialClient.login()
+        await this.syncQqBotSelfInfo(officialClient)
         this.host.log.info('QQ 官方机器人客户端 ✓ 初始化完成 (频道消息已启用)')
       }
 
@@ -297,6 +300,7 @@ export class ConnectionSupervisor {
         await client.login()
         this.connectPhase = 'connected'
         this.authFailureCount = 0
+        await this.syncQqBotSelfInfo(client)
         if (attempt > 1) {
           this.host.log.info(`NapCat 第 ${attempt}/${this.maxAttempts} 次连接成功`)
         }
@@ -315,7 +319,7 @@ export class ConnectionSupervisor {
           this.authFailureCount = authFailures
           if (authFailures >= AUTH_CONNECT_MAX_ATTEMPTS) {
             // 认证类：退避重试换不来授权，停手并给出可操作的提示。
-            await this.reportAuthFailure(error)
+            await this.reportAuthFailure(error, client)
             return false
           }
           this.host.log.warn(
@@ -342,9 +346,10 @@ export class ConnectionSupervisor {
    * 认证类失败：打一条明确的 error（提示检查 `wsToken`），把实例标成 `error`，
    * 并且**不安排**后台重连——401 重试一万次还是 401。
    */
-  private async reportAuthFailure(error: unknown) {
+  private async reportAuthFailure(error: unknown, client?: IQQClient) {
     this.connectPhase = 'failed'
     this.host.status = 'error'
+    await (client ?? this.napcatClient)?.logout?.().catch(() => {})
     const detail = describeConnectError(error)
     const wsUrl = redactWsUrl(this.host.qq?.wsUrl || env.NAPCAT_WS_URL)
     this.host.log.error(
@@ -388,6 +393,10 @@ export class ConnectionSupervisor {
     if (this.disposed || !this.backgroundReconnect) {
       return
     }
+    // NapCatAdapter 已经把持续重连（60s 退避）交给 NapLink，再起一个 60s 定时器会互相打架。
+    if (client.clientType === 'napcat') {
+      return
+    }
     this.clearReconnectTimer()
     const timer = setTimeout(() => {
       this.reconnectTimer = undefined
@@ -411,6 +420,7 @@ export class ConnectionSupervisor {
       try {
         await client.login()
         this.authFailureCount = 0
+        await this.syncQqBotSelfInfo(client)
         // 启动阶段没连上时不会走到这里，媒体诊断得在真正连上之后补上（函数内部幂等）。
         enableQQMediaDownloadDiagnostics(client, this.host.log)
         await this.markRunning('reconnected')
@@ -421,7 +431,7 @@ export class ConnectionSupervisor {
           this.authFailureCount += 1
           if (this.authFailureCount >= AUTH_CONNECT_MAX_ATTEMPTS) {
             // 401 不会因为多等 60s 就变成 200：停掉重连，把原因讲清楚。
-            await this.reportAuthFailure(error)
+            await this.reportAuthFailure(error, client)
             return
           }
           this.host.log.warn(
@@ -474,8 +484,67 @@ export class ConnectionSupervisor {
       this.host.log.warn('Failed to publish instance running status:', error)
     }
 
+    if (reason !== 'startup' && this.napcatClient) {
+      enableQQMediaDownloadDiagnostics(this.napcatClient, this.host.log)
+    }
+
     // 连接就绪才开始账号巡检：WS 都断了的时候由连接事件负责报警，巡检只看"WS 活着但 QQ 掉线"。
     this.accountHealth.start()
+  }
+
+  private async syncQqBotSelfInfo(client?: IQQClient, selfInfo?: { uin?: number, nickname?: string }) {
+    const rawUin = Number(selfInfo?.uin ?? client?.uin ?? 0)
+    if (!Number.isFinite(rawUin) || rawUin <= 0) {
+      return
+    }
+
+    const nextUin = BigInt(Math.trunc(rawUin))
+    const rawName = selfInfo?.nickname ?? client?.nickname
+    const nextName = rawName && String(rawName).trim() ? String(rawName) : null
+
+    if (this.host.qq) {
+      this.host.qq.uin = nextUin
+      this.host.qq.name = nextName
+    }
+
+    const botId = Number(this.host.qqBotId ?? this.host.qq?.id ?? 0)
+    if (!Number.isFinite(botId) || botId <= 0) {
+      return
+    }
+
+    if (
+      this.lastPersistedBotInfo
+      && this.lastPersistedBotInfo.botId === botId
+      && this.lastPersistedBotInfo.uin === nextUin
+      && this.lastPersistedBotInfo.name === nextName
+    ) {
+      return
+    }
+
+    try {
+      if (typeof db?.update === 'function' && schema?.qqBot && typeof eq === 'function') {
+        await db.update(schema.qqBot)
+          .set({ uin: nextUin, name: nextName })
+          .where(eq(schema.qqBot.id, botId))
+      }
+      this.lastPersistedBotInfo = { botId, uin: nextUin, name: nextName }
+    }
+    catch (error) {
+      this.host.log.warn('Failed to persist QqBot self info to DB:', error)
+    }
+  }
+
+  private shouldPublishRestoreNotice(event: 'online' | 'connection:restored'): boolean {
+    const now = Date.now()
+    if (
+      this.lastRestoreNotice
+      && this.lastRestoreNotice.event !== event
+      && now - this.lastRestoreNotice.at < 5_000
+    ) {
+      return false
+    }
+    this.lastRestoreNotice = { event, at: now }
+    return true
   }
 
   /**
@@ -485,7 +554,12 @@ export class ConnectionSupervisor {
    * 这里会把状态拉回 `running`，避免"实际连上了但 API 还显示 stopped/error"的脱节。
    */
   private registerConnectionListeners(qqClient: IQQClient) {
+    ;(qqClient as any).on('self-info', (info: { uin?: number, nickname?: string }) => {
+      void this.syncQqBotSelfInfo(qqClient, info)
+    })
+
     qqClient.on('offline', async () => {
+      this.lastRestoreNotice = undefined
       this.host.log.warn('QQ connection offline (disconnect)')
       this.host.isSetup = false
       if (!this.host.hasConfiguredWorkMode()) {
@@ -507,8 +581,12 @@ export class ConnectionSupervisor {
     qqClient.on('online', async () => {
       this.host.log.info('QQ connection online (connect)')
       this.host.isSetup = true
+      await this.syncQqBotSelfInfo(qqClient)
       await this.syncRunningStateFromEvents()
       if (!this.host.hasConfiguredWorkMode()) {
+        return
+      }
+      if (!this.shouldPublishRestoreNotice('online')) {
         return
       }
       try {
@@ -525,6 +603,7 @@ export class ConnectionSupervisor {
     })
 
     qqClient.on('connection:lost', async (event: any) => {
+      this.lastRestoreNotice = undefined
       this.host.log.warn('NapCat connection lost:', event)
       this.host.isSetup = false
       if (!this.host.hasConfiguredWorkMode()) {
@@ -547,8 +626,12 @@ export class ConnectionSupervisor {
     qqClient.on('connection:restored', async (event: any) => {
       this.host.log.info('NapCat connection restored:', event)
       this.host.isSetup = true
+      await this.syncQqBotSelfInfo(qqClient)
       await this.syncRunningStateFromEvents()
       if (!this.host.hasConfiguredWorkMode()) {
+        return
+      }
+      if (!this.shouldPublishRestoreNotice('connection:restored')) {
         return
       }
       try {

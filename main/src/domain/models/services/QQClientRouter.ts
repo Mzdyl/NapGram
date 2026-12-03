@@ -90,6 +90,26 @@ export class QQClientRouter {
     return await this.official.getMessage(messageId)
   }
 
+  async logout(): Promise<void> {
+    const results = await Promise.allSettled(
+      this.clients.map(client => Promise.resolve(client.logout?.())),
+    )
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (rejected)
+      throw rejected.reason
+  }
+
+  async destroy(): Promise<void> {
+    const results = await Promise.allSettled(
+      this.clients.map(client => Promise.resolve(
+        typeof client.destroy === 'function' ? client.destroy() : client.logout?.(),
+      )),
+    )
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (rejected)
+      throw rejected.reason
+  }
+
   /** 返回实现了 IQQClient 的代理，未显式路由的方法转发到主客户端 */
   asClient(): IQQClient {
     // 箭头捕获而非 `const router = this`，避免 no-this-alias
@@ -103,6 +123,8 @@ export class QQClientRouter {
       sendGroupForwardMsg: (groupId: string, messages: any[]) => self().sendGroupForwardMsg(groupId, messages),
       recallMessage: (messageId: string) => self().recallMessage(messageId),
       getMessage: (messageId: string) => self().getMessage(messageId),
+      logout: () => self().logout(),
+      destroy: () => self().destroy(),
       getUnderlyingClients: () => self().clients,
     }
 

@@ -147,9 +147,14 @@ describe('qQEventBridge', () => {
     bridgeQQEvents(1, qqClient, eventPublisher, log, instance)
     const onRecall = qqClient.on.mock.calls.find((c: any) => c[0] === 'recall')[1]
 
-    // Friend recall
-    onRecall({ chatId: '123', operatorId: '123' })
-    expect(eventPublisher.publishNotice).toHaveBeenCalledWith(expect.objectContaining({ noticeType: 'friend-recall' }))
+    // Friend recall (requires chatType === 'private')
+    onRecall({ chatId: '123', chatType: 'private', operatorId: '123' })
+    expect(eventPublisher.publishNotice).toHaveBeenCalledWith(expect.objectContaining({ noticeType: 'friend-recall', userId: '123' }))
+
+    // Group recall (even when chatId === operatorId)
+    eventPublisher.publishNotice.mockClear()
+    onRecall({ chatId: '123', chatType: 'group', operatorId: '123' })
+    expect(eventPublisher.publishNotice).toHaveBeenCalledWith(expect.objectContaining({ noticeType: 'group-recall', groupId: '123' }))
 
     // Group recall
     eventPublisher.publishNotice.mockClear()

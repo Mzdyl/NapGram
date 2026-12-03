@@ -11,9 +11,21 @@ export function pickFirstDefined(...values: any[]) {
 }
 
 export function unwrapApiResult(result: any) {
-  return result?.data && typeof result.data === 'object'
-    ? result.data
-    : result
+  if (result && typeof result === 'object' && result.data && typeof result.data === 'object') {
+    return result.data
+  }
+  return result
+}
+
+export function extractApiError(result: any): string | undefined {
+  if (!result || typeof result !== 'object')
+    return undefined
+  const failed = result.status === 'failed'
+    || result.status === 'error'
+    || (typeof result.retcode === 'number' && result.retcode !== 0)
+  if (!failed)
+    return undefined
+  return String(result.message || result.wording || result.error || `API failed (retcode=${result.retcode ?? 'unknown'})`)
 }
 
 /**
@@ -57,12 +69,15 @@ export function buildReceipt(result: any, fetchedRaw?: any): MessageReceipt {
   const time = Number(pickFirstDefined(rawResult.time, rawMessage.time, 0))
   const pktnum = Number(pickFirstDefined(rawResult.pktnum, rawResult.pktNum, rawMessage.pktnum, rawMessage.pktNum, 0))
   const senderId = pickFirstDefined(rawResult.sender_id, rawResult.user_id, rawMessage.sender_id, rawMessage.user_id, rawMessage.sender?.user_id)
+  const rawRealSeq = pickFirstDefined(raw?.real_seq, raw?.realSeq, fetchedRaw?.real_seq, fetchedRaw?.realSeq)
 
   return {
     messageId,
+    ...(messageId ? { message_id: messageId } : {}),
     timestamp: Date.now(),
     success: true,
     seq,
+    ...(rawRealSeq != null && String(rawRealSeq) !== '' ? { realSeq: String(rawRealSeq) } : {}),
     rand: pickFirstDefined(rawResult.rand, rawMessage.rand),
     time: time || undefined,
     pktnum: pktnum || undefined,

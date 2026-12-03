@@ -45,9 +45,17 @@ export interface ForwardPairRecord {
   commandPolicy?: string | null
 }
 
+export type ForwardMapChangeListener = (event: {
+  type: 'add' | 'remove' | 'reload'
+  instanceId: number
+  record?: ForwardPairRecord
+}) => void
+
 export class ForwardMap {
   private byQQ = new Map<string, ForwardPairRecord>()
   private byTG = new Map<string, ForwardPairRecord>()
+  private _version = 0
+  private changeListeners = new Set<ForwardMapChangeListener>()
 
   private constructor(
     pairs: ForwardPairRecord[],
@@ -65,6 +73,29 @@ export class ForwardMap {
     return new ForwardMap(rows as ForwardPairRecord[], instanceId)
   }
 
+  get version(): number {
+    return this._version
+  }
+
+  onChange(listener: ForwardMapChangeListener): () => void {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  private notifyChange(type: 'add' | 'remove' | 'reload', record?: ForwardPairRecord): void {
+    this._version += 1
+    for (const listener of Array.from(this.changeListeners)) {
+      try {
+        listener({ type, instanceId: this.instanceId, record })
+      }
+      catch (error) {
+        logger.warn('ForwardMap change listener error:', error)
+      }
+    }
+  }
+
   async reload() {
     const rows = await db.select().from(schema.forwardPair).where(eq(schema.forwardPair.instanceId, this.instanceId))
 
@@ -75,10 +106,17 @@ export class ForwardMap {
       this.byQQ.set(this.getQqKey(rec.qqChatType, rec.qqRoomId), rec)
       this.byTG.set(this.getTgKey(rec.tgChatId, rec.tgThreadId), rec)
     }
+    this.notifyChange('reload')
   }
 
   find(target: any) {
     if (!target) return null
+    if (typeof target === 'object' && 'qqRoomId' in target) {
+      return this.findByQQ({
+        type: (target as any).qqChatType,
+        id: (target as any).qqRoomId,
+      }) ?? null
+    }
     if (typeof target === 'object' && 'type' in target && 'id' in target) return this.findByQQ(target as QqChatTarget)
     if (typeof target === 'object' && 'uin' in target) return this.findByQQ({ type: 'private', id: (target as any).uin })
     if (typeof target === 'object' && 'gid' in target) return this.findByQQ({ type: 'group', id: (target as any).gid })
@@ -140,6 +178,7 @@ export class ForwardMap {
         .returning()
       const rec = this.normalizePairRecord(updatedArr[0] as ForwardPairRecord)
       this.refreshMaps(existingByQQ, rec)
+      this.notifyChange('add', rec)
       return rec
     }
 
@@ -161,15 +200,23 @@ export class ForwardMap {
     const rec = this.normalizePairRecord(rowArr[0] as ForwardPairRecord)
     this.byQQ.set(this.getQqKey(rec.qqChatType, rec.qqRoomId), rec)
     this.byTG.set(this.getTgKey(rec.tgChatId, rec.tgThreadId), rec)
+    this.notifyChange('add', rec)
     return rec
   }
 
-  async remove(target: string | number | bigint | QqChatTarget) {
+  async remove(target: string | number | bigint | QqChatTarget | ForwardPairRecord) {
     const rec = this.find(target)
     if (!rec) return false
     await db.delete(schema.forwardPair).where(eq(schema.forwardPair.id, rec.id))
-    this.byQQ.delete(this.getQqKey(rec.qqChatType, rec.qqRoomId))
-    this.byTG.delete(this.getTgKey(rec.tgChatId, rec.tgThreadId))
+    const qqKey = this.getQqKey(rec.qqChatType, rec.qqRoomId)
+    if (this.byQQ.get(qqKey)?.id === rec.id) {
+      this.byQQ.delete(qqKey)
+    }
+    const tgKey = this.getTgKey(rec.tgChatId, rec.tgThreadId)
+    if (this.byTG.get(tgKey)?.id === rec.id) {
+      this.byTG.delete(tgKey)
+    }
+    this.notifyChange('remove', rec)
     return true
   }
 

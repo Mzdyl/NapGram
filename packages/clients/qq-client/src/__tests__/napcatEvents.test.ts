@@ -145,3 +145,29 @@ describe('setupNapCatEvents — 好友申请 / 入群邀请', () => {
     })
   })
 })
+
+describe('setupNapCatEvents — 连接与自身信息顺序', () => {
+  it('connect 与 connection:restored 会先 await refreshSelfInfo 再 emit', async () => {
+    const client = createClient()
+    const order: string[] = []
+    const emit = mock((event: string) => {
+      order.push(`emit:${event}`)
+    })
+    const refreshSelfInfo = mock(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      order.push('refreshSelfInfo')
+    })
+
+    setupNapCatEvents({ client, logger: createLogger(), emit: emit as any, refreshSelfInfo })
+
+    await client.handlers.get('connect')!()
+    await client.handlers.get('connection:restored')!({ timestamp: 1234 })
+
+    expect(order).toEqual([
+      'refreshSelfInfo',
+      'emit:online',
+      'refreshSelfInfo',
+      'emit:connection:restored',
+    ])
+  })
+})
