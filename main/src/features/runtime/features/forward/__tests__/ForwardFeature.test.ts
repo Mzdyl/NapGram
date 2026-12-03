@@ -3165,7 +3165,7 @@ describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner
     findPairByTGWithChatType.mockResolvedValueOnce(null)
     await ubHandler(createTgMessage({ id: 50021, chat: { id: -1001982510431, type: 'supergroup' }, sender: { id: 888, isBot: true } }))
     expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
-    expect(tgBot.sendMessage).not.toHaveBeenCalled()
+    expect(tgBot.getChat).not.toHaveBeenCalled()
 
     // Another bot message is forwarded once (deduped if received again)
     const otherBotMsg = createTgMessage({ id: 5003, sender: { id: 888, isBot: true, displayName: 'OtherBot' } })
