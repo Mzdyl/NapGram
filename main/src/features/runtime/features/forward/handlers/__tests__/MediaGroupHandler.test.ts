@@ -585,4 +585,18 @@ describe('相册头部与单图一致（共享 senderHeader）', () => {
     const sent = qqClient.sendMessage.mock.calls[0][1] as any
     expect(sent.content[0].data.text).toBe('100：\n')
   })
+
+  it('saves TG->QQ mapping for every message in sorted album, not only lastMsg', async () => {
+    const saveTgToQqMapping = mock().mockResolvedValue(undefined)
+    const mapper = { saveTgToQqMapping } as any
+    const handler = new MediaGroupHandler(qqClient as any, prepareMediaForQQ, () => '00', mapper)
+    const pair = { qqRoomId: '888', qqChatType: 'group' }
+
+    await handler.handleMediaGroup(albumMsg(102), pair)
+    await handler.handleMediaGroup(albumMsg(101), pair)
+    await jest.runAllTimers()
+
+    expect(saveTgToQqMapping).toHaveBeenCalledTimes(2)
+    expect(saveTgToQqMapping.mock.calls.map((c: any[]) => c[1]?.id)).toEqual([101, 102])
+  })
 })

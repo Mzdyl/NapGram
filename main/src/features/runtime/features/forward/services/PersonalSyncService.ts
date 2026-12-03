@@ -3,13 +3,14 @@ import type { TypedForwardPair } from '../../commands/utils/ForwardPairChatType.
 import { db, sql } from '@napgram/db-kit'
 import { hashWithRuntime } from '@napgram/runtime-kit'
 import flags from '../../../../../domain/constants/flags.js'
+import { telegramSend } from '../../../../../shared/utils/index.js'
 import { getLogger } from '../../../capabilities/logging.js'
+import { invalidateForwardPairByQQCache } from '../../commands/utils/ForwardPairChatType.js'
 import {
   clearPairInactive,
   describePermanentTgChatError,
   isPairInactive,
   isPermanentTgChatError,
-  markPairInactive,
 } from './PairLifecycleService.js'
 import { normalizeAvatar } from '../utils/avatarImage.js'
 import { buildQqFriendTitle, buildQqGroupTitle, normalizeDisplayName } from './TgTitle.js'
@@ -58,6 +59,24 @@ async function fetchBuffer(url: string): Promise<Uint8Array> {
 export function isNameLocked(pair: { flags?: number | null }, instance?: { flags?: number | null }): boolean {
   const merged = Number(pair?.flags ?? 0) | Number(instance?.flags ?? 0)
   return (merged & flags.NAME_LOCKED) !== 0
+}
+
+function isBotPermissionError(error: unknown): boolean {
+  const text = String((error as any)?.message ?? (error as any)?.description ?? error ?? '')
+  return /CHAT_ADMIN_REQUIRED|CHAT_WRITE_FORBIDDEN|RIGHT_FORBIDDEN|ADMIN_REQUIRED|no permission|not enough rights|not.*admin/i.test(text)
+}
+
+function toAbsRoomId(qqRoomId: unknown): string {
+  const raw = String(qqRoomId ?? '').trim()
+  if (!raw)
+    return ''
+  try {
+    const val = BigInt(raw)
+    return (val < 0n ? -val : val).toString()
+  }
+  catch {
+    return raw.replace(/^-/, '')
+  }
 }
 
 export class PersonalSyncService {
@@ -117,32 +136,36 @@ export class PersonalSyncService {
     if (!all.length)
       return
 
-    let skippedInactive = 0
+    let needReload = false
+    const deletedPairIds = await this.reconcileMemberships(all)
+    if (deletedPairIds.size > 0)
+      needReload = true
+
     for (const pair of all) {
       const typedPair = pair as TypedForwardPair
       if (typedPair.instanceId !== this.instance.id)
+        continue
+      if (deletedPairIds.has(typedPair.id))
         continue
 
       if (typedPair.qqChatType !== 'private' && !typedPair.autoCreated)
         continue
 
-      // 已经标记失效的配对（TG 群被解散 / bot 被踢 / 没权限）：跳过，别每轮再撞同一个死目标。
-      // 用户删群后这里以前会永远重试：30 分钟 20 条 `CHANNEL_PRIVATE`，日志全是噪声。
-      // 恢复走 syncPairById（重新绑定/重建群后由 provisioner 触发）——成功即清标记。
-      if (isPairInactive(typedPair)) {
-        skippedInactive += 1
-        continue
-      }
-
       try {
-        await this.syncPair(typedPair)
+        const result = await this.syncPair(typedPair)
+        if (result.deleted)
+          needReload = true
       }
       catch (error) {
         logger.warn({ error, pairId: pair.id }, 'Failed to sync pair')
       }
     }
-    if (skippedInactive)
-      logger.debug({ skipped: skippedInactive }, 'Skipped pairs marked inactive during personal sync')
+
+    if (needReload) {
+      await (this.forwardMap as any)?.reload?.().catch?.((err: unknown) => {
+        logger.debug({ err }, 'Failed to reload forward map after personal sync cleanup')
+      })
+    }
     logger.debug('Personal mode synchronization completed')
   }
 
@@ -173,29 +196,46 @@ export class PersonalSyncService {
     if (!pair || pair.instanceId !== this.instance.id)
       return false
 
-    await this.syncPair(pair)
+    const result = await this.syncPair(pair)
+    if (result.deleted) {
+      await (this.forwardMap as any)?.reload?.().catch?.((err: unknown) => {
+        logger.debug({ err }, 'Failed to reload forward map after pair deletion')
+      })
+      return false
+    }
     return true
   }
 
-  private async syncPair(pair: TypedForwardPair) {
+  private async syncPair(pair: TypedForwardPair): Promise<{ deleted: boolean }> {
     const tgBot = this.instance.tgBot
     if (!tgBot)
-      return
+      return { deleted: false }
 
     const tgChatId = Number(pair.tgChatId)
+    const userBot = this.instance.tgUserBot
     let tgChat
     try {
       tgChat = await tgBot.getChat(tgChatId)
     }
     catch (error) {
-      // 会话被解散 / bot 被踢 / 没权限：重试一万次也还是 CHANNEL_PRIVATE。
-      // 标记过期配对后直接结束本轮；瞬时错误（FLOOD_WAIT / 网络 / 5xx）照旧抛出，下一轮再来。
-      if (await this.markChatUnreachable(pair, error))
-        return
-      throw error
+      if (isBotPermissionError(error) && userBot?.isOnline && typeof (userBot as any).getChat === 'function') {
+        try {
+          tgChat = await (userBot as any).getChat(tgChatId)
+        }
+        catch (userBotError) {
+          if (await this.deleteUnreachablePair(pair, userBotError))
+            return { deleted: true }
+          throw userBotError
+        }
+      }
+      else {
+        if (await this.deleteUnreachablePair(pair, error))
+          return { deleted: true }
+        throw error
+      }
     }
     if (!tgChat)
-      return
+      return { deleted: false }
 
     // 会话读得到 = 之前的「不可访问」已经过期（用户重建了群 / 重新绑定了 bot）：清掉失效标记。
     if (isPairInactive(pair)) {
@@ -225,7 +265,19 @@ export class PersonalSyncService {
           logger.info(`Updated TG title to: ${expectedTitle} for pair ${pair.id}`)
         }
         catch (err) {
-          logger.warn({ err, expectedTitle }, 'Failed to sync title to Telegram')
+          if (isBotPermissionError(err) && userBot?.isOnline && typeof (userBot as any).getChat === 'function') {
+            try {
+              const userChat = await (userBot as any).getChat(tgChatId)
+              await userChat?.editTitle?.(expectedTitle)
+              logger.info(`Updated TG title via UserBot to: ${expectedTitle} for pair ${pair.id}`)
+            }
+            catch (userErr) {
+              logger.warn({ err: userErr, expectedTitle }, 'Failed to sync title to Telegram')
+            }
+          }
+          else {
+            logger.warn({ err, expectedTitle }, 'Failed to sync title to Telegram')
+          }
         }
       }
     }
@@ -257,7 +309,18 @@ export class PersonalSyncService {
             // `400 PHOTO_CROP_SIZE_SMALL`，所以先量尺寸、必要时放大再传。
             // 量不出来（损坏图）就按原样尝试，退化成本次修复前的行为。
             const upload = await this.prepareAvatarPayload(pair.id, avatarBuffer)
-            await tgChat.setProfilePhoto(upload)
+            try {
+              await tgChat.setProfilePhoto(upload)
+            }
+            catch (err) {
+              if (isBotPermissionError(err) && userBot?.isOnline && typeof (userBot as any).getChat === 'function') {
+                const userChat = await (userBot as any).getChat(tgChatId)
+                await userChat?.setProfilePhoto?.(upload)
+              }
+              else {
+                throw err
+              }
+            }
             await this.writeAvatarHash(pair.id, hash)
             this.avatarRetryAfter.delete(cacheKey)
             logger.info(`Updated TG photo from QQ avatar for pair ${pair.id}`)
@@ -270,6 +333,7 @@ export class PersonalSyncService {
       this.avatarRetryAfter.set(String(pair.id), Date.now() + AVATAR_FAILURE_COOLDOWN_MS)
       logger.debug({ err, pairId: pair.id }, 'Failed to sync avatar photo')
     }
+    return { deleted: false }
   }
 
   /**
@@ -295,32 +359,173 @@ export class PersonalSyncService {
   }
 
   /**
-   * 同步侧的不可恢复错误（`CHANNEL_PRIVATE` 那类）：把配对标记失效 + 一条 warn。
+   * 同步侧的不可恢复错误（`CHANNEL_PRIVATE` 那类）：删除失效配对行（`Message` 历史不动）。
    *
-   * 只标记、不删配对：用户删群是正常操作，`Message` 历史必须留着；
-   * 之后想恢复，重新绑定或重建群再走一次同步即可（见 {@link syncPairById}）。
-   *
-   * @returns true = 已按永久失效处理（调用方不要再往上报）
+   * @returns true = 已按永久失效删除（调用方不要再往上报）
    */
-  private async markChatUnreachable(pair: TypedForwardPair, error: unknown): Promise<boolean> {
+  private async deleteUnreachablePair(pair: TypedForwardPair, error: unknown): Promise<boolean> {
     if (!isPermanentTgChatError(error))
       return false
 
     const reason = describePermanentTgChatError(error) ?? 'TG_CHAT_UNAVAILABLE'
-    const alreadyInactive = isPairInactive(pair)
-    const marked = await markPairInactive(pair, reason)
-    if (!alreadyInactive || marked) {
-      logger.warn(
-        {
-          pairId: pair.id,
-          tgChatId: String(pair.tgChatId),
-          reason,
-          error: (error as any)?.message ?? error,
-        },
-        `配对被标记失效：TG 会话不可访问（${reason}），请重新绑定或删除`,
-      )
-    }
+    const deleted = await this.deleteForwardPairRow(pair)
+    logger.warn(
+      {
+        pairId: pair.id,
+        tgChatId: String(pair.tgChatId),
+        reason,
+        deleted,
+        error: (error as any)?.message ?? error,
+      },
+      `配对已清理删除：TG 会话不可访问（${reason}），历史消息已保留`,
+    )
     return true
+  }
+
+  private async deleteForwardPairRow(pair: TypedForwardPair): Promise<boolean> {
+    try {
+      const res = await db.execute(sql`
+        DELETE FROM "ForwardPair"
+        WHERE "id" = ${pair.id}
+        RETURNING "id"
+      `)
+      invalidateForwardPairByQQCache(this.instance.id, pair.qqRoomId, pair.qqChatType)
+      const rows = Array.isArray(res) ? res : ((res as any)?.rows ?? [])
+      return rows.length > 0
+    }
+    catch (err) {
+      logger.warn({ err, pairId: pair.id }, 'Failed to delete dead ForwardPair row')
+      return false
+    }
+  }
+
+  private async reconcileMemberships(all: TypedForwardPair[]): Promise<Set<number>> {
+    const deletedIds = new Set<number>()
+    const client = this.qqClient as any
+    if (!client)
+      return deletedIds
+
+    let groupIdSet: Set<string> | undefined
+    if (typeof client.getGroupList === 'function') {
+      try {
+        const groups = await client.getGroupList()
+        if (Array.isArray(groups)) {
+          const canReconcile = groups.length > 0
+            || (typeof client.isOnline === 'function' && (await client.isOnline().catch(() => false)) === true)
+          if (canReconcile) {
+            groupIdSet = new Set(
+              groups
+                .map((g: any) => toAbsRoomId(g?.id ?? g?.group_id ?? g?.groupId))
+                .filter(Boolean),
+            )
+          }
+        }
+      }
+      catch (err) {
+        logger.debug({ err }, 'Failed to fetch QQ group list for reconciliation, skipping')
+      }
+    }
+
+    let friendIdSet: Set<string> | undefined
+    if (typeof client.getFriendList === 'function') {
+      try {
+        const friends = await client.getFriendList()
+        if (Array.isArray(friends)) {
+          const canReconcile = friends.length > 0
+            || (typeof client.isOnline === 'function' && (await client.isOnline().catch(() => false)) === true)
+          if (canReconcile) {
+            friendIdSet = new Set(
+              friends
+                .map((f: any) => toAbsRoomId(f?.id ?? f?.user_id ?? f?.userId ?? f?.uin))
+                .filter(Boolean),
+            )
+          }
+        }
+      }
+      catch (err) {
+        logger.debug({ err }, 'Failed to fetch QQ friend list for reconciliation, skipping')
+      }
+    }
+
+    if (!groupIdSet && !friendIdSet)
+      return deletedIds
+
+    for (const pair of all) {
+      if (pair.instanceId !== this.instance.id)
+        continue
+      const qqChatType = String(pair.qqChatType ?? 'group')
+      if (qqChatType === 'channel')
+        continue
+
+      const absRoomId = toAbsRoomId(pair.qqRoomId)
+      if (!absRoomId)
+        continue
+
+      const isMissingGroup = qqChatType !== 'private' && groupIdSet && !groupIdSet.has(absRoomId)
+      const isMissingFriend = qqChatType === 'private' && friendIdSet && !friendIdSet.has(absRoomId)
+      if (!isMissingGroup && !isMissingFriend)
+        continue
+
+      const prefix = isMissingGroup ? '[已解散] ' : '[已删除好友] '
+      await this.prefixReachableTgTitle(pair, prefix)
+      const deleted = await this.deleteForwardPairRow(pair)
+      if (deleted) {
+        deletedIds.add(pair.id)
+        await this.notifyOwnerPairRemoved(pair, isMissingGroup ? 'group' : 'private')
+      }
+    }
+
+    return deletedIds
+  }
+
+  private async prefixReachableTgTitle(pair: TypedForwardPair, prefix: string): Promise<void> {
+    if (isNameLocked(pair, this.instance))
+      return
+
+    const tgChatId = Number(pair.tgChatId)
+    const candidates = [
+      this.instance.tgBot,
+      this.instance.tgUserBot?.isOnline ? this.instance.tgUserBot : undefined,
+    ]
+    for (const agent of candidates) {
+      if (!agent || typeof (agent as any).getChat !== 'function')
+        continue
+      try {
+        const chat: any = await (agent as any).getChat(tgChatId)
+        const title = String(chat?.chat?.title ?? chat?.title ?? '')
+        if (!title || typeof chat?.editTitle !== 'function')
+          continue
+        if (title.startsWith('[已'))
+          return
+        await chat.editTitle(`${prefix}${title}`)
+        return
+      }
+      catch (err) {
+        logger.debug({ err, pairId: pair.id }, 'Failed to prefix TG title during reconciliation')
+      }
+    }
+  }
+
+  private async notifyOwnerPairRemoved(pair: TypedForwardPair, kind: 'group' | 'private'): Promise<void> {
+    try {
+      const ownerId = Number((this.instance as any).owner ?? 0)
+      const tgBot = this.instance.tgBot
+      if (!ownerId || !tgBot || typeof tgBot.sendText !== 'function')
+        return
+      if ((Number((this.instance as any).flags ?? 0) & flags.DISABLE_ERROR_NOTIFY) !== 0)
+        return
+
+      const targetLabel = kind === 'group'
+        ? `QQ 群 ${pair.qqRoomId.toString()} 已解散或已退群`
+        : `QQ 好友 ${pair.qqRoomId.toString()} 已删除`
+      const text = `⚠️ 【配对已清理】${targetLabel}，配对 #${pair.id} 已删除（TG：${pair.tgChatId.toString()}）。历史消息保留。`
+      await tgBot.sendText(telegramSend.normalizeTelegramChatId(ownerId) as any, text, {
+        linkPreview: { disable: true },
+      } as any)
+    }
+    catch (err) {
+      logger.debug({ err, pairId: pair.id }, 'Failed to notify owner after reconciliation deletion')
+    }
   }
 
   /** 检查 QQ 客户端是否已建立连接且账号在线；未实现探活接口的测试替身默认放行。 */
@@ -349,7 +554,11 @@ export class PersonalSyncService {
       const info = isPrivate
         ? await this.qqClient.getFriendInfo(qqRoomId)
         : await this.qqClient.getGroupInfo(qqRoomId)
-      liveName = normalizeDisplayName(info?.name)
+      const rawName = (info as any)?.remark
+        || (info as any)?.groupRemark
+        || (info as any)?.group_remark
+        || info?.name
+      liveName = normalizeDisplayName(rawName)
     }
     catch (err) {
       logger.debug({ err, qqRoomId, qqChatType: pair.qqChatType }, 'Failed to get display name from QQ')
@@ -358,9 +567,29 @@ export class PersonalSyncService {
     if (!liveName)
       return null
 
+    if (liveName !== (pair.qqDisplayName ?? '')) {
+      pair.qqDisplayName = liveName
+      await this.persistQqDisplayName(pair.id, liveName)
+    }
+
     return isPrivate
       ? buildQqFriendTitle(liveName, qqRoomId)
       : buildQqGroupTitle(liveName, qqRoomId)
+  }
+
+  private async persistQqDisplayName(pairId: number, liveName: string): Promise<void> {
+    try {
+      if (typeof db?.execute === 'function') {
+        await db.execute(sql`
+          UPDATE "ForwardPair"
+          SET "qqDisplayName" = ${liveName}
+          WHERE "id" = ${pairId}
+        `)
+      }
+    }
+    catch (err) {
+      logger.debug({ err, pairId }, 'Failed to persist qqDisplayName backfill')
+    }
   }
 
   private async readAvatarHash(pairId: number): Promise<string | null> {

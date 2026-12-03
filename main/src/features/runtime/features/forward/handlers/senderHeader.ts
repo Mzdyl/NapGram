@@ -39,6 +39,8 @@ export interface SenderHeaderInput {
   showHeader: boolean
   /** 没有真实正文时的动作描述（「发来一张图片」）；有正文就传空 */
   actionText?: string
+  /** HIDE_ALL_QQ_NUMBER 置位时隐藏数字 ID 回退 */
+  hideQqNumber?: boolean
   /**
    * 头像卡渲染器：`QQ_HEADER_IMAGE` 置位的群会话由调用方提供（见 renderHeaderImageSegment）。
    * 不传 / 返回 undefined 都退回文字头。
@@ -58,10 +60,12 @@ export function resolveQqChatType(pair: any): 'private' | 'group' | 'channel' {
  * 显示名：`sender.name` → `sender.id` → 「未知用户」。
  * 以前相册直接读 `sender.name`，昵称缺失时会发出一个「:」开头的空头。
  */
-export function resolveSenderName(unified: UnifiedMessage): string {
+export function resolveSenderName(unified: UnifiedMessage, hideQqNumber = false): string {
   const name = String(unified?.sender?.name ?? '').trim()
   if (name)
     return name
+  if (hideQqNumber)
+    return '未知用户'
   const id = String(unified?.sender?.id ?? '').trim()
   return id || '未知用户'
 }
@@ -70,10 +74,10 @@ export function resolveSenderName(unified: UnifiedMessage): string {
  * 昵称标签：带「转发自 X」（来源由 converter 写进 `metadata.forwardedFrom`，
  * 老路径可能落在 `senderLabel` 上）。
  */
-export function resolveSenderLabel(unified: UnifiedMessage): string {
+export function resolveSenderLabel(unified: UnifiedMessage, hideQqNumber = false): string {
   const forwardedFrom = (unified?.metadata?.forwardedFrom ?? (unified as any)?.senderLabel) as string | undefined
   const source = typeof forwardedFrom === 'string' ? forwardedFrom.trim() : ''
-  const name = resolveSenderName(unified)
+  const name = resolveSenderName(unified, hideQqNumber)
   return source ? `${name} 转发自 ${source}` : name
 }
 
@@ -81,8 +85,8 @@ export function resolveSenderLabel(unified: UnifiedMessage): string {
  * 纯文本头：`名字：` + 可选动作描述，`\n` 结尾。
  * 返回 `名字：\n`（无动作）或 `名字：\n发来一张图片`（有动作），与单条消息的历史逐字一致。
  */
-export function buildSenderHeaderText(unified: UnifiedMessage, actionText?: string): string {
-  const label = `${resolveSenderLabel(unified)}${SENDER_HEADER_SEPARATOR}`
+export function buildSenderHeaderText(unified: UnifiedMessage, actionText?: string, hideQqNumber = false): string {
+  const label = `${resolveSenderLabel(unified, hideQqNumber)}${SENDER_HEADER_SEPARATOR}`
   const action = String(actionText ?? '').trim()
   return action ? `${label}\n${action}` : `${label}\n`
 }
@@ -369,7 +373,7 @@ export async function buildSenderHeader(input: SenderHeaderInput): Promise<Sende
 
   return {
     imageSegment,
-    text: imageSegment ? '' : buildSenderHeaderText(input.unified, input.actionText),
+    text: imageSegment ? '' : buildSenderHeaderText(input.unified, input.actionText, input.hideQqNumber),
   }
 }
 
@@ -390,10 +394,12 @@ export interface PairSenderHeaderInput {
  */
 export async function buildPairSenderHeader(input: PairSenderHeaderInput): Promise<SenderHeader> {
   const { pair, unified, actionText, getNicknameMode, instance, headerImage } = input
+  const hideQqNumber = ((Number(pair?.flags ?? 0) | Number(instance?.flags ?? 0)) & flags.HIDE_ALL_QQ_NUMBER) !== 0
   return await buildSenderHeader({
     unified,
     showHeader: getNicknameMode(pair)?.[1] === '1',
     actionText,
+    hideQqNumber,
     renderHeaderImage: headerImage && shouldUseHeaderImage(pair, instance)
       ? u => renderHeaderImageSegment({ unified: u, headerImage, instance, pair })
       : undefined,

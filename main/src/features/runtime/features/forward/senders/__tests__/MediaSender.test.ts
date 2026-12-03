@@ -604,4 +604,38 @@ describe('mediaSender / 位置坐标系', () => {
     expect(media.longitude).toBe(nyc.longitude)
     expect(String(chat.client.sendMedia.mock.calls[0][2].caption)).toBe('User: ')
   })
+
+  it('calls resolveMediaInput on group items and splits batches >40MB while returning all sent messages', async () => {
+    const { extractSentTelegramMessages } = await import('../MediaSender.js')
+    const bigBufA = new Uint8Array(25 * 1024 * 1024)
+    const bigBufB = new Uint8Array(25 * 1024 * 1024)
+    const localNormalizer = {
+      resolveMediaInput: mock(async (media: any) => media.data.file),
+      normalizeInputFile: mock(async (src: any, name: string) => ({ data: src, fileName: name })),
+      isGifMedia: mock(() => false),
+      ensureTelegramPhotoCompatible: mock(async input => input),
+    }
+    const sender = new MediaSender(localNormalizer as any, richHeaderBuilder as any)
+    const chat = {
+      id: 1,
+      client: {
+        sendMediaGroup: mock().mockResolvedValueOnce([{ id: 101 }]).mockResolvedValueOnce([{ id: 102 }]),
+        sendMedia: mock().mockResolvedValue({ id: 202 }),
+      },
+    }
+
+    const res = await sender.sendMediaGroup(
+      chat as any,
+      [
+        { type: 'image', data: { file: bigBufA, fileName: 'a.jpg' } } as any,
+        { type: 'image', data: { file: bigBufB, fileName: 'b.jpg' } } as any,
+      ],
+      'hello',
+    )
+
+    expect(localNormalizer.resolveMediaInput).toHaveBeenCalledTimes(2)
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(res).toEqual({ id: 202 })
+    expect(extractSentTelegramMessages(res)).toHaveLength(2)
+  })
 })

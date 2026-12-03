@@ -372,4 +372,16 @@ describe('头衔：群主 / 管理员', () => {
     expect(headerImage.render).toHaveBeenCalledTimes(1)
     expect('title' in headerImage.render.mock.calls[0][0]).toBe(false)
   })
+
+  it('HIDE_ALL_QQ_NUMBER 置位时回退匿名而不暴露 QQ 号', async () => {
+    const pair = { qqChatType: 'group', flags: 65536 }
+    const msg = unified({ sender: { id: '123456789', name: '' } })
+    const header = await senderHeader.buildPairSenderHeader({
+      pair,
+      unified: msg,
+      getNicknameMode: nickname('01'),
+    })
+    expect(header.text).toBe('未知用户：\n')
+    expect(header.text).not.toContain('123456789')
+  })
 })

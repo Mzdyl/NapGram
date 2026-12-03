@@ -644,10 +644,16 @@ describe('personalSyncService', () => {
 
 /* ---------- TG 群被解散：永久失效 → 跳过 → 恢复 ---------- */
 
-const markStatements = () =>
+const deleteStatements = () =>
   dbMocks.executed.filter((query: any) => {
     const text = String(query?.__sql ?? '')
-    return text.includes('UPDATE "ForwardPair"') && text.includes('|')
+    return text.includes('DELETE FROM "ForwardPair"')
+  })
+
+const backfillStatements = () =>
+  dbMocks.executed.filter((query: any) => {
+    const text = String(query?.__sql ?? '')
+    return text.includes('UPDATE "ForwardPair"') && text.includes('"qqDisplayName"')
   })
 
 const clearStatements = () =>
@@ -692,28 +698,34 @@ beforeEach(() => {
   })
 })
 
-describe('personalSyncService — TG 会话不可访问', () => {
-  it('marks the pair inactive on CHANNEL_PRIVATE and never retries it', async () => {
+describe('personalSyncService — TG 会话不可访问与成员核对', () => {
+  it('deletes the dead ForwardPair row on CHANNEL_PRIVATE (never touching Message)', async () => {
     const getChat = mock().mockRejectedValue(new Error('Telegram API error 400: CHANNEL_PRIVATE'))
     const pair = dissolvedPair()
-    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const reload = mock().mockResolvedValue(undefined)
+    const forwardMap = { getAll: mock().mockReturnValue([pair]), reload } as any
     const service = new PersonalSyncService(personalInstance({ getChat }), forwardMap, {} as any)
 
     await service.syncAll()
 
-    // 标记：内存里的配对记录 + 库里那一笔
-    expect(isPairInactive(pair)).toBe(true)
-    expect(pair.flags & PAIR_INACTIVE_FLAG).toBe(PAIR_INACTIVE_FLAG)
-    expect(markStatements()).toHaveLength(1)
-    expect(markStatements()[0].values).toContain(PAIR_INACTIVE_FLAG)
-    // 有一条说清楚「为什么、去哪修」的 warn
-    expect(warnTexts().some(text => text.includes('配对被标记失效') && text.includes('CHANNEL_PRIVATE'))).toBe(true)
+    expect(deleteStatements()).toHaveLength(1)
+    expect(deleteStatements().some(q => String(q.__sql).includes('Message'))).toBe(false)
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(warnTexts().some(text => text.includes('配对已清理删除') && text.includes('CHANNEL_PRIVATE'))).toBe(true)
+  })
 
-    // 下一轮：直接跳过，不再对同一个死目标发 RPC
-    getChat.mockClear()
+  it('cleans up pre-existing PAIR_INACTIVE_FLAG pairs when CHANNEL_PRIVATE is confirmed on syncAll', async () => {
+    const getChat = mock().mockRejectedValue(new Error('Telegram API error 400: CHANNEL_PRIVATE'))
+    const pair = dissolvedPair({ flags: PAIR_INACTIVE_FLAG })
+    const reload = mock().mockResolvedValue(undefined)
+    const forwardMap = { getAll: mock().mockReturnValue([pair]), reload } as any
+    const service = new PersonalSyncService(personalInstance({ getChat }), forwardMap, {} as any)
+
     await service.syncAll()
-    expect(getChat).not.toHaveBeenCalled()
-    expect(markStatements()).toHaveLength(1)
+
+    expect(getChat).toHaveBeenCalledTimes(1)
+    expect(deleteStatements()).toHaveLength(1)
+    expect(reload).toHaveBeenCalledTimes(1)
   })
 
   it('keeps retrying transient errors and leaves the flags alone', async () => {
@@ -724,9 +736,8 @@ describe('personalSyncService — TG 会话不可访问', () => {
 
     await service.syncAll()
     expect(isPairInactive(pair)).toBe(false)
-    expect(markStatements()).toHaveLength(0)
+    expect(deleteStatements()).toHaveLength(0)
 
-    // 瞬时错误照旧每轮重试（原行为不变）
     await service.syncAll()
     expect(getChat).toHaveBeenCalledTimes(2)
     expect(warnTexts()).toContain('Failed to sync pair')
@@ -744,18 +755,109 @@ describe('personalSyncService — TG 会话不可访问', () => {
     const qqClient = { getGroupInfo: mock().mockResolvedValue({ name: '被解散的群' }) } as any
     const service = new PersonalSyncService(personalInstance({ getChat }), forwardMap, qqClient)
 
-    // 失效配对在整点轮询里被跳过
     await service.syncAll()
-    expect(getChat).not.toHaveBeenCalled()
-
-    // 用户重建群并重新绑定 → provisioner 走 syncPairById
-    expect(await service.syncPairById(173)).toBe(true)
+    expect(getChat).toHaveBeenCalledTimes(1)
     expect(isPairInactive(pair)).toBe(false)
     expect(pair.flags & PAIR_INACTIVE_FLAG).toBe(0)
     expect(clearStatements()).toHaveLength(1)
+  })
 
-    // 标记清掉之后，整点轮询重新接手这一对
+  it('backfills qqDisplayName in DB when live QQ display name differs', async () => {
+    const tgChat = {
+      chat: { title: 'QQ 好友 新备注' },
+      editTitle: mock().mockResolvedValue(undefined),
+      setProfilePhoto: mock().mockResolvedValue(undefined),
+    }
+    const pair = dissolvedPair({ qqChatType: 'private', qqRoomId: BigInt(22222), qqDisplayName: '旧名字' })
+    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const qqClient = { getFriendInfo: mock().mockResolvedValue({ name: '新备注', remark: '新备注' }) } as any
+    const service = new PersonalSyncService(personalInstance({ getChat: mock().mockResolvedValue(tgChat) }), forwardMap, qqClient)
+
     await service.syncAll()
-    expect(getChat).toHaveBeenCalledTimes(2)
+
+    expect(pair.qqDisplayName).toBe('新备注')
+    expect(backfillStatements()).toHaveLength(1)
+    expect(backfillStatements()[0].values).toEqual(['新备注', 173])
+  })
+
+  it('falls back to tgUserBot when tgBot fails due to bot permission error', async () => {
+    const userEditTitle = mock().mockResolvedValue(undefined)
+    const userSetPhoto = mock().mockResolvedValue(undefined)
+    const tgBot = {
+      getChat: mock().mockRejectedValue(new Error('CHAT_ADMIN_REQUIRED')),
+    }
+    const tgUserBot = {
+      isOnline: true,
+      getChat: mock().mockResolvedValue({
+        chat: { title: 'old' },
+        editTitle: userEditTitle,
+        setProfilePhoto: userSetPhoto,
+      }),
+    }
+    const instance = { id: 7, workMode: 'personal', tgUserBot, tgBot } as any
+    const pair = dissolvedPair({ qqDisplayName: '被解散的群' })
+    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const qqClient = { getGroupInfo: mock().mockResolvedValue({ name: '被解散的群' }) } as any
+
+    const service = new PersonalSyncService(instance, forwardMap, qqClient)
+    await service.syncAll()
+
+    expect(tgUserBot.getChat).toHaveBeenCalled()
+    expect(userEditTitle).toHaveBeenCalledWith('QQ 群 被解散的群')
+  })
+
+  it('reconciles missing QQ groups and friends (both manual and autoCreated) with safety guards', async () => {
+    const editTitle = mock().mockResolvedValue(undefined)
+    const sendText = mock().mockResolvedValue(undefined)
+    const tgBot = {
+      sendText,
+      getChat: mock().mockImplementation(async (chatId: number) => ({
+        chat: { title: chatId === -100111 ? 'QQ 群 Active' : '原群标题' },
+        editTitle,
+        setProfilePhoto: mock().mockResolvedValue(undefined),
+      })),
+    }
+    const instance = { id: 7, owner: 900, workMode: 'personal', tgUserBot: { isOnline: true }, tgBot } as any
+    const manualGroup = dissolvedPair({ id: 201, qqChatType: 'group', autoCreated: false, qqRoomId: BigInt(88888), tgChatId: BigInt(-100888) })
+    const missingFriend = dissolvedPair({ id: 202, qqChatType: 'private', autoCreated: true, qqRoomId: BigInt(99999), tgChatId: BigInt(-100999) })
+    const lockedGroup = dissolvedPair({ id: 203, qqChatType: 'group', autoCreated: false, flags: 131072, qqRoomId: BigInt(77777), tgChatId: BigInt(-100777) })
+    const activeGroup = dissolvedPair({ id: 204, qqChatType: 'group', autoCreated: true, qqRoomId: BigInt(11111), tgChatId: BigInt(-100111), qqDisplayName: 'Active' })
+    const reload = mock().mockResolvedValue(undefined)
+    const forwardMap = { getAll: mock().mockReturnValue([manualGroup, missingFriend, lockedGroup, activeGroup]), reload } as any
+    const qqClient = {
+      isOnline: mock().mockResolvedValue(true),
+      getGroupList: mock().mockResolvedValue([{ id: '11111', name: 'Active' }]),
+      getFriendList: mock().mockResolvedValue([{ id: '12345', name: 'AliveFriend' }]),
+      getGroupInfo: mock().mockResolvedValue({ name: 'Active' }),
+    } as any
+
+    const service = new PersonalSyncService(instance, forwardMap, qqClient)
+    await service.syncAll()
+
+    // 3 dead pairs deleted, active pair kept
+    expect(deleteStatements()).toHaveLength(3)
+    expect(deleteStatements().map(q => q.values[0])).toEqual([201, 202, 203])
+    expect(editTitle).toHaveBeenCalledWith('[已解散] 原群标题')
+    expect(editTitle).toHaveBeenCalledWith('[已删除好友] 原群标题')
+    // lockedGroup (203) had NAME_LOCKED so editTitle was called only twice (for 201 and 202)
+    expect(editTitle).toHaveBeenCalledTimes(2)
+    expect(sendText).toHaveBeenCalledTimes(3)
+    expect(reload).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips membership reconciliation if getGroupList returns empty without explicit isOnline() === true', async () => {
+    const pair = dissolvedPair({ id: 301, qqChatType: 'group', autoCreated: true, qqRoomId: BigInt(88888) })
+    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+    const qqClient = {
+      getGroupList: mock().mockResolvedValue([]),
+      getGroupInfo: mock().mockResolvedValue({ name: '被解散的群' }),
+    } as any
+    const tgBot = {
+      getChat: mock().mockResolvedValue({ chat: { title: 'QQ 群 被解散的群' }, editTitle: mock(), setProfilePhoto: mock() }),
+    }
+    const service = new PersonalSyncService(personalInstance(tgBot), forwardMap, qqClient)
+    await service.syncAll()
+
+    expect(deleteStatements()).toHaveLength(0)
   })
 })

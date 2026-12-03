@@ -78,6 +78,7 @@ const {
   PairLifecycleService,
   PAIR_INACTIVE_FLAG,
   PAIR_DEGRADED_FLAG,
+  PAIR_LIFECYCLE_HARD_STOP_FLAG,
   clearPairInactive,
   describePermanentTgChatError,
   isPairDegraded,
@@ -229,40 +230,42 @@ describe('PairLifecycleService — TG side', () => {
     expect(selects()).toBe(afterFirstLookup + 1)
   })
 
-  it('marks the pair instead of deleting it, and never touches Message', async () => {
+  it('deletes the pair row by default, and never touches Message', async () => {
     dbMocks.rows = [pairRow()]
     const forwardMap = createForwardMap()
     const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot())
 
     const results = await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
 
-    expect(results).toEqual([{ pairId: 11, side: 'tg', cause: 'tg-bot-removed', action: 'marked' }])
+    expect(results).toEqual([{ pairId: 11, side: 'tg', cause: 'tg-bot-removed', action: 'deleted' }])
     expect(sqlStatements()).toHaveLength(1)
-    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
-    expect(sqlStatements()[0]).toContain('"flags"')
-    expect(sqlStatements().some(s => s.includes('DELETE'))).toBe(false)
+    expect(sqlStatements()[0]).toContain('DELETE FROM "ForwardPair"')
     expect(sqlStatements().some(s => s.includes('Message'))).toBe(false)
     expect(forwardMap.reload).toHaveBeenCalledTimes(1)
     expect(eventPublisherMocks.publishNotice).toHaveBeenCalledTimes(1)
   })
 
-  it('writes PAIR_INACTIVE plus the "both directions off" bits', async () => {
+  it('writes PAIR_INACTIVE plus PAIR_LIFECYCLE_HARD_STOP_FLAG when hardDelete is false', async () => {
     dbMocks.rows = [pairRow()]
     const forwardMap = createForwardMap()
-    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot())
+    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot(), { hardDelete: false })
 
     await service.handleTgChatUnavailable('-1002002')
 
     const values = dbMocks.executed[0].values as number[]
     expect(values[0] & PAIR_INACTIVE_FLAG).toBe(PAIR_INACTIVE_FLAG)
-    expect(values[0] & 1).toBe(1) // DISABLE_FORWARD
-    expect(values[0] & 2).toBe(2) // DISABLE_TG2Q
+    expect(values[0] & PAIR_LIFECYCLE_HARD_STOP_FLAG).toBe(PAIR_LIFECYCLE_HARD_STOP_FLAG)
+    expect(values[0] & 1).toBe(0) // does NOT poison user DISABLE_FORWARD
+    expect(values[0] & 2).toBe(0) // does NOT poison user DISABLE_TG2Q
   })
 
-  it('is idempotent: an already marked pair is skipped and no side effect runs', async () => {
+  it('is idempotent when hardDelete is false: an already marked pair is skipped and no side effect runs', async () => {
     dbMocks.rows = [pairRow({ flags: PAIR_INACTIVE_FLAG })]
     const tgBot = createTgBot()
-    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, {
+      hardDelete: false,
+      retitleTgChat: true,
+    })
 
     const results = await service.handleTgChatUnavailable(-1002002, 'tg-bot-removed')
 
@@ -333,26 +336,74 @@ describe('PairLifecycleService — QQ side', () => {
     expect(dbMocks.executed).toHaveLength(0)
   })
 
-  it('retitles the still-alive TG chat when the QQ target is gone', async () => {
+  it('prefixes the still-alive TG chat when the QQ target is gone', async () => {
     dbMocks.rows = [pairRow()]
     const editTitle = mock().mockResolvedValue(undefined)
     const tgBot = createTgBot({
       getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群' }, editTitle }),
     })
-    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot)
 
     await service.handleQqChatUnavailable('30003', 7, 'qq-bot-removed')
 
-    expect(editTitle).toHaveBeenCalledWith('NapGram 群 [已失效]')
+    expect(editTitle).toHaveBeenCalledWith('[已退群] NapGram 群')
   })
 
-  it('does not retitle twice', async () => {
+  it('prefixes [已解散] on disband and [已删除好友] on friend removal, skipping NAME_LOCKED and already-prefixed titles', async () => {
+    dbMocks.rows = [pairRow()]
+    const editTitle = mock().mockResolvedValue(undefined)
+    const tgBot = createTgBot({
+      getChat: mock()
+        .mockResolvedValueOnce({ chat: { title: '测试群' }, editTitle })
+        .mockResolvedValueOnce({ chat: { title: '[已退群] 测试群' }, editTitle })
+        .mockResolvedValueOnce({ chat: { title: '好友群' }, editTitle }),
+    })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot)
+
+    await service.handleQqChatUnavailable('30003', 7, 'qq-group-dissolved')
+    expect(editTitle).toHaveBeenNthCalledWith(1, '[已解散] 测试群')
+
+    await service.handleQqChatUnavailable('30003', 7, 'qq-bot-removed')
+    expect(editTitle).toHaveBeenCalledTimes(1) // already prefixed with [已
+
+    dbMocks.rows = [pairRow({ qqChatType: 'private' })]
+    await service.handleQqChatUnavailable('30003', 7, 'qq-friend-removed')
+    expect(editTitle).toHaveBeenNthCalledWith(2, '[已删除好友] 好友群')
+
+    // NAME_LOCKED skips retitling
+    editTitle.mockClear()
+    dbMocks.rows = [pairRow({ flags: 131072 })]
+    await service.handleQqChatUnavailable('30003', 7, 'qq-group-dissolved')
+    expect(editTitle).not.toHaveBeenCalled()
+  })
+
+  it('falls back to tgUserBot when tgBot fails to retitle', async () => {
+    dbMocks.rows = [pairRow()]
+    const userEditTitle = mock().mockResolvedValue(undefined)
+    const tgBot = createTgBot({
+      getChat: mock().mockRejectedValue(new Error('CHAT_ADMIN_REQUIRED')),
+    })
+    const tgUserBot = {
+      isOnline: true,
+      getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群' }, editTitle: userEditTitle }),
+    }
+    const service = new PairLifecycleService(createInstance({ tgUserBot }), createForwardMap(), undefined, tgBot)
+
+    await service.handleQqChatUnavailable('30003', 7, 'qq-group-dissolved')
+
+    expect(userEditTitle).toHaveBeenCalledWith('[已解散] NapGram 群')
+  })
+
+  it('does not retitle twice with explicit suffix', async () => {
     dbMocks.rows = [pairRow()]
     const editTitle = mock().mockResolvedValue(undefined)
     const tgBot = createTgBot({
       getChat: mock().mockResolvedValue({ chat: { title: 'NapGram 群 [已失效]' }, editTitle }),
     })
-    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, { retitleTgChat: true })
+    const service = new PairLifecycleService(createInstance(), createForwardMap(), undefined, tgBot, {
+      retitleTgChat: true,
+      inactiveTitleSuffix: ' [已失效]',
+    })
 
     await service.handleQqChatUnavailable('30003', 7, 'qq-bot-removed')
 
@@ -410,16 +461,16 @@ describe('PairLifecycleService — notifications', () => {
 
     const results = await service.handleTgChatUnavailable(-1002002)
 
-    expect(results[0].action).toBe('marked')
+    expect(results[0].action).toBe('deleted')
     await flush()
   })
 })
 
-describe('PairLifecycleService — hard delete is opt-in only', () => {
-  it('deletes the pair row but still leaves Message untouched', async () => {
+describe('PairLifecycleService — hard delete default & opt-out', () => {
+  it('deletes the pair row by default and leaves Message untouched', async () => {
     dbMocks.rows = [pairRow()]
     const forwardMap = createForwardMap()
-    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot(), { hardDelete: true })
+    const service = new PairLifecycleService(createInstance(), forwardMap, undefined, createTgBot())
 
     const results = await service.handleTgChatUnavailable(-1002002, 'tg-chat-deleted')
 
@@ -429,17 +480,18 @@ describe('PairLifecycleService — hard delete is opt-in only', () => {
     expect(forwardMap.reload).toHaveBeenCalledTimes(1)
   })
 
-  it('default options keep the row', async () => {
+  it('keeps the row when hardDelete is explicitly false', async () => {
     dbMocks.rows = [pairRow()]
-    await new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot())
+    await new PairLifecycleService(createInstance(), createForwardMap(), undefined, createTgBot(), { hardDelete: false })
       .handleTgChatUnavailable(-1002002)
 
     expect(sqlStatements().some(s => s.includes('DELETE'))).toBe(false)
+    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
   })
 })
 
 describe('PairLifecycleService — passive wiring', () => {
-  it('marks the group when the bot itself is removed (uin === self)', async () => {
+  it('deletes the group pair when the bot itself is removed (uin === self)', async () => {
     const qqClient = createQQClient(10001)
     dbMocks.rows = [pairRow()]
     const service = PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, createTgBot())
@@ -449,10 +501,42 @@ describe('PairLifecycleService — passive wiring', () => {
     await flush()
 
     expect(dbMocks.executed).toHaveLength(1)
-    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+    expect(sqlStatements()[0]).toContain('DELETE FROM "ForwardPair"')
 
     service.stop()
     expect(qqClient.listenerCount('group.decrease')).toBe(0)
+  })
+
+  it('handles subType === disband even when left uin is not selfUin', async () => {
+    const qqClient = createQQClient(10001)
+    dbMocks.rows = [pairRow()]
+    const editTitle = mock().mockResolvedValue(undefined)
+    const tgBot = createTgBot({
+      getChat: mock().mockResolvedValue({ chat: { title: 'MyGroup' }, editTitle }),
+    })
+    PairLifecycleService.attach(createInstance(), createForwardMap(), qqClient as any, tgBot)
+
+    qqClient.emit('group.decrease', '30003', '99999', { subType: 'disband', operatorId: '99999' })
+    await flush()
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(1)
+    expect(sqlStatements()[0]).toContain('DELETE FROM "ForwardPair"')
+    expect(editTitle).toHaveBeenCalledWith('[已解散] MyGroup')
+  })
+
+  it('falls back to instance.qq.uin when qqClient.uin is 0', async () => {
+    const qqClient = createQQClient(0)
+    dbMocks.rows = [pairRow()]
+    const instance = createInstance({ qq: { uin: '10001' } })
+    PairLifecycleService.attach(instance, createForwardMap(), qqClient as any, createTgBot())
+
+    qqClient.emit('group.decrease', '30003', '10001')
+    await flush()
+    await flush()
+
+    expect(dbMocks.executed).toHaveLength(1)
+    expect(sqlStatements()[0]).toContain('DELETE FROM "ForwardPair"')
   })
 
   it('ignores another member leaving', async () => {
@@ -495,7 +579,7 @@ describe('PairLifecycleService — passive wiring', () => {
     await flush()
 
     expect(dbMocks.executed).toHaveLength(1)
-    expect(sqlStatements()[0]).toContain('UPDATE "ForwardPair"')
+    expect(sqlStatements()[0]).toContain('DELETE FROM "ForwardPair"')
   })
 
   it('treats a group.decrease without uin as a dissolved group', async () => {
@@ -644,12 +728,15 @@ describe('markPairInactive / clearPairInactive', () => {
     expect(sqlStatements()[0]).toContain('&')
   })
 
-  it('keeps pairs that were hard-stopped by a real cleanup inactive', async () => {
-    const pair = { id: 175, flags: PAIR_INACTIVE_FLAG | 1 | 2 }
-
-    expect(await clearPairInactive(pair)).toBe(false)
-    expect(isPairInactive(pair)).toBe(true)
+  it('keeps pairs that were hard-stopped by lifecycle cleanup inactive, while allowing user flags to revive', async () => {
+    const hardStopped = { id: 175, flags: PAIR_INACTIVE_FLAG | PAIR_LIFECYCLE_HARD_STOP_FLAG }
+    expect(await clearPairInactive(hardStopped)).toBe(false)
+    expect(isPairInactive(hardStopped)).toBe(true)
     expect(sqlStatements()).toHaveLength(0)
+
+    const userFlagged = { id: 176, flags: PAIR_INACTIVE_FLAG | 1 | 2 }
+    expect(await clearPairInactive(userFlagged)).toBe(true)
+    expect(isPairInactive(userFlagged)).toBe(false)
   })
 })
 

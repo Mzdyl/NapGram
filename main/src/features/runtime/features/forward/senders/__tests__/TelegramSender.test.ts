@@ -29,6 +29,7 @@ mock.module('@napgram/env-kit', () => ({
   },
   flags: {
     DISABLE_RICH_HEADER: 1,
+    HIDE_ALL_QQ_NUMBER: 65536,
   },
   // owner 的 `tg:u:123` / `qq:u:123` 都靠它归一（真身见
   // packages/core/env-kit/src/admin-identity.ts）：mock 里必须同规则，否则命名空间测试是空的
@@ -2834,5 +2835,54 @@ describe('telegramSender / QQ @ 我 → 原地换成所有者的 TG 提及', () 
 
     expect(sentText(chat)).toBe('@Mzdyl 666')
     expect(sentEntities(chat)).toEqual([])
+  })
+
+  it('resolveSelfQqUin treats 0 and "0" as empty and skips self-@ replacement', async () => {
+    const chat = makeChat()
+    const sender = new TelegramSender(makeInstance({ qqClient: { uin: '0' }, qq: { uin: 0 } }))
+    await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: 'q1', name: 'QQUser' },
+        content: [{ type: 'at', data: { userId: '0', userName: 'Zero' } }, { type: 'text', data: { text: 'hi' } }],
+      } as any,
+      {},
+      undefined,
+      '00',
+    )
+    expect(sentText(chat)).toBe('@Zero hi')
+    expect(sentEntities(chat)).toEqual([])
+  })
+
+  it('tracks multi-bubble sentMessages via extractSentTelegramMessages and masks QQ numbers with HIDE_ALL_QQ_NUMBER', async () => {
+    const { extractSentTelegramMessages } = await import('../TelegramSender.js')
+    let nextId = 100
+    const chat = makeChat()
+    chat.sendMessage = mock().mockImplementation(async () => ({ id: nextId++ }))
+
+    const sender = new TelegramSender(makeInstance())
+    const longText = 'A'.repeat(4200)
+    const sent = await sender.sendToTelegram(
+      chat,
+      {
+        sender: { id: '123456789', name: '' },
+        content: [
+          { type: 'at', data: { userId: '987654321', userName: '987654321' } },
+          { type: 'text', data: { text: ` ${longText}` } },
+        ],
+      } as any,
+      { flags: 65536 | 1 }, // HIDE_ALL_QQ_NUMBER | DISABLE_RICH_HEADER (mocked as 1)
+      undefined,
+      '10',
+    )
+
+    const tracked = extractSentTelegramMessages(sent)
+    expect(tracked.length).toBeGreaterThanOrEqual(2)
+    expect(tracked.map((m: any) => m.id)).toEqual([100, 101, 102])
+    const allText = chat.sendMessage.mock.calls.map((c: any[]) => String(c[0])).join('\n')
+    expect(allText).toContain('匿名用户')
+    expect(allText).toContain('@某成员')
+    expect(allText).not.toContain('123456789')
+    expect(allText).not.toContain('987654321')
   })
 })

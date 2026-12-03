@@ -100,4 +100,35 @@ describe('replyResolver', () => {
     expect(mapper.findQqSource).toHaveBeenCalledWith(1, BigInt(222), BigInt(555))
     expect(result).toBeUndefined()
   })
+
+  it('forwards realSeq, nick, and brief from findQqSource', async () => {
+    const mapper = {
+      findQqSource: mock().mockResolvedValue({
+        seq: 7,
+        realSeq: 9001,
+        rand: BigInt(8),
+        pktnum: 1,
+        qqRoomId: BigInt(111),
+        qqChatType: 'private',
+        qqSenderId: BigInt(222),
+        time: 123,
+        nick: 'Alice',
+        brief: 'Hello there',
+      }),
+    }
+    const resolver = new ReplyResolver(mapper as any)
+    const result = await resolver.resolveTGReply({ replyToMessage: { id: 555 } }, 1, BigInt(222))
+    expect(result).toEqual({
+      seq: 7,
+      realSeq: 9001,
+      rand: BigInt(8),
+      pktnum: 1,
+      qqRoomId: BigInt(111),
+      qqChatType: 'private',
+      senderUin: '222',
+      time: 123,
+      nick: 'Alice',
+      brief: 'Hello there',
+    })
+  })
 })

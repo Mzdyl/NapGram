@@ -537,7 +537,9 @@ export class MediaGroupHandler {
       if (receipt?.success) {
         const msgId = receipt.messageId || (receipt as any).data?.message_id || (receipt as any).id
         logger.info(`[MediaGroup] Flushed group ${groupId} -> QQ ${pair.qqRoomId} (seq: ${msgId})`)
-        await this.mapper.saveTgToQqMapping(msgWithSegments, lastMsg, receipt, pair)
+        for (const item of sorted) {
+          await this.mapper.saveTgToQqMapping(msgWithSegments, item, receipt, pair)
+        }
       }
       else {
         // R13: 回执失败以前什么都不做（用户侧完全静默）。

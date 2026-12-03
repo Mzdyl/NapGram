@@ -25,9 +25,11 @@ import { containsQqFaceLink, describeHeaderCardBody, isTextTooLongError, materia
 import { AudioConverter } from './AudioConverter.js'
 import { FileNormalizer } from './FileNormalizer.js'
 import { HeaderCardSelfHealer } from './HeaderCardSelfHeal.js'
-import { MediaSender } from './MediaSender.js'
+import { attachSentTelegramMessages, extractSentTelegramMessages, MediaSender } from './MediaSender.js'
 import { RichHeaderBuilder } from './RichHeaderBuilder.js'
 import { createMediaBytesCache, qqMediaCacheKey } from '../../../../../shared/media/cache.js'
+
+export { extractSentTelegramMessages }
 
 const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳', '🎰'])
 
@@ -314,10 +316,14 @@ export function withFloodWaitRetry(chat: any, retry: TelegramCallRetry): any {
  * `Instance.qqUin` 本身就是 `qqClient?.uin` 的 getter，但测试/插件可能只给其中一个，所以都试。
  */
 export function resolveSelfQqUin(instance: any): string {
-  const raw = instance?.qqClient?.uin ?? instance?.qqUin ?? instance?.qq?.uin
-  if (raw === undefined || raw === null)
-    return ''
-  return String(raw).trim()
+  for (const raw of [instance?.qqClient?.uin, instance?.qqUin, instance?.qq?.uin]) {
+    if (raw === undefined || raw === null)
+      continue
+    const uin = String(raw).trim()
+    if (uin && uin !== '0')
+      return uin
+  }
+  return ''
 }
 
 /**
@@ -463,7 +469,11 @@ export class TelegramSender {
     this.audioConverter = new AudioConverter()
     this.fileNormalizer = new FileNormalizer(mediaSource)
     this.richHeaderBuilder = new RichHeaderBuilder()
-    this.mediaSender = new MediaSender(this.fileNormalizer, this.richHeaderBuilder)
+    this.mediaSender = new MediaSender(
+      this.fileNormalizer,
+      this.richHeaderBuilder,
+      () => this.instance?.tgBot?.downloadMedia?.bind(this.instance.tgBot),
+    )
     this.headerCardSelfHealer = new HeaderCardSelfHealer({ logger: this.logger })
   }
 
@@ -480,6 +490,8 @@ export class TelegramSender {
     // 好友配对（DM）里没有「群里 @ 你」这回事，保持 QQ 原文（Q2TG 也只在非私聊时处理）。
     const selfUin = resolveSelfQqUin(this.instance)
     const selfAtMention = isPrivateTarget ? undefined : resolveOwnerAtMention(this.instance, pair)
+    const mergedFlags = (Number(pair?.flags ?? 0) | Number(this.instance?.flags ?? 0))
+    const hideQqNumber = (mergedFlags & flags.HIDE_ALL_QQ_NUMBER) !== 0
     /**
      * at 段渲染：只有「@ 本账号」换成占位符（`wrapSelfAtMention`），
      * @全体 / @别人 原样输出（`@全体成员` / `@名字`），一个字都不动。
@@ -488,6 +500,13 @@ export class TelegramSender {
     const renderSegment = (content: MessageContent): string => {
       if (selfAtMention && content.type === 'at' && isSelfAtSegment(content, selfUin))
         return wrapSelfAtMention(this.contentRenderer(content))
+      if (hideQqNumber && content.type === 'at') {
+        const data: any = content.data ?? {}
+        const uid = String(data.userId ?? data.qq ?? '').trim()
+        const uname = String(data.userName ?? '').trim()
+        if (data.isAll !== true && uid.toLowerCase() !== 'all' && uid !== '-1' && (!uname || uname === uid))
+          return '@某成员'
+      }
       return this.contentRenderer(content)
     }
     /** caption / 合并转发简报只能带纯文本：占位符在这里就落成 `@owner`，不带走任何实体 */
@@ -496,7 +515,10 @@ export class TelegramSender {
     const showQQToTGNickname = nicknameMode[0] === '1' && !isPrivateTarget
     // 昵称后不再挂 QQ 号（`张三 (123456789):` 又长又难读）：改成按 UIN 取色的固定圆点，
     // 同一个人永远同一个色，群里扫一眼就能跟住一个人。取不到名字/号码时整行不发。
-    const senderLabel = formatSenderLabel(msg.sender.name, msg.sender.id)
+    const effectiveSenderName = hideQqNumber && !String(msg.sender.name ?? '').trim()
+      ? (msg.sender.id ? '匿名用户' : '')
+      : msg.sender.name
+    const senderLabel = formatSenderLabel(effectiveSenderName, msg.sender.id)
     // 昵称头**只允许**一种落地形态：网页预览卡片（见 sendHeaderCard）。
     //
     // `pendingLabel` 是「昵称还没有落地的地方」的**唯一真相**（昵称头上唯一的共享状态）：
@@ -529,6 +551,15 @@ export class TelegramSender {
     }
 
     let lastSent: any = null
+    const sentMessages: any[] = []
+    const recordSent = (sent: any): void => {
+      for (const item of extractSentTelegramMessages(sent)) {
+        if (item && !sentMessages.includes(item))
+          sentMessages.push(item)
+      }
+      if (sent)
+        lastSent = sent
+    }
     /**
      * 「这次真被某个分支接住」的段数。
      *
@@ -611,9 +642,17 @@ export class TelegramSender {
       const body = typeof out === 'string' ? out : String((out as any)?.text ?? '')
       // 占位符 → `@owner` + entities 在 sendTextChunked 里做：**必须**等文本定型
       // （富头 unescape 过一遍、超长会切段）之后再算 offset，否则实体会指到半句话上。
-      const sent = await this.sendTextChunked(chat, body, params, replyTo, selfAtMention, onFirstSent)
+      const sent = await this.sendTextChunked(
+        chat,
+        body,
+        params,
+        replyTo,
+        selfAtMention,
+        onFirstSent,
+        chunkSent => recordSent(chunkSent),
+      )
       if (sent)
-        lastSent = sent
+        recordSent(sent)
     }
 
     /**
@@ -795,7 +834,7 @@ export class TelegramSender {
         this.sendMediaToTG.bind(this),
       )
       if (sent)
-        lastSent = sent
+        recordSent(sent)
 
       if (overflow) {
         this.logger.warn(`[Forward] caption 超过 ${TG_CAPTION_MAX_LENGTH} 字符，多出的 ${overflow.length} 字符另发一条文本（qqMsgId=${msg.id || '-'}）`)
@@ -868,7 +907,7 @@ export class TelegramSender {
           meaningfulSegments += 1
           // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
           // （takeCaption 内部先发卡片，卡片成功就不会把昵称写进 caption）
-          lastSent = (await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id)) || lastSent
+          recordSent(await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id))
           break
 
         case 'forward': {
@@ -880,7 +919,7 @@ export class TelegramSender {
           // 顶上简报（用户截图），这一条消息就成了唯一「没有卡片」的异类。
           const caption = await takeCaption()
           meaningfulSegments += 1
-          lastSent = (await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : '')) || lastSent
+          recordSent(await this.sendForwardToTG(chat, content, pair, replyToMsgId, caption ? `${caption}\n` : ''))
           break
         }
 
@@ -893,7 +932,7 @@ export class TelegramSender {
           //   卡片 1 条（身份） → 位置 1 条（caption = 用户正文 + 高德回链）
           // 卡片落地后 caption 里不会再有 `🔴昵称:`，地图那条只剩用户自己的话和高德回链。
           meaningfulSegments += 1
-          lastSent = (await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, await takeCaption())) || lastSent
+          recordSent(await this.mediaSender.sendLocationToTG(chat, content, replyTo, topicId, await takeCaption()))
           break
 
         case 'dice':
@@ -907,7 +946,7 @@ export class TelegramSender {
           await sendHeaderCard()
           takeFallbackLabel()
           meaningfulSegments += 1
-          lastSent = (await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, '')) || lastSent
+          recordSent(await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, ''))
           break
 
         default:
@@ -918,6 +957,8 @@ export class TelegramSender {
 
     // 收尾：剩下的媒体/文本一次发完（只有这一次允许判「空正文」）
     await flushPending({ final: true })
+    if (lastSent && sentMessages.length > 0)
+      attachSentTelegramMessages(lastSent, sentMessages)
     return lastSent
   }
 
@@ -1072,6 +1113,7 @@ export class TelegramSender {
     replyTo?: number,
     atMention?: SelfAtMentionTarget,
     onFirstSent?: (sent: any) => void,
+    onEachSent?: (sent: any) => void,
   ): Promise<any> {
     // QQ 表情转发的形态：正文里**必须有一条可见的** `t.me/qq_face/<贴纸帖>`。
     // 四版线上实测（别再走回头路）：v1 可见链接 → 出卡；v2 顺手 `disableWebPreview`
@@ -1121,12 +1163,17 @@ export class TelegramSender {
       )
     }
     let last: any = null
+    const allSent: any[] = []
     /**
      * 第一段落地的消息只报一次（被判超长重切后第一段可能落成好几条）。
      * 回调失败只 warn：消息这时候已经在 Telegram 上了，不能因为旁路报错就把它算成失败。
      */
     let firstReported = false
     const reportFirst = (index: number, sent: any): void => {
+      if (sent) {
+        allSent.push(sent)
+        onEachSent?.(sent)
+      }
       if (index !== 0 || firstReported || !sent)
         return
       firstReported = true
@@ -1174,6 +1221,8 @@ export class TelegramSender {
         }
       }
     }
+    if (last && allSent.length > 0)
+      attachSentTelegramMessages(last, allSent)
     return last
   }
 
@@ -1188,7 +1237,7 @@ export class TelegramSender {
     let fileSrc: any
 
     try {
-      fileSrc = await this.fileNormalizer.resolveMediaInput(content, this.instance.tgBot.downloadMedia.bind(this.instance.tgBot))
+      fileSrc = await this.fileNormalizer.resolveMediaInput(content, this.instance?.tgBot?.downloadMedia?.bind(this.instance.tgBot))
     }
     catch (err) {
       this.logger.warn(err, 'Failed to process media, fallback to placeholder:')

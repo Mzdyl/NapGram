@@ -15,14 +15,49 @@ interface MessageInsertValues {
   qqSenderId: bigint
   time: number
   seq: number
+  realSeq?: number | null
   rand: bigint
   pktnum: number
   tgChatId: bigint
   tgMsgId: bigint
   tgSenderId: bigint
+  tgMessageText?: string | null
+  tgFileId?: bigint | null
   instanceId: number
   nick?: string | null
   brief: string
+}
+
+export function extractTgTextAndFileId(tgMsg: any): { tgMessageText: string | null, tgFileId: bigint | null } {
+  const rawText = tgMsg?.text ?? tgMsg?.caption ?? tgMsg?.raw?.message ?? null
+  const tgMessageText = typeof rawText === 'string'
+    ? rawText
+    : (rawText !== null && rawText !== undefined ? String(rawText) : null)
+
+  const rawFileId = tgMsg?.media?.id
+    ?? tgMsg?.media?.raw?.id
+    ?? tgMsg?.raw?.media?.photo?.id
+    ?? tgMsg?.raw?.media?.document?.id
+    ?? tgMsg?.media?.fileId
+    ?? tgMsg?.fileId
+  let tgFileId: bigint | null = null
+  if (rawFileId !== undefined && rawFileId !== null) {
+    const str = String(rawFileId).trim()
+    if (/^-?\d+$/.test(str)) {
+      try {
+        tgFileId = BigInt(str)
+      }
+      catch {
+        tgFileId = null
+      }
+    }
+  }
+  return { tgMessageText, tgFileId }
+}
+
+function isMissingRealSeqColumn(error: unknown): boolean {
+  const text = String((error as any)?.message ?? error ?? '')
+  return /realSeq/i.test(text) && /does not exist|no such column/i.test(text)
 }
 
 export class ForwardMapper {
@@ -52,42 +87,97 @@ export class ForwardMapper {
   }
 
   private async insertMessage(values: MessageInsertValues): Promise<void> {
-    await db.execute(sql`
-      INSERT INTO "Message" (
-        "qqChatType",
-        "qqRoomId",
-        "qqSenderId",
-        "time",
-        "seq",
-        "rand",
-        "pktnum",
-        "tgChatId",
-        "tgMsgId",
-        "tgSenderId",
-        "instanceId",
-        "nick",
-        "brief"
-      )
-      VALUES (
-        ${values.qqChatType},
-        ${values.qqRoomId},
-        ${values.qqSenderId},
-        ${values.time},
-        ${values.seq},
-        ${values.rand},
-        ${values.pktnum},
-        ${values.tgChatId},
-        ${values.tgMsgId},
-        ${values.tgSenderId},
-        ${values.instanceId},
-        ${values.nick ?? null},
-        ${values.brief}
-      )
-    `)
+    try {
+      await db.execute(sql`
+        INSERT INTO "Message" (
+          "qqChatType",
+          "qqRoomId",
+          "qqSenderId",
+          "time",
+          "seq",
+          "realSeq",
+          "rand",
+          "pktnum",
+          "tgChatId",
+          "tgMsgId",
+          "tgSenderId",
+          "tgMessageText",
+          "tgFileId",
+          "instanceId",
+          "nick",
+          "brief"
+        )
+        VALUES (
+          ${values.qqChatType},
+          ${values.qqRoomId},
+          ${values.qqSenderId},
+          ${values.time},
+          ${values.seq},
+          ${values.realSeq ?? null},
+          ${values.rand},
+          ${values.pktnum},
+          ${values.tgChatId},
+          ${values.tgMsgId},
+          ${values.tgSenderId},
+          ${values.tgMessageText ?? null},
+          ${values.tgFileId ?? null},
+          ${values.instanceId},
+          ${values.nick ?? null},
+          ${values.brief}
+        )
+      `)
+    }
+    catch (error) {
+      if (!isMissingRealSeqColumn(error))
+        throw error
+      await db.execute(sql`
+        INSERT INTO "Message" (
+          "qqChatType",
+          "qqRoomId",
+          "qqSenderId",
+          "time",
+          "seq",
+          "rand",
+          "pktnum",
+          "tgChatId",
+          "tgMsgId",
+          "tgSenderId",
+          "tgMessageText",
+          "tgFileId",
+          "instanceId",
+          "nick",
+          "brief"
+        )
+        VALUES (
+          ${values.qqChatType},
+          ${values.qqRoomId},
+          ${values.qqSenderId},
+          ${values.time},
+          ${values.seq},
+          ${values.rand},
+          ${values.pktnum},
+          ${values.tgChatId},
+          ${values.tgMsgId},
+          ${values.tgSenderId},
+          ${values.tgMessageText ?? null},
+          ${values.tgFileId ?? null},
+          ${values.instanceId},
+          ${values.nick ?? null},
+          ${values.brief}
+        )
+      `)
+    }
   }
 
   private pickFirstDefined(...values: any[]) {
     return values.find(value => value !== undefined && value !== null && value !== '')
+  }
+
+  private normalizeNullableInt(value: unknown): number | null {
+    if (value === undefined || value === null || value === '')
+      return null
+    const numeric = Number(value)
+    return Number.isFinite(numeric) ? Math.trunc(numeric) : null
   }
 
   private normalizeNumber(value: unknown, fallback = 0): number {
@@ -152,21 +242,26 @@ export class ForwardMapper {
     try {
       const nick = unified.sender?.name || tgMsg?.sender?.name || tgMsg?.sender?.username || tgMsg?.sender?.displayName || null
       const seq = this.getReceiptSeq(receipt)
+      const realSeq = this.normalizeNullableInt(this.pickFirstDefined(receipt?.realSeq, receipt?.real_seq, raw?.real_seq, raw?.realSeq, raw?.fetched?.real_seq, raw?.fetched?.realSeq))
       const rand = this.normalizeBigInt(this.pickFirstDefined(receipt?.rand, raw?.rand, raw?.fetched?.rand))
       const pktnum = this.normalizeNumber(this.pickFirstDefined(receipt?.pktnum, receipt?.pktNum, raw?.pktnum, raw?.pktNum, raw?.fetched?.pktnum, raw?.fetched?.pktNum), 1)
       const time = this.normalizeNumber(this.pickFirstDefined(receipt?.time, raw?.time, raw?.fetched?.time), Math.floor(Date.now() / 1000))
       const qqSenderId = this.normalizeBigInt(this.pickFirstDefined(receipt?.senderId, raw?.sender_id, raw?.user_id, raw?.sender?.user_id, raw?.fetched?.sender_id, raw?.fetched?.user_id, raw?.fetched?.sender?.user_id))
+      const { tgMessageText, tgFileId } = extractTgTextAndFileId(tgMsg)
       await this.insertMessage({
         qqChatType: this.getQqChatTypeFromPair(pair),
         qqRoomId: pair.qqRoomId,
         qqSenderId,
         time,
         seq,
+        realSeq,
         rand,
         pktnum,
         tgChatId: BigInt(pair.tgChatId),
         tgMsgId: BigInt(tgMsg.id),
         tgSenderId: BigInt(tgMsg.sender?.id || 0),
+        tgMessageText,
+        tgFileId,
         instanceId: pair.instanceId,
         nick,
         brief: unified.content.map(c => this.contentRenderer(c)).join(' ').slice(0, 50),
@@ -190,11 +285,13 @@ export class ForwardMapper {
       const senderName = typeof qqMsg.sender?.name === 'string' ? qqMsg.sender.name.trim() : ''
       const nick = card || nickname || senderName || null
       const seq = raw.message_id || raw.seq || 0
+      const realSeq = this.normalizeNullableInt(this.pickFirstDefined(raw?.real_seq, raw?.realSeq))
       const rand = raw.rand || 0
       const time = Math.floor(qqMsg.timestamp / 1000)
       const qqSenderId = BigInt(qqMsg.sender?.id ?? 0)
       const tgMsgId = tgMsg?.id ?? 0
       const tgSenderId = BigInt(tgMsg?.sender?.id ?? 0)
+      const { tgMessageText, tgFileId } = extractTgTextAndFileId(tgMsg)
 
       await this.insertMessage({
         qqChatType: this.getQqChatTypeFromMessage(qqMsg),
@@ -202,11 +299,14 @@ export class ForwardMapper {
         qqSenderId,
         time,
         seq,
+        realSeq,
         rand: BigInt(rand),
         pktnum: 0,
         tgChatId,
         tgMsgId: BigInt(tgMsgId),
         tgSenderId,
+        tgMessageText,
+        tgFileId,
         instanceId,
         nick,
         brief: qqMsg.content.map(c => this.contentRenderer(c)).join(' ').slice(0, 50),
@@ -228,6 +328,8 @@ export class ForwardMapper {
           AND "qqChatType" = ${qqChatType}
           AND "qqRoomId" = ${qqRoomId}
           AND "seq" = ${numericId}
+          AND "ignoreDelete" = false
+        ORDER BY "id" DESC
         LIMIT 1
       `))[0]
       if (bySeq) {
@@ -288,6 +390,8 @@ export class ForwardMapper {
           AND "qqChatType" = ${qqChatType}
           AND "qqRoomId" = ${qqRoomId}
           AND "seq" = ${numericId}
+          AND "ignoreDelete" = false
+        ORDER BY "id" DESC
         LIMIT 1
       `))[0]
 
@@ -364,26 +468,55 @@ export class ForwardMapper {
   }
 
   async findQqSource(instanceId: number, tgChatId: bigint, tgMsgId: bigint) {
+    return await this.findLatestActiveTgMapping(instanceId, tgChatId, tgMsgId)
+  }
+
+  async findLatestActiveTgMapping(instanceId: number, tgChatId: bigint, tgMsgId: bigint) {
     if (this.shouldSkipPersistence()) {
       return undefined
     }
     this.logger.debug(`Finding QQ source: instanceId=${instanceId}, tgChatId=${tgChatId}, tgMsgId=${tgMsgId}`)
-    const msg = (await this.executeRows<{
+    type SourceRow = {
       seq?: number
+      realSeq?: number | null
       rand?: string | number | bigint
       pktnum?: number
       qqRoomId?: string | number | bigint
       qqChatType?: string
       qqSenderId?: string | number | bigint
       time?: number
-    }>(sql`
-      SELECT "seq", "rand", "pktnum", "qqRoomId", "qqChatType", "qqSenderId", "time"
-      FROM "Message"
-      WHERE "tgChatId" = ${BigInt(tgChatId)}
-        AND "tgMsgId" = ${tgMsgId}
-        AND "instanceId" = ${instanceId}
-      LIMIT 1
-    `))[0]
+      tgMessageText?: string | null
+      tgFileId?: string | number | bigint | null
+      nick?: string | null
+      brief?: string | null
+    }
+    let msg: SourceRow | undefined
+    try {
+      msg = (await this.executeRows<SourceRow>(sql`
+        SELECT "seq", "realSeq", "rand", "pktnum", "qqRoomId", "qqChatType", "qqSenderId", "time", "tgMessageText", "tgFileId", "nick", "brief"
+        FROM "Message"
+        WHERE "tgChatId" = ${BigInt(tgChatId)}
+          AND "tgMsgId" = ${tgMsgId}
+          AND "instanceId" = ${instanceId}
+          AND "ignoreDelete" = false
+        ORDER BY "id" DESC
+        LIMIT 1
+      `))[0]
+    }
+    catch (error) {
+      if (!isMissingRealSeqColumn(error))
+        throw error
+      msg = (await this.executeRows<SourceRow>(sql`
+        SELECT "seq", "rand", "pktnum", "qqRoomId", "qqChatType", "qqSenderId", "time", "tgMessageText", "tgFileId", "nick", "brief"
+        FROM "Message"
+        WHERE "tgChatId" = ${BigInt(tgChatId)}
+          AND "tgMsgId" = ${tgMsgId}
+          AND "instanceId" = ${instanceId}
+          AND "ignoreDelete" = false
+        ORDER BY "id" DESC
+        LIMIT 1
+      `))[0]
+    }
     this.logger.debug(`Found QQ source: ${msg ? 'yes' : 'no'} (seq=${msg?.seq})`)
     return msg
       ? {
@@ -392,7 +525,37 @@ export class ForwardMapper {
           qqRoomId: msg.qqRoomId === undefined ? undefined : BigInt(msg.qqRoomId),
           qqChatType: msg.qqChatType === 'private' ? 'private' : msg.qqChatType === 'channel' ? 'channel' : 'group',
           qqSenderId: msg.qqSenderId === undefined ? undefined : BigInt(msg.qqSenderId),
+          ...(msg.realSeq !== undefined && msg.realSeq !== null ? { realSeq: Number(msg.realSeq) } : {}),
+          ...(msg.tgMessageText !== undefined ? { tgMessageText: msg.tgMessageText } : {}),
+          ...(msg.tgFileId !== undefined && msg.tgFileId !== null ? { tgFileId: BigInt(msg.tgFileId) } : {}),
         }
       : undefined
+  }
+
+  async markIgnoreDelete(instanceId: number, tgChatId: bigint, tgMsgId: bigint): Promise<void> {
+    if (this.shouldSkipPersistence())
+      return
+    await db.execute(sql`
+      UPDATE "Message"
+      SET "ignoreDelete" = true
+      WHERE "instanceId" = ${instanceId}
+        AND "tgChatId" = ${BigInt(tgChatId)}
+        AND "tgMsgId" = ${BigInt(tgMsgId)}
+    `)
+  }
+
+  async existsQqMessage(instanceId: number, qqChatType: QqChatType, qqRoomId: bigint, seq: number): Promise<boolean> {
+    if (this.shouldSkipPersistence() || !Number.isFinite(seq))
+      return false
+    const rows = await this.executeRows<{ id?: number }>(sql`
+      SELECT "id"
+      FROM "Message"
+      WHERE "instanceId" = ${instanceId}
+        AND "qqChatType" = ${qqChatType}
+        AND "qqRoomId" = ${BigInt(qqRoomId)}
+        AND "seq" = ${seq}
+      LIMIT 1
+    `)
+    return rows.length > 0
   }
 }

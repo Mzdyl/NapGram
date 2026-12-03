@@ -37,6 +37,13 @@ export const PAIR_INACTIVE_FLAG = 1 << 21
 export const PAIR_DEGRADED_FLAG = 1 << 22
 
 /**
+ * Dedicated lifecycle hard-stop bit stored in `ForwardPair.flags` when a pair is
+ * permanently stopped by lifecycle cleanup. Separate from `flags.DISABLE_FORWARD` /
+ * `flags.DISABLE_TG2Q` so user-configured flags never poison rebindability.
+ */
+export const PAIR_LIFECYCLE_HARD_STOP_FLAG = 1 << 23
+
+/**
  * Errors that mean "sending to this pair will never succeed by retrying".
  * Kept as a literal union so the TG->QQ handler can type its own list against it
  * with `import type` (no runtime dependency on this service from the handler).
@@ -48,7 +55,7 @@ export type PairDegradedCause
     | 'PEER_ID_INVALID'
 
 /** Default extra bits written together with the inactive marker. */
-const DEFAULT_MARK_FLAGS = flags.DISABLE_FORWARD | flags.DISABLE_TG2Q
+const DEFAULT_MARK_FLAGS = PAIR_LIFECYCLE_HARD_STOP_FLAG
 
 export type PairUnavailableCause =
   | 'tg-bot-removed'
@@ -316,7 +323,7 @@ export async function clearPairInactive(pair: PairInactiveTarget | number): Prom
   if ((before & PAIR_INACTIVE_FLAG) === 0)
     return false
 
-  const hardStopMask = flags.DISABLE_FORWARD | flags.DISABLE_TG2Q
+  const hardStopMask = PAIR_LIFECYCLE_HARD_STOP_FLAG
   if ((before & hardStopMask) !== 0) {
     logger.debug({ pairId, flags: before }, '[PairLifecycle] keep inactive marker: pair was hard-stopped')
     return false
@@ -366,7 +373,10 @@ export function isPermanentQqChatError(error: unknown): boolean {
  *    进程内再叠一层 in-flight 合并，避免同一次事件并发重复跑收尾动作
  */
 export class PairLifecycleService {
-  private readonly options: Required<Omit<PairLifecycleOptions, 'markFlags'>> & { markFlags: number }
+  private readonly options: Required<Omit<PairLifecycleOptions, 'markFlags' | 'inactiveTitleSuffix'>> & {
+    markFlags: number
+    inactiveTitleSuffix?: string
+  }
   private readonly inflight = new Map<string, Promise<PairCleanupResult[]>>()
   private readonly errorThrottle = new Map<string, number>()
   private started = false
@@ -379,9 +389,9 @@ export class PairLifecycleService {
     options: PairLifecycleOptions = {},
   ) {
     this.options = {
-      hardDelete: options.hardDelete ?? false,
-      retitleTgChat: options.retitleTgChat ?? false,
-      inactiveTitleSuffix: options.inactiveTitleSuffix ?? ' [已失效]',
+      hardDelete: options.hardDelete ?? true,
+      retitleTgChat: options.retitleTgChat ?? true,
+      inactiveTitleSuffix: options.inactiveTitleSuffix,
       notifyAdmin: options.notifyAdmin ?? true,
       markFlags: options.markFlags ?? DEFAULT_MARK_FLAGS,
       errorThrottleMs: options.errorThrottleMs ?? 60_000,
@@ -451,8 +461,16 @@ export class PairLifecycleService {
     }
     const abs = raw < BigInt(0) ? -raw : raw
 
-    return this.coalesce(`qq:${abs}`, async () => {
-      const rows = await this.selectPairsByQq(abs)
+    return this.coalesce(`qq:${abs}:${cause}`, async () => {
+      const allRows = await this.selectPairsByQq(abs)
+      const rows = allRows.filter((row) => {
+        const type = String(row.qqChatType ?? 'group')
+        if (cause === 'qq-friend-removed')
+          return type === 'private'
+        if (cause === 'qq-group-dissolved' || cause === 'qq-bot-removed')
+          return type !== 'private'
+        return true
+      })
       if (!rows.length) {
         logger.debug({ qqRoomId: abs.toString(), cause }, '[PairLifecycle] no pair for unavailable QQ chat')
         return []
@@ -635,18 +653,25 @@ export class PairLifecycleService {
   ): void => {
     try {
       const left = String(uin ?? '').trim()
-      const selfUin = String((this.qqClient as any)?.uin ?? '').trim()
+      const normalizeUin = (value: unknown): string => {
+        const str = value !== undefined && value !== null ? String(value).trim() : ''
+        return !str || str === '0' ? '' : str
+      }
+      const selfUin = normalizeUin((this.qqClient as any)?.uin)
+        || normalizeUin((this.instance as any)?.qq?.uin)
+        || normalizeUin((this.instance as any)?.qqUin)
       const subType = String(meta?.subType ?? '').trim().toLowerCase()
+      const isDisband = subType === 'disband'
       const operatorId = meta?.operatorId !== undefined ? String(meta.operatorId) : undefined
 
-      // ① 「没有退群者」的系统事件（群解散）：与谁退群无关，按群不可用处理。
-      if (!left || left === '0') {
+      // ① 群解散（subType === 'disband'）或「没有退群者」的系统事件：与谁退群无关，按群解散处理。
+      if (isDisband || !left || left === '0') {
         this.markQqChatUnavailableSoon(groupId, 'qq-group-dissolved')
         return
       }
 
-      // ② 自己的 QQ 号还不知道 → **无法判断退群的到底是不是自己**，绝不能据空身份
-      //    判定「自己被踢」：一次误判就是整群永久静音，代价远大于放过这一条事件
+      // ② 自己的 QQ 号还不知道 → **无法判断退群者到底是不是自己**，绝不能据空身份
+      //    判定「自己被踢」：一次误判就是整群删除/静音，代价远大于放过这一条事件
       //    （真被踢时发送侧还有 error-driven 的降级路径兜着）。
       if (!selfUin) {
         logger.warn(
@@ -674,7 +699,7 @@ export class PairLifecycleService {
       // ④ 自己退群 / 被踢：sub_type（`kick_me` = 被踢）只写进日志，处置相同。
       logger.warn(
         { groupId, selfUin, subType: subType || undefined, operatorId, cause: 'qq-bot-removed' },
-        '[PairLifecycle] bot itself left the QQ group, marking the pair inactive',
+        '[PairLifecycle] bot itself left the QQ group, cleaning up the pair',
       )
       this.markQqChatUnavailableSoon(groupId, 'qq-bot-removed')
     }
@@ -766,6 +791,7 @@ export class PairLifecycleService {
   private async cleanup(rows: PairRow[], side: PairCleanupSide, cause: PairUnavailableCause): Promise<PairCleanupResult[]> {
     const results: PairCleanupResult[] = []
     let changed = false
+    let ownerNotified = false
 
     for (const row of rows) {
       if (!this.options.hardDelete && isPairInactive(row)) {
@@ -787,7 +813,8 @@ export class PairLifecycleService {
       invalidateForwardPairByQQCache(this.instance.id, row.qqRoomId, row.qqChatType)
 
       changed = true
-      await this.afterCleanup(row, side, cause)
+      await this.afterCleanup(row, side, cause, !ownerNotified)
+      ownerNotified = true
     }
 
     if (changed)
@@ -822,7 +849,7 @@ export class PairLifecycleService {
     return affectedRows(result).length > 0
   }
 
-  private async afterCleanup(row: PairRow, side: PairCleanupSide, cause: PairUnavailableCause): Promise<void> {
+  private async afterCleanup(row: PairRow, side: PairCleanupSide, cause: PairUnavailableCause, notifyOwner = true): Promise<void> {
     const action = this.options.hardDelete ? 'deleted' : 'marked inactive'
     logger.warn(
       {
@@ -838,28 +865,69 @@ export class PairLifecycleService {
 
     // TG 群还活着、只是 QQ 目标没了：尽力把标题标记出来。
     if (side === 'qq')
-      await this.retitleTgChat(row)
+      await this.retitleTgChat(row, cause)
 
-    await this.notifyAdmin(row, side, cause)
+    if (notifyOwner)
+      await this.notifyAdmin(row, side, cause)
     this.publishNotice(row, side, cause)
   }
 
-  private async retitleTgChat(row: PairRow): Promise<void> {
-    if (!this.options.retitleTgChat || !this.tgBot)
-      return
-    try {
-      const chat: any = await this.tgBot.getChat(telegramSend.normalizeTelegramChatId(row.tgChatId) as any)
-      const title = String(chat?.chat?.title ?? chat?.title ?? '')
-      const editTitle = chat?.editTitle
-      if (!title || typeof editTitle !== 'function')
-        return
-      if (title.includes(this.options.inactiveTitleSuffix))
-        return
-      await editTitle.call(chat, `${title}${this.options.inactiveTitleSuffix}`)
-      logger.info({ pairId: row.id }, '[PairLifecycle] TG chat title marked as inactive')
+  private resolveRetitlePrefix(cause: PairUnavailableCause): string {
+    switch (cause) {
+      case 'qq-group-dissolved':
+      case 'qq-group-unavailable':
+        return '[已解散] '
+      case 'qq-bot-removed':
+        return '[已退群] '
+      case 'qq-friend-removed':
+        return '[已删除好友] '
+      default:
+        return '[已失效] '
     }
-    catch (error) {
-      logger.debug({ error, pairId: row.id }, '[PairLifecycle] failed to retitle TG chat (best effort)')
+  }
+
+  private async retitleTgChat(row: PairRow, cause: PairUnavailableCause): Promise<void> {
+    if (!this.options.retitleTgChat)
+      return
+
+    const mergedFlags = Number(row.flags ?? 0) | Number((this.instance as any)?.flags ?? 0)
+    if ((mergedFlags & flags.NAME_LOCKED) !== 0)
+      return
+
+    const chatId = telegramSend.normalizeTelegramChatId(row.tgChatId) as any
+    const candidates: Array<Telegram | undefined> = [
+      this.tgBot,
+      (this.instance as any)?.tgUserBot?.isOnline ? (this.instance as any).tgUserBot : undefined,
+    ]
+
+    for (const agent of candidates) {
+      if (!agent || typeof (agent as any).getChat !== 'function')
+        continue
+      try {
+        const chat: any = await (agent as any).getChat(chatId)
+        const title = String(chat?.chat?.title ?? chat?.title ?? '')
+        const editTitle = chat?.editTitle
+        if (!title || typeof editTitle !== 'function')
+          continue
+
+        if (this.options.inactiveTitleSuffix) {
+          if (title.includes(this.options.inactiveTitleSuffix))
+            return
+          await editTitle.call(chat, `${title}${this.options.inactiveTitleSuffix}`)
+          logger.info({ pairId: row.id }, '[PairLifecycle] TG chat title marked as inactive')
+          return
+        }
+
+        if (title.startsWith('[已'))
+          return
+        const prefix = this.resolveRetitlePrefix(cause)
+        await editTitle.call(chat, `${prefix}${title}`)
+        logger.info({ pairId: row.id, prefix }, '[PairLifecycle] TG chat title prefixed after QQ cleanup')
+        return
+      }
+      catch (error) {
+        logger.debug({ error, pairId: row.id }, '[PairLifecycle] failed to retitle TG chat (best effort)')
+      }
     }
   }
 
@@ -873,9 +941,10 @@ export class PairLifecycleService {
       if (Number((this.instance as any).flags ?? 0) & flags.DISABLE_ERROR_NOTIFY)
         return
 
+      const statusLabel = this.options.hardDelete ? '已清理删除' : '已停用'
       const text = side === 'tg'
-        ? `⚠️ 【配对失效】Telegram 会话 ${row.tgChatId.toString()} 已不可用（${cause}），配对 #${row.id} 已停用（QQ：${row.qqRoomId.toString()}）。历史消息保留，重新绑定即可恢复。`
-        : `⚠️ 【配对失效】QQ 会话 ${row.qqRoomId.toString()} 已不可用（${cause}），配对 #${row.id} 已停用（TG：${row.tgChatId.toString()}）。历史消息保留，重新绑定即可恢复。`
+        ? `⚠️ 【配对失效】Telegram 会话 ${row.tgChatId.toString()} 已不可用（${cause}），配对 #${row.id} ${statusLabel}（QQ：${row.qqRoomId.toString()}）。历史消息保留，重新绑定即可恢复。`
+        : `⚠️ 【配对失效】QQ 会话 ${row.qqRoomId.toString()} 已不可用（${cause}），配对 #${row.id} ${statusLabel}（TG：${row.tgChatId.toString()}）。历史消息保留，重新绑定即可恢复。`
 
       await this.tgBot.sendText(telegramSend.normalizeTelegramChatId(ownerId) as any, text, {
         linkPreview: { disable: true },

@@ -851,3 +851,120 @@ describe('extractChatMigration', () => {
     expect(mod.normalizeMigratedChatId(-1001234567890)).toBe(-1001234567890n)
   })
 })
+
+describe('TelegramMessageHandler — reply realSeq fallback & multi-receipt mapping', () => {
+  let TelegramMessageHandler: any
+
+  beforeAll(async () => {
+    ;({ TelegramMessageHandler } = await import('../TelegramMessageHandler.js'))
+  })
+
+  beforeEach(() => {
+    mapperInstance.saveTgToQqMapping.mockClear()
+  })
+
+  it('falls back to seq: String(realSeq) on group reply when getMessage returns null', async () => {
+    const deps = makeDeps({
+      getMessage: mock().mockResolvedValue(null),
+    })
+    deps.replyResolver.resolveTGReply = mock().mockResolvedValue({
+      seq: 123,
+      realSeq: 9001,
+      qqRoomId: 20002n,
+      qqChatType: 'group',
+      senderUin: '33333',
+      time: 1000,
+    })
+    const handler = new TelegramMessageHandler(
+      deps.qqClient,
+      deps.mediaGroupHandler as any,
+      deps.replyResolver as any,
+      deps.prepareMediaForQQ,
+      deps.renderContent,
+      deps.getNicknameMode,
+    )
+
+    await handler.handleTGMessage(makeTgMsg({ id: 2001 }), makePair())
+
+    const sentMsg = deps.qqClient.sendMessage.mock.calls[0][1]
+    const replySeg = sentMsg.content.find((s: any) => s.type === 'reply')
+    expect(replySeg).toBeDefined()
+    expect(replySeg.data.seq).toBe('9001')
+    expect(replySeg.data.id).toBeUndefined()
+  })
+
+  it('prepends text quote fallback on private reply when getMessage throws, and skips empty header text segment', async () => {
+    const deps = makeDeps({
+      getMessage: mock().mockRejectedValue(new Error('expired')),
+    })
+    deps.replyResolver.resolveTGReply = mock().mockResolvedValue({
+      seq: 456,
+      realSeq: 9002,
+      qqRoomId: 55555n,
+      qqChatType: 'private',
+      senderUin: '55555',
+      nick: 'Friend',
+      brief: 'Original note',
+    })
+    const handler = new TelegramMessageHandler(
+      deps.qqClient,
+      deps.mediaGroupHandler as any,
+      deps.replyResolver as any,
+      deps.prepareMediaForQQ,
+      deps.renderContent,
+      deps.getNicknameMode,
+    )
+
+    await handler.handleTGMessage(
+      makeTgMsg({ id: 2002 }),
+      makePair({ qqChatType: 'private', qqRoomId: '55555' }),
+      {
+        id: 'u-priv',
+        platform: 'telegram',
+        sender: { id: '100', name: 'TgUser' },
+        chat: { id: '-100400', type: 'group' },
+        content: [{ type: 'text', data: { text: 'reply text' } }],
+      } as any,
+    )
+
+    const sentMsg = deps.qqClient.sendMessage.mock.calls[0][1]
+    expect(sentMsg.content.some((s: any) => s.type === 'reply')).toBe(false)
+    expect(sentMsg.content.some((s: any) => s.type === 'text' && s.data?.text === '')).toBe(false)
+    expect(sentMsg.content[0]).toEqual({ type: 'text', data: { text: '(回复 Friend：Original note)\n' } })
+  })
+
+  it('saves mapping for headerReceipt when merged text+media splits into two sends', async () => {
+    const deps = makeDeps({
+      sendMessage: mock()
+        .mockResolvedValueOnce({ success: false, messageId: '', error: 'segment_rejected' })
+        .mockResolvedValueOnce({ success: true, messageId: '8801' })
+        .mockResolvedValueOnce({ success: true, messageId: '8802' }),
+    })
+    const handler = new TelegramMessageHandler(
+      deps.qqClient,
+      deps.mediaGroupHandler as any,
+      deps.replyResolver as any,
+      deps.prepareMediaForQQ,
+      deps.renderContent,
+      deps.getNicknameMode,
+    )
+
+    await handler.handleTGMessage(
+      makeTgMsg({ id: 2003 }),
+      makePair(),
+      {
+        id: 'u-split',
+        platform: 'telegram',
+        sender: { id: '100', name: 'TgUser' },
+        chat: { id: '-100400', type: 'group' },
+        content: [
+          { type: 'text', data: { text: 'caption' } },
+          { type: 'image', data: { file: '/tmp/a.png' } },
+        ],
+      } as any,
+    )
+
+    expect(mapperInstance.saveTgToQqMapping).toHaveBeenCalledTimes(2)
+    expect(mapperInstance.saveTgToQqMapping.mock.calls.map((c: any[]) => c[2]?.messageId)).toEqual(['8801', '8802'])
+  })
+})

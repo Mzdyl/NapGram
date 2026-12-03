@@ -385,10 +385,53 @@ describe('personalPairProvisioner', () => {
     await provisioner.ensurePairForQQTarget('10001', 'private')
 
     expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
-      title: 'QQ 好友 Alice',
+      title: 'QQ 好友 老板',
       description: '备注：老板\n昵称：Alice\n账号：10001',
       forum: false,
     })
+  })
+
+  it('prioritizes groupRemark over groupName when provisioning a group', async () => {
+    const runtime = createRuntime()
+    runtime.qqClient.getGroupInfo.mockResolvedValueOnce({
+      id: '20002',
+      type: 'group',
+      name: '群备注名',
+      groupRemark: '群备注名',
+      groupName: '原群名',
+    })
+    const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+
+    await provisioner.ensurePairForQQTarget('20002', 'group')
+
+    expect(runtime.tgUserClient.createSupergroup).toHaveBeenCalledWith({
+      title: 'QQ 群 群备注名',
+      description: '群名称：原群名\n群号：20002',
+      forum: false,
+    })
+  })
+
+  it('never auto-provisions a private pair if qqRoomId matches a sibling active instance QQ UIN', async () => {
+    const runtime = createRuntime()
+    const { instanceRegistry } = await import('../../../../instance-registry.js')
+    const prevGetAll = instanceRegistry.getAll
+    ;(instanceRegistry as any).getAll = () => [
+      runtime.instance,
+      { id: 8, status: 'running', qqClient: { uin: '55555' } },
+    ]
+    try {
+      const provisioner = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+      const autoResult = await provisioner.ensurePairForQQTarget('55555', 'private', 'Sibling', { auto: true })
+      expect(autoResult).toBeUndefined()
+      expect(runtime.tgUserClient.createSupergroup).not.toHaveBeenCalled()
+
+      // Explicit manual provisioning (auto !== true) is still allowed
+      const manualResult = await provisioner.ensurePairForQQTarget('55555', 'private', 'Sibling')
+      expect(manualResult).toBeDefined()
+    }
+    finally {
+      ;(instanceRegistry as any).getAll = prevGetAll
+    }
   })
 
   it('omits friend fields QQ cannot provide instead of writing undefined', async () => {

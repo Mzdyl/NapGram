@@ -61,12 +61,19 @@ export interface OwnerActionSession {
 }
 
 export interface OwnerActionCallbackPayload {
+  instanceId?: number
   action: OwnerActionName
   nonce: string
 }
 
-/** 回调数据：`qqown:<action>:<nonce>` */
-export function buildOwnerActionCallbackData(action: OwnerActionName, nonce: string): string {
+/** 回调数据：`qqown:<instanceId>:<action>:<nonce>`（无 instanceId 时为 `qqown:<action>:<nonce>`） */
+export function buildOwnerActionCallbackData(
+  action: OwnerActionName,
+  nonce: string,
+  instanceId?: number,
+): string {
+  if (instanceId !== undefined && instanceId !== null && Number.isFinite(Number(instanceId)))
+    return `${OWNER_ACTION_CALLBACK_PREFIX}:${Number(instanceId)}:${action}:${nonce}`
   return `${OWNER_ACTION_CALLBACK_PREFIX}:${action}:${nonce}`
 }
 
@@ -76,18 +83,39 @@ export function parseOwnerActionCallbackData(data: string | null | undefined): O
     return null
 
   const parts = data.split(':')
-  if (parts.length !== 3)
-    return null
+  let instanceId: number | undefined
+  let action: string | undefined
+  let nonce: string | undefined
 
-  const [prefix, action, nonce] = parts
-  if (prefix !== OWNER_ACTION_CALLBACK_PREFIX)
+  if (parts.length === 4) {
+    const [prefix, rawInstanceId, rawAction, rawNonce] = parts
+    if (prefix !== OWNER_ACTION_CALLBACK_PREFIX)
+      return null
+    if (!/^\d+$/.test(rawInstanceId))
+      return null
+    instanceId = Number(rawInstanceId)
+    action = rawAction
+    nonce = rawNonce
+  }
+  else if (parts.length === 3) {
+    const [prefix, rawAction, rawNonce] = parts
+    if (prefix !== OWNER_ACTION_CALLBACK_PREFIX)
+      return null
+    action = rawAction
+    nonce = rawNonce
+  }
+  else {
     return null
-  if (!OWNER_ACTION_NAMES.includes(action as OwnerActionName))
+  }
+
+  if (!action || !OWNER_ACTION_NAMES.includes(action as OwnerActionName))
     return null
   if (!nonce || nonce.length > 32 || !/^[0-9a-z]+$/i.test(nonce))
     return null
 
-  return { action: action as OwnerActionName, nonce }
+  return instanceId !== undefined
+    ? { instanceId, action: action as OwnerActionName, nonce }
+    : { action: action as OwnerActionName, nonce }
 }
 
 function createNonce(): string {
@@ -158,16 +186,16 @@ export class OwnerActionSessionStore {
 }
 
 /** 一行按钮（每行一个，和选择器的一列按钮同一观感） */
-export function buildOwnerActionButtons(specs: OwnerActionButtonSpec[], nonce: string): AddTargetPickerButton[][] {
+export function buildOwnerActionButtons(specs: OwnerActionButtonSpec[], nonce: string, instanceId?: number): AddTargetPickerButton[][] {
   return specs.map(spec => [{
     text: spec.text,
-    data: buildOwnerActionCallbackData(spec.action, nonce),
+    data: buildOwnerActionCallbackData(spec.action, nonce, instanceId),
   }])
 }
 
 /** 通知用键盘：复用选择器的 mtcute inline keyboard 转换 */
-export function toOwnerActionKeyboard(specs: OwnerActionButtonSpec[], nonce: string) {
-  return toInlineKeyboardMarkup(buildOwnerActionButtons(specs, nonce))
+export function toOwnerActionKeyboard(specs: OwnerActionButtonSpec[], nonce: string, instanceId?: number) {
+  return toInlineKeyboardMarkup(buildOwnerActionButtons(specs, nonce, instanceId))
 }
 
 /** 处理完清空键盘 */

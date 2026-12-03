@@ -1,6 +1,7 @@
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { ForwardMap, Instance, IQQClient, Telegram } from '../../../runtime-types.js'
 import type { QqChatType, TypedForwardPair } from '../../commands/utils/ForwardPairChatType.js'
+import flags from '../../../../../domain/constants/flags.js'
 import { bunEnv } from '../../../../../shared/utils/runtime.js'
 import { getTgFolderService } from './TgFolderService.js'
 import { getLogger } from '../../../capabilities/logging.js'
@@ -133,6 +134,14 @@ export class PersonalPairProvisioner {
       return undefined
     }
 
+    if (auto && qqChatType === 'private' && await this.isSiblingInstanceQqUin(String(qqRoomId))) {
+      logger.info(
+        { instanceId: this.instance.id, qqRoomId: String(qqRoomId) },
+        'Auto provisioning skipped: target QQ UIN belongs to another managed instance',
+      )
+      return undefined
+    }
+
     const target: ProvisionedQQTarget = {
       qqRoomId: String(qqRoomId),
       qqChatType,
@@ -166,6 +175,11 @@ export class PersonalPairProvisioner {
    * 黑名单优先于白名单，白名单优先于类型开关。
    */
   private isAutoProvisionAllowed(qqRoomId: string, qqChatType: QqChatType): boolean {
+    if (qqChatType === 'private' && (Number((this.instance as any)?.flags ?? 0) & flags.DISABLE_AUTO_CREATE_PM) !== 0) {
+      logger.debug({ instanceId: this.instance.id, qqRoomId }, 'Auto provisioning disabled for private chats (DISABLE_AUTO_CREATE_PM)')
+      return false
+    }
+
     const allowedChatTypes = this.resolveAutoProvisionChatTypes()
     if (!allowedChatTypes.has(qqChatType)) {
       logger.debug(
@@ -671,27 +685,59 @@ export class PersonalPairProvisioner {
       : text
   }
 
+  private async isSiblingInstanceQqUin(qqRoomId: string): Promise<boolean> {
+    const targetId = String(qqRoomId ?? '').trim()
+    if (!targetId || targetId === '0')
+      return false
+
+    try {
+      const { instanceRegistry } = await import('../../../instance-registry.js')
+      const instances = instanceRegistry?.getAll?.()
+      if (!Array.isArray(instances))
+        return false
+
+      for (const inst of instances as any[]) {
+        if (!inst || Number(inst.id) === Number(this.instance.id))
+          continue
+        if (inst.status === 'stopped')
+          continue
+
+        const candidateUins = [inst.qqClient?.uin, inst.qq?.uin, inst.qqUin]
+        for (const rawUin of candidateUins) {
+          const uin = rawUin !== undefined && rawUin !== null ? String(rawUin).trim() : ''
+          if (uin && uin !== '0' && uin === targetId)
+            return true
+        }
+      }
+    }
+    catch (error) {
+      logger.debug({ error, targetId }, 'Failed to inspect sibling instance QQ UINs')
+    }
+    return false
+  }
+
   private async resolveFriendProfile(userId: string, fallbackName?: string): Promise<FriendProfile> {
     let nickname: string | undefined
     let remark: string | undefined
 
     try {
       const info = await this.qqClient.getFriendInfo(userId)
-      nickname = this.cleanName(info?.name) || undefined
-      // 有的 QQ 适配器会在 getFriendInfo 里带 remark；带了就直接用。
       remark = this.cleanName((info as any)?.remark) || undefined
+      const rawNickname = this.cleanName((info as any)?.nickname) || undefined
+      const infoName = this.cleanName(info?.name) || undefined
+      nickname = rawNickname || (infoName && infoName !== remark ? infoName : undefined)
     }
     catch (error) {
       logger.debug({ error, userId }, 'Failed to resolve QQ friend name')
     }
 
-    if (!nickname)
-      nickname = this.cleanName(fallbackName) || undefined
     if (!remark)
       remark = await this.resolveFriendRemark(userId)
+    if (!nickname)
+      nickname = this.cleanName(fallbackName) || undefined
 
     return {
-      displayName: nickname || userId,
+      displayName: remark || nickname || userId,
       nickname,
       remark,
     }
@@ -734,24 +780,28 @@ export class PersonalPairProvisioner {
   }
 
   private async resolveGroupProfile(groupId: string, fallbackName?: string): Promise<GroupProfile> {
-    let name: string | undefined
+    let groupName: string | undefined
+    let groupRemark: string | undefined
 
     try {
       const info = await this.qqClient.getGroupInfo(groupId)
-      name = this.cleanName(info?.name) || undefined
+      groupRemark = this.cleanName((info as any)?.groupRemark ?? (info as any)?.group_remark ?? (info as any)?.remark) || undefined
+      const rawGroupName = this.cleanName((info as any)?.groupName ?? (info as any)?.group_name) || undefined
+      const infoName = this.cleanName(info?.name) || undefined
+      groupName = rawGroupName || (infoName && infoName !== groupRemark ? infoName : undefined)
     }
     catch (error) {
       logger.debug({ error, groupId }, 'Failed to resolve QQ group name')
     }
 
-    if (!name)
-      name = this.cleanName(fallbackName) || undefined
+    if (!groupName)
+      groupName = this.cleanName(fallbackName) || undefined
 
     const memberCount = await this.resolveGroupMemberCount(groupId)
 
     return {
-      displayName: name || groupId,
-      name,
+      displayName: groupRemark || groupName || groupId,
+      name: groupName ?? groupRemark,
       memberCount,
     }
   }

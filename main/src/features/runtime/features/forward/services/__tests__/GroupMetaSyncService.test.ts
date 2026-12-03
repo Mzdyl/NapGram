@@ -186,4 +186,14 @@ describe('groupMetaSyncService', () => {
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('p.qlogo.cn/gh/100/100/640'))
     expect(tgBot.setProfilePhoto).toHaveBeenCalledWith(expect.any(Uint8Array))
   })
+
+  it('updates in-memory qqDisplayName on group name change even when NAME_LOCKED is set', async () => {
+    const tgBot = createTgBot('LockedTitle')
+    const pair = createPair({ flags: NAME_LOCKED, qqDisplayName: '旧群名' })
+    const service = new GroupMetaSyncService(createInstance(), createForwardMap([pair]), createQqClient(), tgBot)
+
+    await service.handleGroupNameChange({ groupId: '100', name: '新群名' })
+    expect(pair.qqDisplayName).toBe('新群名')
+    expect(tgBot.editTitle).not.toHaveBeenCalled()
+  })
 })

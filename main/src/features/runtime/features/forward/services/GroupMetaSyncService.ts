@@ -1,8 +1,9 @@
 import type { ForwardMap, ForwardPairRecord, Instance, IQQClient, Telegram } from '../../../runtime-types.js'
+import { db, sql } from '../../../capabilities/db.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { listGroupPairs } from './GroupPairLookup.js'
 import { getPersonalSyncService, isNameLocked } from './PersonalSyncService.js'
-import { buildQqGroupTitle } from './TgTitle.js'
+import { buildQqGroupTitle, normalizeDisplayName } from './TgTitle.js'
 
 const logger = getLogger('GroupMetaSync')
 
@@ -102,7 +103,7 @@ export class GroupMetaSyncService {
    */
   async handleGroupNameChange(event: QqGroupNameEvent): Promise<number> {
     const groupId = String(event?.groupId ?? '').trim()
-    const newName = String(event?.name ?? '').trim()
+    const newName = normalizeDisplayName(event?.name)
     if (!groupId || !newName)
       return 0
 
@@ -114,6 +115,10 @@ export class GroupMetaSyncService {
 
     let updated = 0
     for (const pair of pairs) {
+      if (newName !== ((pair as any).qqDisplayName ?? '')) {
+        ;(pair as any).qqDisplayName = newName
+        await this.persistQqDisplayName(pair.id, newName)
+      }
       if (isNameLocked(pair, this.instance as any)) {
         logger.debug({ groupId, pairId: pair.id }, '[GroupMetaSync] NAME_LOCKED set, keep current TG title')
         continue
@@ -127,6 +132,21 @@ export class GroupMetaSyncService {
       }
     }
     return updated
+  }
+
+  private async persistQqDisplayName(pairId: number, liveName: string): Promise<void> {
+    try {
+      if (typeof db?.execute === 'function') {
+        await db.execute(sql`
+          UPDATE "ForwardPair"
+          SET "qqDisplayName" = ${liveName}
+          WHERE "id" = ${pairId}
+        `)
+      }
+    }
+    catch (error) {
+      logger.debug({ error, pairId }, '[GroupMetaSync] failed to persist qqDisplayName backfill')
+    }
   }
 
   /**

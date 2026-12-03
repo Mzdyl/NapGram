@@ -43,7 +43,18 @@ export class ReplyResolver {
     tgMsg: any,
     instanceId: number,
     tgChatId: bigint,
-  ): Promise<{ seq?: number, rand?: bigint, pktnum?: number, qqRoomId?: bigint, qqChatType?: 'private' | 'group' | 'channel', senderUin?: string, time?: number } | undefined> {
+  ): Promise<{
+    seq?: number
+    realSeq?: number
+    rand?: bigint
+    pktnum?: number
+    qqRoomId?: bigint
+    qqChatType?: 'private' | 'group' | 'channel'
+    senderUin?: string
+    time?: number
+    nick?: string | null
+    brief?: string | null
+  } | undefined> {
     const replyToMsgId = telegramMessage.getTelegramReplyMessageId(tgMsg)
     if (!replyToMsgId) {
       return undefined
@@ -54,12 +65,15 @@ export class ReplyResolver {
       logger.debug(`Resolved TG reply: TG msg ${replyToMsgId} -> QQ seq ${qqSource.seq}`)
       return {
         seq: qqSource.seq,
+        ...(qqSource.realSeq != null ? { realSeq: qqSource.realSeq } : {}),
         rand: qqSource.rand,
         pktnum: qqSource.pktnum,
         qqRoomId: qqSource.qqRoomId,
         qqChatType: qqSource.qqChatType === 'private' ? 'private' : qqSource.qqChatType === 'channel' ? 'channel' : 'group',
         senderUin: qqSource.qqSenderId?.toString(),
         time: qqSource.time,
+        ...(qqSource.nick !== undefined ? { nick: qqSource.nick } : {}),
+        ...(qqSource.brief !== undefined ? { brief: qqSource.brief } : {}),
       }
     }
 

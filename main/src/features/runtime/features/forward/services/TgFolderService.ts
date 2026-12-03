@@ -88,6 +88,39 @@ function findFolderByTitle(filters: tl.TypeDialogFilter[], title: string): tl.Ra
   return filters.find((filter): filter is tl.RawDialogFilter => isPlainFolder(filter) && folderTitle(filter) === title)
 }
 
+interface UserFolderState {
+  lock: Promise<void>
+  knownPeers: Set<string>
+}
+
+const userFolderStates = new Map<string, UserFolderState>()
+
+function normalizeUserKey(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === '')
+    return ''
+  return String(raw).trim().replace(/^tg:(?:u:)?/i, '')
+}
+
+function getUserFolderState(userKey: string): UserFolderState {
+  let state = userFolderStates.get(userKey)
+  if (!state) {
+    state = { lock: Promise.resolve(), knownPeers: new Set<string>() }
+    userFolderStates.set(userKey, state)
+  }
+  return state
+}
+
+async function withUserFolderLock<T>(userKey: string, task: () => Promise<T>): Promise<T> {
+  const state = getUserFolderState(userKey)
+  const run = state.lock.then(task, task)
+  state.lock = run.then(() => undefined, () => undefined)
+  return await run
+}
+
+export function resetTgFolderStateForTests(): void {
+  userFolderStates.clear()
+}
+
 /**
  * 把桥接出来的 TG 会话归入一个分组（聊天文件夹 / dialog filter），对齐 Q2TG 的
  * `DialogFilter` 行为。每个实例只操作自己账号的分组，失败只降级打日志。
@@ -129,6 +162,74 @@ export class TgFolderService {
     return (result?.filters ?? []) as tl.TypeDialogFilter[]
   }
 
+  private resolveUserKey(agent?: Telegram): string {
+    const resolved = agent ?? this.instance.tgUserBot ?? this.instance.tgBot
+    const meId = normalizeUserKey((resolved as any)?.me?.id)
+    if (meId)
+      return meId
+    const ownerId = normalizeUserKey((this.instance as any)?.owner)
+    if (ownerId)
+      return ownerId
+    return `instance:${String(this.instance.id)}`
+  }
+
+  /** 取共享同一 TG User ID / owner 的所有活跃实例（拿不到注册表时回退到当前实例）。 */
+  private async resolveSharedInstances(userKey: string, agent?: Telegram): Promise<unknown[]> {
+    try {
+      const { instanceRegistry } = await import('../../../instance-registry.js')
+      const all = instanceRegistry?.getAll?.()
+      if (Array.isArray(all) && all.length > 0) {
+        const matched: unknown[] = all.filter((inst: any) => {
+          if (!inst || inst.status === 'stopped')
+            return false
+          if (inst === this.instance || Number(inst.id) === Number(this.instance.id))
+            return true
+          const instAgent = inst.tgUserBot ?? inst.tgBot
+          const instMe = normalizeUserKey(instAgent?.me?.id)
+          const instOwner = normalizeUserKey(inst.owner)
+          return (instMe && instMe === userKey) || (instOwner && instOwner === userKey)
+        })
+        if (matched.length > 0) {
+          if (!matched.some(inst => inst === this.instance || Number((inst as any).id) === Number(this.instance.id)))
+            matched.push(this.instance)
+          return matched
+        }
+      }
+    }
+    catch (error) {
+      logger.debug({ error, instanceId: this.instance.id }, 'Failed to read InstanceRegistry for TG folder sharing, using local instance')
+    }
+    void agent
+    return [this.instance]
+  }
+
+  /** 收集同 TG 账号所有活跃实例已配对会话的 TG chat id（去重，忽略 thread）。 */
+  private async collectPairChatIds(userKey: string, agent?: Telegram): Promise<number[]> {
+    const instances = await this.resolveSharedInstances(userKey, agent)
+    const seen = new Set<string>()
+    const ids: number[] = []
+
+    for (const inst of instances) {
+      const map = (inst as unknown as { forwardPairs?: { getAll?: () => Array<{ tgChatId?: unknown }> } }).forwardPairs
+      const records = typeof map?.getAll === 'function' ? map.getAll() : []
+
+      for (const record of records ?? []) {
+        const raw = record?.tgChatId
+        if (raw === undefined || raw === null)
+          continue
+        const key = String(raw)
+        if (!key || seen.has(key))
+          continue
+        seen.add(key)
+        const id = Number(raw as number | bigint)
+        if (Number.isFinite(id))
+          ids.push(id)
+      }
+    }
+
+    return ids
+  }
+
   /**
    * 确保分组存在（不存在则创建，无成员），返回分组 id。
    * 关闭 / 无可用账号 / 失败 一律返回 `null`，不抛错。
@@ -142,29 +243,32 @@ export class TgFolderService {
     if (!resolved)
       return null
 
-    try {
-      const filters = await this.loadFolders(resolved)
-      const existing = findFolderByTitle(filters, config.title)
-      if (existing)
-        return existing.id
+    const userKey = this.resolveUserKey(resolved)
+    return await withUserFolderLock(userKey, async () => {
+      try {
+        const filters = await this.loadFolders(resolved)
+        const existing = findFolderByTitle(filters, config.title)
+        if (existing)
+          return existing.id
 
-      const created = await resolved.client.createFolder({
-        title: folderTitleEntities(config.title),
-        emoticon: config.emoji,
-        includePeers: [],
-        excludePeers: [],
-        pinnedPeers: [],
-      })
-      logger.info({ instanceId: this.instance.id, folderId: created.id, title: config.title }, 'Created TG folder')
-      return created.id
-    }
-    catch (error) {
-      logger.warn(
-        { error, instanceId: this.instance.id, title: config.title },
-        'Failed to ensure TG folder; continuing without folder',
-      )
-      return null
-    }
+        const created = await resolved.client.createFolder({
+          title: folderTitleEntities(config.title),
+          emoticon: config.emoji,
+          includePeers: [],
+          excludePeers: [],
+          pinnedPeers: [],
+        })
+        logger.info({ instanceId: this.instance.id, folderId: created.id, title: config.title }, 'Created TG folder')
+        return created.id
+      }
+      catch (error) {
+        logger.warn(
+          { error, instanceId: this.instance.id, title: config.title },
+          'Failed to ensure TG folder; continuing without folder',
+        )
+        return null
+      }
+    })
   }
 
   /**
@@ -180,72 +284,106 @@ export class TgFolderService {
     if (!resolved)
       return false
 
-    try {
-      const peer = await resolved.client.resolvePeer(chatId as unknown as number)
-      const key = inputPeerKey(peer)
-      const filters = await this.loadFolders(resolved)
-      const existing = findFolderByTitle(filters, config.title)
+    const userKey = this.resolveUserKey(resolved)
+    return await withUserFolderLock(userKey, async () => {
+      const state = getUserFolderState(userKey)
+      try {
+        const peer = await resolved.client.resolvePeer(chatId as unknown as number)
+        const key = inputPeerKey(peer)
+        if (key && state.knownPeers.has(key)) {
+          logger.debug({ instanceId: this.instance.id, chatId, userKey }, 'Chat already known in TG folder')
+          return false
+        }
 
-      if (existing) {
-        const peers = existing.includePeers ?? []
-        if (key && peers.some(item => inputPeerKey(item) === key)) {
+        const filters = await this.loadFolders(resolved)
+        const existing = findFolderByTitle(filters, config.title)
+        const existingPeers = existing?.includePeers ?? []
+        const present = new Set<string>()
+        for (const item of existingPeers) {
+          const itemKey = inputPeerKey(item)
+          if (itemKey) {
+            present.add(itemKey)
+            state.knownPeers.add(itemKey)
+          }
+        }
+
+        if (existing && key && present.has(key)) {
           logger.debug({ instanceId: this.instance.id, chatId, folderId: existing.id }, 'Chat already in TG folder')
           return false
         }
-        await resolved.client.editFolder({
-          folder: existing,
-          modification: { includePeers: [...peers, peer] },
+
+        const peersToAdd: tl.TypeInputPeer[] = []
+        if (peer && (!key || !present.has(key))) {
+          peersToAdd.push(peer)
+          if (key)
+            present.add(key)
+        }
+
+        // Also ensure shared sibling instance chats aren't left behind when creating/editing the folder.
+        const sharedChatIds = await this.collectPairChatIds(userKey, resolved)
+        const extraIds = sharedChatIds.filter(id => id !== Number(chatId))
+        if (extraIds.length > 0 && typeof (resolved.client as any).resolvePeerMany === 'function') {
+          try {
+            const extraPeers = await resolved.client.resolvePeerMany(extraIds as unknown as number[])
+            for (const extra of extraPeers ?? []) {
+              const extraKey = inputPeerKey(extra)
+              if (extra && extraKey && !present.has(extraKey)) {
+                present.add(extraKey)
+                peersToAdd.push(extra)
+              }
+            }
+          }
+          catch (err) {
+            logger.debug({ err, instanceId: this.instance.id }, 'Failed to resolve sibling peers during ensureChat')
+          }
+        }
+
+        if (peersToAdd.length === 0)
+          return false
+
+        if (existing) {
+          await resolved.client.editFolder({
+            folder: existing,
+            modification: { includePeers: [...existingPeers, ...peersToAdd] },
+          })
+          for (const added of peersToAdd) {
+            const addedKey = inputPeerKey(added)
+            if (addedKey)
+              state.knownPeers.add(addedKey)
+          }
+          logger.info(
+            { instanceId: this.instance.id, chatId, folderId: existing.id, title: config.title },
+            'Added chat into existing TG folder',
+          )
+          return true
+        }
+
+        const created = await resolved.client.createFolder({
+          title: folderTitleEntities(config.title),
+          emoticon: config.emoji,
+          includePeers: peersToAdd,
+          excludePeers: [],
+          pinnedPeers: [],
         })
+        for (const added of peersToAdd) {
+          const addedKey = inputPeerKey(added)
+          if (addedKey)
+            state.knownPeers.add(addedKey)
+        }
         logger.info(
-          { instanceId: this.instance.id, chatId, folderId: existing.id, title: config.title },
-          'Added chat into existing TG folder',
+          { instanceId: this.instance.id, chatId, folderId: created.id, title: config.title },
+          'Created TG folder and added chat',
         )
         return true
       }
-
-      const created = await resolved.client.createFolder({
-        title: folderTitleEntities(config.title),
-        emoticon: config.emoji,
-        includePeers: [peer],
-        excludePeers: [],
-        pinnedPeers: [],
-      })
-      logger.info(
-        { instanceId: this.instance.id, chatId, folderId: created.id, title: config.title },
-        'Created TG folder and added chat',
-      )
-      return true
-    }
-    catch (error) {
-      logger.warn(
-        { error, instanceId: this.instance.id, chatId },
-        'Failed to add chat to TG folder; continuing without folder',
-      )
-      return false
-    }
-  }
-
-  /** 本实例所有已配对会话的 TG chat id（去重，忽略 thread）。 */
-  private collectPairChatIds(): number[] {
-    const map = (this.instance as unknown as { forwardPairs?: { getAll?: () => Array<{ tgChatId?: unknown }> } }).forwardPairs
-    const records = typeof map?.getAll === 'function' ? map.getAll() : []
-    const seen = new Set<string>()
-    const ids: number[] = []
-
-    for (const record of records ?? []) {
-      const raw = record?.tgChatId
-      if (raw === undefined || raw === null)
-        continue
-      const key = String(raw)
-      if (!key || seen.has(key))
-        continue
-      seen.add(key)
-      const id = Number(raw as number | bigint)
-      if (Number.isFinite(id))
-        ids.push(id)
-    }
-
-    return ids
+      catch (error) {
+        logger.warn(
+          { error, instanceId: this.instance.id, chatId },
+          'Failed to add chat to TG folder; continuing without folder',
+        )
+        return false
+      }
+    })
   }
 
   /**
@@ -253,87 +391,96 @@ export class TgFolderService {
    * 避免逐个 2N 次调用触发 FLOOD_WAIT。失败只 warn。
    */
   async backfill(chatIds?: Array<number | bigint>): Promise<TgFolderBackfillResult> {
-    const ids = (chatIds ?? this.collectPairChatIds()).map(id => Number(id)).filter(id => Number.isFinite(id))
-    const summary: TgFolderBackfillResult = {
-      enabled: resolveTgFolderConfig().enabled,
-      total: ids.length,
-      added: 0,
-      skipped: 0,
-      failed: 0,
-    }
-
     const config = resolveTgFolderConfig()
-    if (!config.enabled || ids.length === 0) {
-      summary.skipped = ids.length
-      return summary
-    }
-
     const resolved = this.resolveAgent()
-    if (!resolved) {
-      summary.skipped = ids.length
-      return summary
-    }
+    const userKey = this.resolveUserKey(resolved)
 
-    try {
-      const peers = (await resolved.client.resolvePeerMany(ids as unknown as number[]))
-        .filter((peer): peer is tl.TypeInputPeer => Boolean(peer))
-      summary.failed = ids.length - peers.length
-
-      const filters = await this.loadFolders(resolved)
-      const existing = findFolderByTitle(filters, config.title)
-      const present = new Set((existing?.includePeers ?? []).map(inputPeerKey).filter(Boolean) as string[])
-      const missing: tl.TypeInputPeer[] = []
-
-      for (const peer of peers) {
-        const key = inputPeerKey(peer)
-        if (!key || present.has(key)) {
-          summary.skipped++
-          continue
-        }
-        present.add(key)
-        missing.push(peer)
+    return await withUserFolderLock(userKey, async () => {
+      const state = getUserFolderState(userKey)
+      const rawIds = chatIds ?? await this.collectPairChatIds(userKey, resolved)
+      const ids = rawIds.map(id => Number(id)).filter(id => Number.isFinite(id))
+      const summary: TgFolderBackfillResult = {
+        enabled: config.enabled,
+        total: ids.length,
+        added: 0,
+        skipped: 0,
+        failed: 0,
       }
 
-      if (missing.length === 0)
+      if (!config.enabled || ids.length === 0 || !resolved) {
+        summary.skipped = ids.length
         return summary
-
-      if (existing) {
-        await resolved.client.editFolder({
-          folder: existing,
-          modification: { includePeers: [...(existing.includePeers ?? []), ...missing] },
-        })
-      }
-      else {
-        await resolved.client.createFolder({
-          title: folderTitleEntities(config.title),
-          emoticon: config.emoji,
-          includePeers: missing,
-          excludePeers: [],
-          pinnedPeers: [],
-        })
       }
 
-      summary.added = missing.length
-      logger.info(
-        { instanceId: this.instance.id, title: config.title, added: summary.added, total: summary.total },
-        'Backfilled TG folder with existing pairs',
-      )
-      return summary
-    }
-    catch (error) {
-      summary.failed = ids.length - summary.skipped
-      logger.warn(
-        { error, instanceId: this.instance.id, title: config.title },
-        'Failed to backfill TG folder; continuing without folder',
-      )
-      return summary
-    }
+      try {
+        const peers = (await resolved.client.resolvePeerMany(ids as unknown as number[]))
+          .filter((peer): peer is tl.TypeInputPeer => Boolean(peer))
+        summary.failed = ids.length - peers.length
+
+        const filters = await this.loadFolders(resolved)
+        const existing = findFolderByTitle(filters, config.title)
+        const present = new Set((existing?.includePeers ?? []).map(inputPeerKey).filter(Boolean) as string[])
+        for (const key of present)
+          state.knownPeers.add(key)
+
+        const missing: tl.TypeInputPeer[] = []
+        for (const peer of peers) {
+          const key = inputPeerKey(peer)
+          if (!key || present.has(key)) {
+            summary.skipped++
+            continue
+          }
+          present.add(key)
+          missing.push(peer)
+        }
+
+        if (missing.length === 0)
+          return summary
+
+        if (existing) {
+          await resolved.client.editFolder({
+            folder: existing,
+            modification: { includePeers: [...(existing.includePeers ?? []), ...missing] },
+          })
+        }
+        else {
+          await resolved.client.createFolder({
+            title: folderTitleEntities(config.title),
+            emoticon: config.emoji,
+            includePeers: missing,
+            excludePeers: [],
+            pinnedPeers: [],
+          })
+        }
+
+        for (const peer of missing) {
+          const key = inputPeerKey(peer)
+          if (key)
+            state.knownPeers.add(key)
+        }
+
+        summary.added = missing.length
+        logger.info(
+          { instanceId: this.instance.id, userKey, title: config.title, added: summary.added, total: summary.total },
+          'Backfilled TG folder with existing pairs',
+        )
+        return summary
+      }
+      catch (error) {
+        summary.failed = ids.length - summary.skipped
+        logger.warn(
+          { error, instanceId: this.instance.id, title: config.title },
+          'Failed to backfill TG folder; continuing without folder',
+        )
+        return summary
+      }
+    })
   }
 }
 
 const services = new WeakMap<Instance, TgFolderService>()
 
-/** 每实例一个 service（分组属于各自账号，绝不跨实例复用）。 */
+/** 每实例返回一个 service 包装器（底层锁与已入组集合按 TG User ID 跨实例共享）。 */
 export function getTgFolderService(instance: Instance): TgFolderService {
   let service = services.get(instance)
   if (!service) {

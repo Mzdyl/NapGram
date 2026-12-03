@@ -24,10 +24,10 @@ import { MediaGroupHandler } from './handlers/MediaGroupHandler.js'
 import type { ForwardFailureNotice, TgChatMigration } from './handlers/TelegramMessageHandler.js'
 import { classifySendFailure, createTgFailureNotice, extractChatMigration, TelegramMessageHandler } from './handlers/TelegramMessageHandler.js'
 import { ForwardMediaPreparer } from './senders/MediaPreparer.js'
-import { TelegramSender, withFloodWaitRetry } from './senders/TelegramSender.js'
+import { extractSentTelegramMessages, TelegramSender, withFloodWaitRetry } from './senders/TelegramSender.js'
 import { GroupMemberNoticeService } from './services/GroupMemberNoticeService.js'
 import { GroupMetaSyncService } from './services/GroupMetaSyncService.js'
-import { ForwardMapper } from './services/MessageMapper.js'
+import { extractTgTextAndFileId, ForwardMapper } from './services/MessageMapper.js'
 import {
   FRIEND_REQUEST_ACTIONS,
   formatFriendRequestNotice,
@@ -220,6 +220,10 @@ export class ForwardFeature {
   private readonly ownerActionsDone = new Set<string>()
   /** 本实例是否已挂上 callback_query 监听（用于 destroy 时精确摘掉自己那一份）。 */
   private ownerActionCallbackAttached = false
+  /** 已经挂载了“其他 bot 消息”监听的 UserBot 实例（防止重复挂，destroy 时摘掉）。 */
+  private attachedUserBot?: Telegram
+  /** 最近处理过的非编辑 TG 消息键（防止 tgBot 与 tgUserBot 双收重发）。 */
+  private readonly processedTgMsgKeys = new Set<string>()
   private telegramSendQueue: TelegramSendQueueState = {
     chain: Promise.resolve(),
     nextAvailableAt: 0,
@@ -236,6 +240,28 @@ export class ForwardFeature {
       logger.debug(`[Forward] Ignored TG message during shutdown: ${tgMsg.id}`)
       return
     }
+    this.ensureUserBotOtherBotListener()
+    const release = inFlightTracker.enter()
+    try {
+      await this.processTelegramMessage(tgMsg, false)
+    }
+    finally {
+      release()
+    }
+  }
+
+  private handleUserBotTgMessage = async (tgMsg: Message) => {
+    if (!this.acceptingMessages)
+      return
+    if ((env as any).DISABLE_FORWARD_OTHER_BOT)
+      return
+    const senderPeer = (tgMsg as any)?.sender
+    if (senderPeer?.isBot !== true)
+      return
+    const myBotId = this.tgBot?.me?.id
+    if (myBotId !== undefined && senderPeer?.id === myBotId)
+      return
+
     const release = inFlightTracker.enter()
     try {
       await this.processTelegramMessage(tgMsg, false)
@@ -270,9 +296,48 @@ export class ForwardFeature {
   private async handleTgChatMigration(migration: TgChatMigration): Promise<void> {
     const { fromChatId, toChatId } = migration
     try {
+      const threadIdsByPairId = new Map<number, bigint>()
+      const allPairs = typeof this.forwardMap?.getAll === 'function' ? this.forwardMap.getAll() : []
+      if (Array.isArray(allPairs)) {
+        for (const pair of allPairs as ForwardPairRecord[]) {
+          if (pair && BigInt(pair.tgChatId) === fromChatId && pair.tgThreadId !== null && pair.tgThreadId !== undefined) {
+            threadIdsByPairId.set(Number(pair.id), BigInt(pair.tgThreadId))
+          }
+        }
+      }
+
       const outcome = await applyTgChatMigration(this.forwardMap, fromChatId, toChatId)
-      for (const item of outcome.updated)
+      let restoredThreads = false
+      for (const item of outcome.updated) {
         logger.info(`[Forward] TG 群已迁移到超级群，pair ${item.pairId} 自动更新 ${item.oldChatId} → ${item.newChatId}`)
+        const savedThreadId = threadIdsByPairId.get(Number(item.pairId))
+        if (savedThreadId !== undefined) {
+          try {
+            if (typeof db?.update === 'function') {
+              await db.update(schema.forwardPair)
+                .set({ tgThreadId: savedThreadId } as any)
+                .where(eq(schema.forwardPair.id, item.pairId))
+              restoredThreads = true
+            }
+          }
+          catch (err) {
+            logger.warn({ err, pairId: item.pairId }, '[Forward] 迁移后恢复 tgThreadId 失败')
+          }
+        }
+      }
+      if (restoredThreads) {
+        await (this.forwardMap as any)?.reload?.()
+      }
+
+      if (outcome.updated.length > 0) {
+        if (this.isPersonalMode()) {
+          await this.repromoteBotAfterMigration(toChatId)
+        }
+        await getTgFolderService(this.instance).ensureChat(toChatId).catch((err) => {
+          logger.debug({ err, toChatId: String(toChatId) }, '[Forward] 迁移后同步 TG 分组失败')
+        })
+      }
+
       if (outcome.updated.length === 0 && outcome.failed.length === 0) {
         logger.debug(`[Forward] TG 群 ${fromChatId} → ${toChatId} 迁移：没有配对指向旧群，无需更新`)
         return
@@ -294,6 +359,53 @@ export class ForwardFeature {
         chatId: toChatId,
         throttleKey: `migrate-failed:${toChatId}`,
       })
+    }
+  }
+
+  private async repromoteBotAfterMigration(chatId: bigint): Promise<void> {
+    const userBot = this.instance.tgUserBot
+    const client = (userBot as any)?.client
+    if (!userBot?.isOnline || !client)
+      return
+
+    const botMe = this.tgBot?.me as any
+    const botPeer = botMe?.username || (botMe?.id !== undefined && botMe?.id !== null ? Number(botMe.id) : undefined)
+    if (!botPeer)
+      return
+
+    const numericChatId = Number(chatId)
+    try {
+      if (typeof client.addChatMembers === 'function') {
+        try {
+          await client.addChatMembers(numericChatId, [botPeer], { forwardCount: 0 })
+        }
+        catch (err) {
+          if (!/USER_ALREADY_PARTICIPANT|already.*participant|already.*member/i.test(String((err as any)?.message || err)))
+            logger.debug({ err, chatId: String(chatId) }, '[Forward] 迁移后邀请 bot 失败')
+        }
+      }
+      if (typeof client.editAdminRights === 'function') {
+        await client.editAdminRights({
+          chatId: numericChatId,
+          userId: botPeer,
+          rights: {
+            changeInfo: true,
+            postMessages: true,
+            editMessages: true,
+            deleteMessages: true,
+            banUsers: true,
+            inviteUsers: true,
+            pinMessages: true,
+            manageCall: true,
+            anonymous: false,
+            manageTopics: false,
+          },
+          rank: 'NapGram',
+        })
+      }
+    }
+    catch (err) {
+      logger.warn({ err, chatId: String(chatId) }, '[Forward] 迁移后重新提权 tgBot 失败')
     }
   }
 
@@ -426,25 +538,13 @@ export class ForwardFeature {
       return
     }
 
-    let unified: UnifiedMessage | undefined
-    try {
-      unified = messageConverter.fromTelegram(tgMsg as any)
-    }
-    catch (e) {
-      logger.debug(e, '[Forward] Failed to convert TG message')
-    }
-    if (isEdit && unified)
-      unified.metadata = { ...(unified.metadata || {}), isEdited: true }
-
-    await this.publishTgPluginEvent(tgMsg, pair, unified, threadId ? Number(threadId) : undefined)
-
-    // Publish gateway event (doesn't affect forwarding)
-    try {
-      const gatewayMessage = unified ?? messageConverter.fromTelegram(tgMsg as any)
-      await getEventPublisher().publishMessageCreated(this.instance.id, gatewayMessage as any, pair)
-    }
-    catch (e) {
-      logger.debug(e, '[Gateway] publishMessageCreated (TG) failed')
+    if (!isEdit) {
+      const dedupKey = `${String(tgMsg.chat.id)}:${String(tgMsg.id)}`
+      if (this.processedTgMsgKeys.has(dedupKey)) {
+        logger.debug(`[Forward][TG->QQ] Deduplicated TG message: ${dedupKey}`)
+        return
+      }
+      this.markTgMessageProcessed(dedupKey)
     }
 
     if (isEdit && this.isRecallCommandText(rawText)) {
@@ -457,6 +557,11 @@ export class ForwardFeature {
       return
     }
 
+    if ((mergedFlags & (flags.DISABLE_FORWARD | flags.DISABLE_TG2Q)) !== 0) {
+      logger.debug({ pairId: pair.id, mergedFlags }, '[Forward][TG->QQ] skipped by DISABLE_FORWARD / DISABLE_TG2Q flag')
+      return
+    }
+
     // Check forward mode (TG -> QQ is index 1)
     const forwardMode = this.getForwardMode(pair)
     if (forwardMode[1] === '0') {
@@ -464,8 +569,59 @@ export class ForwardFeature {
       return
     }
 
+    let existingEditMapping: any
     if (isEdit) {
-      await this.recallMappedQQMessage(tgMsg, pair)
+      existingEditMapping = await ((this.mapper as any).findLatestActiveTgMapping?.(
+        pair.instanceId,
+        tgChatId,
+        BigInt(tgMsg.id),
+      ) ?? this.mapper.findQqSource(pair.instanceId, tgChatId, BigInt(tgMsg.id)))
+
+      if (!existingEditMapping) {
+        logger.debug(`[Forward][TG->QQ] ignored edit for unmapped TG message ${tgMsg.id}`)
+        return
+      }
+
+      const hasStoredSnapshot = existingEditMapping.tgMessageText !== undefined || existingEditMapping.tgFileId !== undefined
+      if (hasStoredSnapshot) {
+        const currentSnapshot = extractTgTextAndFileId(tgMsg)
+        const storedText = existingEditMapping.tgMessageText ?? null
+        const storedFileId = existingEditMapping.tgFileId ?? null
+        if (storedText === (currentSnapshot.tgMessageText ?? null) && storedFileId === (currentSnapshot.tgFileId ?? null)) {
+          logger.debug(`[Forward][TG->QQ] ignored invalid/no-op TG edit for ${tgMsg.id}`)
+          return
+        }
+      }
+    }
+
+    let unified: UnifiedMessage | undefined
+    try {
+      unified = messageConverter.fromTelegram(tgMsg as any)
+    }
+    catch (e) {
+      logger.debug(e, '[Forward] Failed to convert TG message')
+    }
+    if (isEdit && unified)
+      unified.metadata = { ...(unified.metadata || {}), isEdited: true }
+
+    if (!isEdit) {
+      await this.publishTgPluginEvent(tgMsg, pair, unified, threadId ? Number(threadId) : undefined)
+
+      // Publish gateway event (doesn't affect forwarding)
+      try {
+        const gatewayMessage = unified ?? messageConverter.fromTelegram(tgMsg as any)
+        await getEventPublisher().publishMessageCreated(this.instance.id, gatewayMessage as any, pair)
+      }
+      catch (e) {
+        logger.debug(e, '[Gateway] publishMessageCreated (TG) failed')
+      }
+    }
+
+    if (isEdit) {
+      const recalled = await this.recallMappedQQMessage(tgMsg, pair, existingEditMapping)
+      if (!recalled) {
+        unified = this.prefixEditedUnifiedMessage(unified, tgMsg)
+      }
     }
 
     await this.tgMessageHandler.handleTGMessage(tgMsg, pair, unified)
@@ -802,9 +958,7 @@ export class ForwardFeature {
     this.qqClient.on('message', this.handleQQMessage)
     this.qqClient.on('poke', this.handlePokeEvent)
     this.qqClient.on('friend.increase', this.handleFriendIncrease)
-    this.qqClient.on('friend.decrease', this.handleFriendDecrease)
     this.qqClient.on('group.increase', this.handleGroupIncrease)
-    this.qqClient.on('group.decrease', this.handleGroupDecrease)
     // 「别人加我」/「邀请我入群」：NapCat 的 post_type=request（Naplink 路由成
     // request.friend / request.group），以前完全没人听 —— owner 只能自己去 QQ 里看。
     this.qqClient.on('request.friend', this.handleFriendRequest)
@@ -814,8 +968,32 @@ export class ForwardFeature {
     this.qqClient.on('connection:restored', this.handleQQConnectionRestored)
     this.tgBot.addNewMessageEventHandler(this.handleTgMessage)
     this.tgBot.addEditedMessageEventHandler?.(this.handleTgEditedMessage)
+    this.ensureUserBotOtherBotListener()
     this.setupOwnerActionCallbackListener()
     logger.debug('[ForwardFeature] listeners attached')
+  }
+
+  private ensureUserBotOtherBotListener(): void {
+    if ((env as any).DISABLE_FORWARD_OTHER_BOT)
+      return
+    const userBot = this.instance?.tgUserBot
+    if (!userBot || typeof userBot.addNewMessageEventHandler !== 'function')
+      return
+    if (this.attachedUserBot === userBot)
+      return
+
+    if (this.attachedUserBot && typeof this.attachedUserBot.removeNewMessageEventHandler === 'function') {
+      try {
+        this.attachedUserBot.removeNewMessageEventHandler(this.handleUserBotTgMessage)
+      }
+      catch (err) {
+        logger.debug({ err }, '[Forward] failed to detach previous tgUserBot message handler')
+      }
+    }
+
+    userBot.addNewMessageEventHandler(this.handleUserBotTgMessage)
+    this.attachedUserBot = userBot
+    logger.debug('[Forward] attached tgUserBot listener for other TG bots')
   }
 
   /**
@@ -844,6 +1022,8 @@ export class ForwardFeature {
     const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
     const payload = parseOwnerActionCallbackData(dataStr)
     if (!payload)
+      return
+    if (payload.instanceId !== undefined && payload.instanceId !== Number(this.instance.id))
       return
 
     const answer = async (params?: { text?: string, alert?: boolean }) => {
@@ -956,6 +1136,7 @@ export class ForwardFeature {
         return { ok: false, line: '❌ 当前 QQ 客户端不支持处理好友申请', toast: '❌ 客户端不支持' }
 
       await handler.call(this.qqClient, subject.flag, approve)
+      await this.updateQqRequestStatus(subject.flag, approve)
       return { ok: true, line: ownerActionResultLine(action), toast: approve ? '已同意' : '已拒绝' }
     }
 
@@ -965,11 +1146,35 @@ export class ForwardFeature {
         return { ok: false, line: '❌ 当前 QQ 客户端不支持处理入群申请', toast: '❌ 客户端不支持' }
 
       await handler.call(this.qqClient, subject.flag, subject.subType, approve)
+      await this.updateQqRequestStatus(subject.flag, approve)
       return { ok: true, line: ownerActionResultLine(action), toast: approve ? '已同意' : '已拒绝' }
     }
 
     // 新好友 / 新群通知上只有 建群 / 忽略，没有同意/拒绝
     return { ok: false, line: '', toast: '该通知不支持这个动作' }
+  }
+
+  private async updateQqRequestStatus(flag: string, approve: boolean): Promise<void> {
+    try {
+      const qqRequestTable = (schema as any)?.qqRequest
+      if (!qqRequestTable || typeof db?.update !== 'function')
+        return
+      const rawOwner = String(this.instance?.owner ?? '').trim().replace(/^tg:(?:u:)?/i, '')
+      const handledBy = /^\d+$/.test(rawOwner) ? BigInt(rawOwner) : null
+      await db.update(qqRequestTable)
+        .set({
+          status: approve ? 'approved' : 'rejected',
+          handledBy,
+          handledAt: new Date(),
+        })
+        .where(and(
+          eq(qqRequestTable.instanceId, Number(this.instance.id)),
+          eq(qqRequestTable.flag, flag),
+        ))
+    }
+    catch (error) {
+      logger.debug({ error, flag }, '[Forward][owner] failed to update schema.qqRequest status')
+    }
   }
 
   /** 给 owner 发一条带 inline keyboard 的通知，返回 messageId（编辑时要用） */
@@ -982,7 +1187,7 @@ export class ForwardFeature {
     try {
       const normalizedChatId = telegramSend.normalizeTelegramChatId(chatId)
       const sent = await this.tgBot.sendText(normalizedChatId, text, {
-        replyMarkup: toOwnerActionKeyboard(actions, nonce),
+        replyMarkup: toOwnerActionKeyboard(actions, nonce, Number(this.instance.id)),
       })
       return Number((sent as any)?.id) || undefined
     }
@@ -1202,31 +1407,84 @@ export class ForwardFeature {
     logger.info(`[Forward][TG->QQ] handled edited /rm command for TG message ${tgMsg.id}`)
   }
 
-  private async recallMappedQQMessage(tgMsg: Message, pair: ForwardPairRecord) {
-    const source = await this.mapper.findQqSource(
+  private markTgMessageProcessed(key: string): void {
+    this.processedTgMsgKeys.add(key)
+    if (this.processedTgMsgKeys.size > 500) {
+      const oldest = this.processedTgMsgKeys.values().next()
+      if (!oldest.done)
+        this.processedTgMsgKeys.delete(oldest.value)
+    }
+    const timer = setTimeout(() => {
+      this.processedTgMsgKeys.delete(key)
+    }, 60 * 1000)
+    ;(timer as any)?.unref?.()
+  }
+
+  private prefixEditedUnifiedMessage(unified: UnifiedMessage | undefined, tgMsg: Message): UnifiedMessage | undefined {
+    if (unified) {
+      const contents = Array.isArray(unified.content) ? [...unified.content] : []
+      const firstTextIdx = contents.findIndex(c => c.type === 'text')
+      if (firstTextIdx >= 0) {
+        const first = contents[firstTextIdx] as any
+        contents[firstTextIdx] = {
+          ...first,
+          data: { ...first.data, text: `[编辑] ${String(first.data?.text ?? '')}` },
+        }
+      }
+      else {
+        contents.unshift({ type: 'text', data: { text: '[编辑] ' } } as MessageContent)
+      }
+      return { ...unified, content: contents }
+    }
+    const fallbackText = String((tgMsg as any)?.text ?? '').trim()
+    return {
+      id: String(tgMsg.id),
+      platform: 'telegram',
+      sender: {
+        id: String((tgMsg as any)?.sender?.id ?? '0'),
+        name: String((tgMsg as any)?.sender?.displayName ?? (tgMsg as any)?.sender?.username ?? ''),
+      },
+      chat: { id: String(tgMsg.chat?.id ?? ''), type: 'group' },
+      content: [{ type: 'text', data: { text: `[编辑] ${fallbackText}` } }],
+      timestamp: Date.now(),
+    } as UnifiedMessage
+  }
+
+  private async recallMappedQQMessage(tgMsg: Message, pair: ForwardPairRecord, preResolvedSource?: any): Promise<boolean> {
+    const source = preResolvedSource ?? await this.mapper.findQqSource(
       pair.instanceId,
       BigInt(pair.tgChatId),
       BigInt(tgMsg.id),
     )
     if (!source?.seq) {
       logger.debug(`[Forward][TG->QQ] edited message ${tgMsg.id} has no QQ mapping to recall`)
-      return
+      return false
     }
 
+    let recalled = false
     try {
       await this.qqClient.recallMessage(String(source.seq))
-      await db.update(schema.message)
-        .set({ ignoreDelete: true })
-        .where(and(
-          eq(schema.message.instanceId, pair.instanceId),
-          eq(schema.message.tgChatId, BigInt(pair.tgChatId)),
-          eq(schema.message.tgMsgId, BigInt(tgMsg.id)),
-        ))
+      recalled = true
       logger.info(`[Forward][TG->QQ] recalled old QQ message ${source.seq} before reposting edited TG ${tgMsg.id}`)
     }
     catch (error) {
       logger.warn(error, `[Forward][TG->QQ] failed to recall old QQ message ${source.seq} before edit repost`)
     }
+    finally {
+      try {
+        await db.update(schema.message)
+          .set({ ignoreDelete: true })
+          .where(and(
+            eq(schema.message.instanceId, pair.instanceId),
+            eq(schema.message.tgChatId, BigInt(pair.tgChatId)),
+            eq(schema.message.tgMsgId, BigInt(tgMsg.id)),
+          ))
+      }
+      catch (err) {
+        logger.debug(err, `[Forward][TG->QQ] failed to mark old Message ignoreDelete=true for TG ${tgMsg.id}`)
+      }
+    }
+    return recalled
   }
 
   async sendPluginMessageToTelegram(
@@ -1622,8 +1880,15 @@ export class ForwardFeature {
 
       const qqChatType = msg.chat.type === 'private' ? 'private' : msg.chat.type === 'channel' ? 'channel' : 'group'
       let pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, msg.chat.id, qqChatType)
-      if (!pair && this.isPersonalMode())
-        pair = await this.personalPairProvisioner.ensurePairForQQMessage(msg, qqChatType)
+      if (!pair && this.isPersonalMode()) {
+        const instanceFlags = Number((this.instance as any)?.flags ?? 0)
+        if (qqChatType === 'private' && (instanceFlags & flags.DISABLE_AUTO_CREATE_PM) !== 0) {
+          logger.debug({ qqRoomId: String(msg.chat.id) }, '[Forward] Auto-create PM skipped by DISABLE_AUTO_CREATE_PM')
+        }
+        else {
+          pair = await this.personalPairProvisioner.ensurePairForQQMessage(msg, qqChatType)
+        }
+      }
       if (!pair) {
         // 这里以前是 warn（为了「发出去的消息凭空消失」有据可查）。但**未绑定配对**是
         // 稳态，不是故障：13 小时 71 条里 63 条来自同一个没绑定的群，warn 位被它占满。
@@ -1661,17 +1926,18 @@ export class ForwardFeature {
       }))
         return
 
-      // 记水位：这条消息「处理过了」（下面无论发出去、被过滤还是发失败都算），
-      // 停机重启后的补拉就从这里往后拉。放在拿不到 pair 的 return 之后 ——
-      // 没绑定的聊天不写水位，将来绑定也不该把绑定前的历史刷进 TG。
-      await this.recordCatchupWatermark(msg, qqChatType)
-
       // Publish gateway event (doesn't affect forwarding)
       try {
         await getEventPublisher().publishMessageCreated(this.instance.id, msg as any, pair)
       }
       catch (e) {
         logger.debug(e, '[Gateway] publishMessageCreated (QQ) failed')
+      }
+
+      const mergedFlags = Number((pair as any)?.flags ?? 0) | Number((this.instance as any)?.flags ?? 0)
+      if ((mergedFlags & flags.DISABLE_FORWARD) !== 0) {
+        logger.debug({ pairId: pair.id, mergedFlags }, '[Forward][QQ->TG] skipped by DISABLE_FORWARD flag')
+        return
       }
 
       // Check forward mode (QQ -> TG is index 0)
@@ -1740,6 +2006,18 @@ export class ForwardFeature {
 
       // 填充 @ 提及的展示名称：优先群名片，其次昵称，最后 QQ 号
       await MessageUtils.populateAtDisplayNames(msg, this.qqClient)
+      if ((mergedFlags & flags.HIDE_ALL_QQ_NUMBER) !== 0) {
+        for (const seg of msg.content || []) {
+          if (seg?.type === 'at') {
+            const data: any = seg.data ?? {}
+            const uid = String(data.userId ?? data.qq ?? '').trim()
+            const uname = String(data.userName ?? '').trim()
+            if (data.isAll !== true && uid.toLowerCase() !== 'all' && uid !== '-1' && (!uname || uname === uid)) {
+              data.userName = '某成员'
+            }
+          }
+        }
+      }
 
       const tgChatId = Number(pair.tgChatId)
       // 每条 QQ 消息都要拿 chat 才能发：走 10 分钟缓存，别每条消息一次 RPC。
@@ -1777,7 +2055,12 @@ export class ForwardFeature {
       }
 
       if (sentMsg) {
-        await this.mapper.saveMessage(msg, sentMsg, pair.instanceId, pair.qqRoomId, BigInt(tgChatId))
+        for (const sentItem of extractSentTelegramMessages(sentMsg)) {
+          await this.mapper.saveMessage(msg, sentItem, pair.instanceId, pair.qqRoomId, BigInt(tgChatId))
+        }
+
+        // 记水位：只有发送成功后才推进水位，避免失败消息推进水位后被 catch-up 跳过。
+        await this.recordCatchupWatermark(msg, qqChatType)
 
         // 去重的落标点：**发送成功 + 映射写进去之后**才记 30s 窗口。
         // 放这里而不是入口处，重投才有的救（失败的那条不会被自己的标记吃掉）。
@@ -1927,12 +2210,19 @@ export class ForwardFeature {
       if (!hasConfiguredWorkMode(this.instance))
         return
 
-      // Find mapping for this group
-      const pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, groupId, 'group')
+      // Find mapping for this group (fallback to private pair when group misses)
+      let pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, groupId, 'group')
+      if (!pair) {
+        pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, groupId, 'private')
+      }
       if (!pair)
         return
 
       if (this.shouldSkipInactivePair('qq2tg', pair, { qqRoomId: groupId, event: 'poke' }))
+        return
+
+      const mergedFlags = Number((pair as any)?.flags ?? 0) | Number((this.instance as any)?.flags ?? 0)
+      if ((mergedFlags & (flags.DISABLE_FORWARD | flags.DISABLE_POKE)) !== 0)
         return
 
       // Check if forwarding is enabled (QQ->TG)
@@ -1941,21 +2231,32 @@ export class ForwardFeature {
         return
 
       const tgChatId = BigInt(pair.tgChatId)
+      const hideQqNumber = (mergedFlags & flags.HIDE_ALL_QQ_NUMBER) !== 0
+      const fallbackOpLabel = hideQqNumber ? '某成员' : operatorId
+      const fallbackTargetLabel = hideQqNumber ? '对方' : targetId
 
       let msgText = ''
       if (operatorId === targetId) {
-        msgText = `User ${operatorId} poked themselves`
+        msgText = `User ${fallbackOpLabel} poked themselves`
       }
       else {
-        msgText = `👉 User ${operatorId} poked ${targetId}`
+        msgText = `👉 User ${fallbackOpLabel} poked ${fallbackTargetLabel}`
 
         // Try to get names/cards for better display
         try {
-          const opInfo = await this.qqClient.getGroupMemberInfo(groupId, operatorId)
-          const targetInfo = await this.qqClient.getGroupMemberInfo(groupId, targetId)
-          const opName = opInfo?.card || opInfo?.nickname || operatorId
-          const targetName = targetInfo?.card || targetInfo?.nickname || targetId
-          msgText = `👉 ${opName} ${this.resolvePokeActionWord(meta)} ${targetName}`
+          if (pair.qqChatType === 'private') {
+            const friendInfo = await this.qqClient.getFriendInfo(operatorId).catch(() => null)
+            const opName = (friendInfo as any)?.remark || friendInfo?.name || fallbackOpLabel
+            const targetName = targetId === String(this.qqClient.uin) ? '你' : fallbackTargetLabel
+            msgText = `👉 ${opName} ${this.resolvePokeActionWord(meta)} ${targetName}`
+          }
+          else {
+            const opInfo = await this.qqClient.getGroupMemberInfo(groupId, operatorId)
+            const targetInfo = await this.qqClient.getGroupMemberInfo(groupId, targetId)
+            const opName = opInfo?.card || opInfo?.nickname || fallbackOpLabel
+            const targetName = targetInfo?.card || targetInfo?.nickname || fallbackTargetLabel
+            msgText = `👉 ${opName} ${this.resolvePokeActionWord(meta)} ${targetName}`
+          }
         }
         catch {
           // ignore errors fetching names
@@ -2091,6 +2392,13 @@ export class ForwardFeature {
         return
 
       const subType: 'add' | 'invite' = request?.subType === 'invite' ? 'invite' : 'add'
+      if (subType !== 'invite') {
+        const boundPair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, groupId, 'group')
+        if (!boundPair) {
+          logger.debug({ groupId, userId, subType }, '[Forward] Skipping non-invite group request for unbound group in personal mode')
+          return
+        }
+      }
       const name = String(request?.nickname ?? request?.userName ?? '').trim()
         || (userId ? await this.qqClient.getStrangerInfo?.(userId).then((info: any) => String(info?.nickname ?? info?.nick ?? '')).catch(() => '') : '')
         || ''
@@ -2126,63 +2434,6 @@ export class ForwardFeature {
     }
   }
 
-  private async removePersonalPair(pair: ForwardPairRecord, chatType: 'private' | 'group' | 'channel', qqRoomId: string, notice: string) {
-    if (typeof (this.forwardMap as any).remove === 'function') {
-      await (this.forwardMap as any).remove({ type: chatType, id: qqRoomId })
-    }
-    else {
-      await db.delete(schema.forwardPair).where(eq(schema.forwardPair.id, pair.id))
-      await (this.forwardMap as any).reload?.()
-    }
-
-    const ownerId = this.instance.owner
-    if (ownerId)
-      await MessageUtils.replyTG(this.tgBot, ownerId, notice).catch(error => logger.warn(error, 'Failed to notify owner after personal pair removal'))
-
-    if (!isPairInactive(pair)) {
-      await MessageUtils.replyTG(this.tgBot, BigInt(pair.tgChatId), notice, pair.tgThreadId ?? undefined)
-        .catch(error => logger.warn(error, 'Failed to notify pair chat after personal pair removal'))
-    }
-  }
-
-  private handleFriendDecrease = async (uin: string) => {
-    try {
-      if (!hasConfiguredWorkMode(this.instance) || !this.isPersonalMode())
-        return
-
-      const pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, uin, 'private')
-      if (!pair)
-        return
-
-      await this.removePersonalPair(pair, 'private', uin, `👤 【个人模式】QQ 好友 ${uin} 已删除，相关绑定已清理。`)
-      logger.info({ uin, pairId: pair.id }, 'Removed personal private pair after friend decrease')
-    }
-    catch (error) {
-      logger.error('Failed to handle friend decrease:', error)
-    }
-  }
-
-  private handleGroupDecrease = async (groupId: string, uin: string) => {
-    try {
-      if (!hasConfiguredWorkMode(this.instance) || !this.isPersonalMode())
-        return
-
-      const selfUin = String(this.qqClient.uin)
-      if (!uin || String(uin) !== selfUin)
-        return
-
-      const pair = await findPairByQQWithChatType(this.forwardMap, this.instance.id, groupId, 'group')
-      if (!pair)
-        return
-
-      await this.removePersonalPair(pair, 'group', groupId, `👥 【个人模式】QQ 群 ${groupId} 已退出或机器人被移除，相关绑定已清理。`)
-      logger.info({ groupId, pairId: pair.id }, 'Removed personal group pair after bot group decrease')
-    }
-    catch (error) {
-      logger.error('Failed to handle group decrease:', error)
-    }
-  }
-
   private handleInputStatus = async (event: { chatId: string, chatType?: 'private' | 'group' | 'channel', typing: boolean }) => {
     try {
       if (!hasConfiguredWorkMode(this.instance))
@@ -2194,6 +2445,10 @@ export class ForwardFeature {
         return
 
       if (this.shouldSkipInactivePair('qq2tg', pair, { qqRoomId: event.chatId, event: 'input_status' }))
+        return
+
+      const mergedFlags = Number((pair as any)?.flags ?? 0) | Number((this.instance as any)?.flags ?? 0)
+      if ((mergedFlags & flags.DISABLE_FORWARD) !== 0)
         return
 
       const forwardMode = this.getForwardMode(pair)
@@ -2334,7 +2589,7 @@ export class ForwardFeature {
       return 0
 
     const raws = await this.fetchRecentHistory(qqChatType, roomId)
-    const messages = this.historyToUnified(raws, qqChatType, roomId, since, cursor.lastMsgId)
+    const messages = await this.historyToUnified(raws, qqChatType, roomId, since, cursor.lastMsgId)
     if (messages.length === 0)
       return 0
 
@@ -2387,13 +2642,13 @@ export class ForwardFeature {
    * 自己发的消息不在这里过滤：交给 `handleQQMessage` 的 `isSelfQQMessage`（senderId === uin），
    * 保持「一条判断、一处维护」。
    */
-  private historyToUnified(
+  private async historyToUnified(
     raws: any[],
     qqChatType: 'group' | 'private',
     roomId: string,
     since: number,
     lastMsgId?: string,
-  ): UnifiedMessage[] {
+  ): Promise<UnifiedMessage[]> {
     const convert = (messageConverter as any)?.fromNapCat
     if (typeof convert !== 'function') {
       logger.warn('[Forward][catch-up] messageConverter.fromNapCat is missing, skipped')
@@ -2416,7 +2671,7 @@ export class ForwardFeature {
           continue
 
         const timestamp = Number(message.timestamp || 0)
-        if (!timestamp || timestamp <= since)
+        if (!timestamp || timestamp < since)
           continue
 
         const chatId = String((message.chat as any)?.id ?? '')
@@ -2424,6 +2679,15 @@ export class ForwardFeature {
         if (chatId !== roomId || chatType !== qqChatType) {
           logger.debug(`[Forward][catch-up] skipped foreign history message ${id} (${chatType}:${chatId})`)
           continue
+        }
+
+        if (timestamp === since) {
+          const seqNum = Number((message.metadata as any)?.raw?.message_id ?? (message.metadata as any)?.raw?.seq ?? message.id)
+          const existsInDb = typeof (this.mapper as any).existsQqMessage === 'function' && Number.isFinite(seqNum)
+            ? await (this.mapper as any).existsQqMessage(Number(this.instance.id), qqChatType, BigInt(roomId), seqNum).catch(() => false)
+            : false
+          if (existsInDb)
+            continue
         }
 
         seen.add(id)
@@ -2534,13 +2798,20 @@ export class ForwardFeature {
     this.qqClient.off('message', this.handleQQMessage)
     this.qqClient.off('poke', this.handlePokeEvent)
     this.qqClient.off('friend.increase', this.handleFriendIncrease)
-    this.qqClient.off('friend.decrease', this.handleFriendDecrease)
     this.qqClient.off('group.increase', this.handleGroupIncrease)
-    this.qqClient.off('group.decrease', this.handleGroupDecrease)
     this.qqClient.off('request.friend', this.handleFriendRequest)
     this.qqClient.off('request.group', this.handleGroupRequest)
     this.qqClient.off('input.status', this.handleInputStatus)
     this.qqClient.off('connection:restored', this.handleQQConnectionRestored)
+    if (this.attachedUserBot) {
+      try {
+        this.attachedUserBot.removeNewMessageEventHandler?.(this.handleUserBotTgMessage)
+      }
+      catch (error) {
+        logger.debug(error, 'Failed to detach tgUserBot handler')
+      }
+      this.attachedUserBot = undefined
+    }
     if (this.ownerActionCallbackAttached) {
       const dispatcher = (this.tgBot as any)?.dispatcher
       try {

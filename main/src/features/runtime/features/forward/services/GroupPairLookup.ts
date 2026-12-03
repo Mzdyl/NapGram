@@ -1,5 +1,6 @@
 import type { ForwardMap, ForwardPairRecord, Instance } from '../../../runtime-types.js'
 import { toAbsBigInt } from '../../../../../shared/utils/bigintIds.js'
+import { isPairInactive } from './PairLifecycleService.js'
 
 /**
  * 群号可能是正数（旧数据）也可能是负数（`Pair.qqRoomId` 对群取负），统一按绝对值比较。
@@ -28,6 +29,8 @@ export function listGroupPairs(
 
   return (all as ForwardPairRecord[]).filter((pair) => {
     if (!pair)
+      return false
+    if (isPairInactive(pair))
       return false
     if (pair.instanceId !== undefined && pair.instanceId !== null && Number(pair.instanceId) !== Number(instance.id))
       return false

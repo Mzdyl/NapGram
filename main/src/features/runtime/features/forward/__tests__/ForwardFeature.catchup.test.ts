@@ -207,6 +207,7 @@ mock.module('../senders/TelegramSender.js', () => ({
     }
   },
   withFloodWaitRetry: (chat: any) => chat,
+  extractSentTelegramMessages: (sent: any) => (sent ? (Array.isArray(sent) ? sent : [sent]) : []),
 }))
 
 mock.module('../services/MessageMapper.js', () => ({
@@ -218,6 +219,7 @@ mock.module('../services/MessageMapper.js', () => ({
       state.mappers.push(this)
     }
   },
+  extractTgTextAndFileId: () => ({ tgMessageText: null, tgFileId: null }),
 }))
 
 mock.module('../services/PersonalPairProvisioner.js', () => ({
@@ -591,5 +593,42 @@ describe('startup catch-up', () => {
     expect(written.qqChatType).toBe('group')
     expect(written.qqRoomId).toBe(BigInt(ROOM))
     expect(written.lastMsgTime).toBe(NOW)
+  })
+
+  it('does not advance watermark when sendToTelegram fails', async () => {
+    const { feature } = buildFeature([createPair()])
+    state.senders[0].sendToTelegram.mockRejectedValueOnce(new Error('send failed'))
+    const live = {
+      id: 'live-fail-1',
+      platform: 'qq',
+      sender: { id: '10001', name: 'User' },
+      chat: { id: ROOM, type: 'group' },
+      content: [{ type: 'text', data: { text: 'hello' } }],
+      timestamp: NOW,
+      metadata: { raw: {} },
+    }
+
+    await (feature as any).handleQQMessage(live)
+
+    const written = state.upserts.find(entry => entry.lastMsgId === 'live-fail-1')
+    expect(written).toBeUndefined()
+  })
+
+  it('replays messages at timestamp === since unless id matches lastMsgId or already in Message table', async () => {
+    const watermarkAt = Math.floor((NOW - 5 * 60 * 1000) / 1000) * 1000
+    state.cursors = [{ lastMsgTime: watermarkAt, lastMsgId: '300' }]
+    const { feature } = buildFeature([createPair()], {
+      getGroupMsgHistory: mock().mockResolvedValue({
+        messages: [
+          historyMessage(300, watermarkAt),
+          historyMessage(301, watermarkAt),
+          historyMessage(302, watermarkAt),
+        ],
+      }),
+    })
+    state.mappers[0].existsQqMessage = mock(async (_inst: number, _t: string, _r: bigint, seq: number) => seq === 301)
+
+    expect(await feature.catchUpMissedMessages('startup')).toBe(1)
+    expect(sentIds()).toEqual(['302'])
   })
 })

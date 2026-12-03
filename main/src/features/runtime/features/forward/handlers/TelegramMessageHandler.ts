@@ -582,7 +582,7 @@ export class TelegramMessageHandler {
   }
 
   /** 提示语（「发来一个视频/文件」）。失败不影响主流程。 */
-  private async sendHint(pair: any, unified: UnifiedMessage, actionText: string): Promise<void> {
+  private async sendHint(pair: any, unified: UnifiedMessage, actionText: string, tgMsg?: any): Promise<void> {
     try {
       const hintMsg: UnifiedMessage = {
         id: `${unified.id}_hint`,
@@ -593,7 +593,10 @@ export class TelegramMessageHandler {
         content: [{ type: 'text', data: { text: buildSenderHeaderText(unified, actionText) } }],
         timestamp: Date.now(),
       }
-      await this.qqClient.sendMessage(String(pair.qqRoomId), hintMsg)
+      const hintReceipt = await this.qqClient.sendMessage(String(pair.qqRoomId), hintMsg)
+      if (hintReceipt?.success && tgMsg) {
+        await this.mapper.saveTgToQqMapping(hintMsg, tgMsg, hintReceipt, pair)
+      }
     }
     catch (e) {
       logger.warn('Failed to send hint message:', e)
@@ -999,9 +1002,32 @@ export class TelegramMessageHandler {
 
       // Message.seq 存的是 OneBot 短 message_id，不是 NTQQ real_seq；
       // NapCat v4.18+ 若同时收到 data.seq 会优先按 seq 查会话导致错引到最新一条消息，
-      // 因此这里只传 id，让 NapCat 通过 MessageUnique 短 ID 精确还原原消息。
-      const replySegment = qqReply
-        ? [{
+      // 因此默认只传 id，让 NapCat 通过 MessageUnique 短 ID 精确还原原消息。
+      // 当 realSeq > 0 时检查 getMessage(seq)：若 NapCat 5000 条缓存已淘汰（返回 null/抛错），
+      // 群聊回退发 seq: String(realSeq)，私聊补文本引用前缀以免丢上下文。
+      let replySegment: any[] = []
+      let privateReplyFallbackPrefix = ''
+      if (qqReply) {
+        const realSeqNum = Number(qqReply.realSeq ?? 0)
+        let messageFound = true
+        if (realSeqNum > 0 && typeof (this.qqClient as any).getMessage === 'function') {
+          try {
+            const fetched = qqReply.seq ? await (this.qqClient as any).getMessage(String(qqReply.seq)) : null
+            if (!fetched)
+              messageFound = false
+          }
+          catch {
+            messageFound = false
+          }
+        }
+
+        const replyPeer = {
+          chatType: qqReply.qqChatType === 'private' ? 1 : this.getReplyChatType(pair),
+          peerUid: String(qqReply.qqRoomId),
+        }
+
+        if (messageFound && qqReply.seq !== undefined && qqReply.seq !== null) {
+          replySegment = [{
             type: 'reply' as const,
             data: {
               id: String(qqReply.seq),
@@ -1009,17 +1035,49 @@ export class TelegramMessageHandler {
               pktnum: qqReply.pktnum,
               time: qqReply.time,
               senderUin: qqReply.senderUin,
-              peer: {
-                chatType: qqReply.qqChatType === 'private' ? 1 : this.getReplyChatType(pair),
-                peerUid: String(qqReply.qqRoomId),
-              },
+              peer: replyPeer,
             },
           }]
-        : []
+        }
+        else if (qqReply.qqChatType === 'group' && realSeqNum > 0) {
+          replySegment = [{
+            type: 'reply' as const,
+            data: {
+              seq: String(realSeqNum),
+              rand: qqReply.rand !== undefined ? String(qqReply.rand) : undefined,
+              pktnum: qqReply.pktnum,
+              time: qqReply.time,
+              senderUin: qqReply.senderUin,
+              peer: replyPeer,
+            },
+          }]
+        }
+        else if (qqReply.qqChatType === 'private') {
+          const who = qqReply.nick || qqReply.senderUin || '对方'
+          const brief = qqReply.brief || '...'
+          privateReplyFallbackPrefix = `(回复 ${who}：${brief})\n`
+        }
+        else if (qqReply.seq !== undefined && qqReply.seq !== null) {
+          replySegment = [{
+            type: 'reply' as const,
+            data: {
+              id: String(qqReply.seq),
+              rand: qqReply.rand !== undefined ? String(qqReply.rand) : undefined,
+              pktnum: qqReply.pktnum,
+              time: qqReply.time,
+              senderUin: qqReply.senderUin,
+              peer: replyPeer,
+            },
+          }]
+        }
+      }
 
       // CRITICAL: 只丢掉 TG 的 reply 段（里面是 TG message id，如 637）—— 我们自己会补 QQ reply 段。
       // `at` 段必须留着：以前连它一起过滤，`@张三 你看` 到 QQ 就只剩「你看」。
       unified.content = this.normalizeMentions(unified.content.filter(c => c.type !== 'reply'))
+      if (privateReplyFallbackPrefix) {
+        unified.content = [{ type: 'text', data: { text: privateReplyFallbackPrefix } }, ...unified.content]
+      }
 
       // 用户明确要求：TG 的遮罩（spoiler / 敏感内容）照片**当普通照片发**，不做闪照卡片、
       // 不加任何文字标注。converter 给遮罩图打了 `isSpoiler: true`，message-kit 的 toNapCat
@@ -1098,7 +1156,7 @@ export class TelegramMessageHandler {
             `[Forward][TG->QQ] ${notUploaded.length}/${fileContents.length} file(s) not uploaded (otherMedia=${otherMediaPresent}), fallback to merged forward: tg=${tgMsg.id}`,
           )
           if (showTGToQQNickname)
-            await this.sendHint(pair, unified, '发来一个文件')
+            await this.sendHint(pair, unified, '发来一个文件', tgMsg)
 
           const forwardUnified: UnifiedMessage = {
             ...unified,
@@ -1209,10 +1267,14 @@ export class TelegramMessageHandler {
             this.createQqMessage(unified, pair, headerSegments),
           )
           // 文本气泡自己失败也算丢东西（媒体可能随后发成功），单独记一笔。
-          if (headerReceipt && headerReceipt.success === false)
+          if (headerReceipt && headerReceipt.success === false) {
             failureNotified = await this.notifyFailure(pair, 'text', { unified, error: headerReceipt.error, tgId: tgMsg.id })
-          else
+          }
+          else {
             partialDelivered = true
+            if (headerReceipt?.success)
+              await this.mapper.saveTgToQqMapping(unified, tgMsg, headerReceipt, pair)
+          }
 
           // 回退路径仍然是「媒体段直发」，所以这里**不能**用 createQqMessage（那会打上
           // __napCatSegments，媒体段就不会被 converter 转换了）；头像头本身已经是 NapCat 段。
@@ -1267,7 +1329,7 @@ export class TelegramMessageHandler {
         const segments = [
           ...replySegment.map(r => ({ type: r.type, data: r.data })),
           ...(headerImageSegment ? [headerImageSegment] : []),
-          { type: 'text', data: { text: headerText } },
+          ...(headerText ? [{ type: 'text', data: { text: headerText } }] : []),
           ...baseSegments,
         ]
 

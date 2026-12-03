@@ -22,6 +22,13 @@ describe('OwnerActionButtons — callback data', () => {
     expect(parseOwnerActionCallbackData(data)).toEqual({ action: 'approve', nonce: 'abc123' })
   })
 
+  it('round-trips 4-part qqown:<instanceId>:<action>:<nonce> and rejects non-numeric instanceId', () => {
+    const data = buildOwnerActionCallbackData('approve', 'abc123', 7)
+    expect(data).toBe('qqown:7:approve:abc123')
+    expect(parseOwnerActionCallbackData(data)).toEqual({ instanceId: 7, action: 'approve', nonce: 'abc123' })
+    expect(parseOwnerActionCallbackData('qqown:bad:approve:abc123')).toBeNull()
+  })
+
   it('fits the 64-byte Telegram callback budget even with a long nonce', () => {
     const data = buildOwnerActionCallbackData('reject', 'f'.repeat(32))
     expect(new TextEncoder().encode(data).length).toBeLessThanOrEqual(64)

@@ -2,8 +2,10 @@ import type { MessageContent } from '@napgram/message-kit'
 import type { FileNormalizer } from './FileNormalizer.js'
 import type { RichHeaderBuilder } from './RichHeaderBuilder.js'
 import { toTelegramAnimationMp4 } from '@napgram/media-kit'
+import { qqMediaCacheKey } from '../../../../../shared/media/cache.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { errorMessage } from '../../../../../shared/utils/errors.js'
+import { basename } from '../../../../../shared/utils/path.js'
 import {
   AUDIO_FETCH_FAILED_TEXT,
   describeMediaSource,
@@ -15,6 +17,36 @@ import { getLogger } from '../../../capabilities/logging.js'
 import { appendAmapLink, gcj02ToWgs84 } from '../utils/geo.js'
 
 const ALLOWED_TELEGRAM_DICE = new Set(['🎲', '🎯', '🏀', '⚽️', '🎳', '🎰'])
+const MAX_MEDIA_GROUP_BYTES = 40 * 1024 * 1024
+const MAX_MEDIA_GROUP_ITEMS = 10
+
+export const SENT_MESSAGES_KEY = Symbol.for('napgram.sentTelegramMessages')
+
+export function attachSentTelegramMessages(target: any, messages: any[]): any {
+  if (!target || typeof target !== 'object')
+    return target
+  const filtered = messages.filter(Boolean)
+  if (filtered.length === 0)
+    return target
+  Object.defineProperty(target, SENT_MESSAGES_KEY, {
+    value: filtered,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  })
+  return target
+}
+
+export function extractSentTelegramMessages(sent: any): any[] {
+  if (!sent)
+    return []
+  const attached = (sent as any)[SENT_MESSAGES_KEY]
+  if (Array.isArray(attached) && attached.length > 0)
+    return attached.filter(Boolean)
+  if (Array.isArray(sent))
+    return sent.filter(Boolean)
+  return [sent]
+}
 
 /**
  * Media-specific sending operations for Telegram
@@ -26,6 +58,7 @@ export class MediaSender {
   constructor(
     private readonly fileNormalizer: FileNormalizer,
     private readonly richHeaderBuilder: RichHeaderBuilder,
+    private readonly getTgBotDownloader?: () => ((media: any) => Promise<Uint8Array>) | undefined,
   ) { }
 
   /**
@@ -49,6 +82,7 @@ export class MediaSender {
     pair?: any,
     qqMsgId?: string,
     sendMediaToTG?: (chat: any, caption: string, content: MessageContent, replyToMsgId?: number, pair?: any, qqMsgId?: string) => Promise<any>,
+    tgBotDownloader?: (media: any) => Promise<Uint8Array>,
   ) {
     if (mediaItems.length === 0)
       return null
@@ -77,17 +111,31 @@ export class MediaSender {
     const ttlSeconds = env.TG_MEDIA_TTL_SECONDS && env.TG_MEDIA_TTL_SECONDS > 0 ? env.TG_MEDIA_TTL_SECONDS : undefined
     const ttlAllowedTypes = new Set(['photo', 'video', 'voice', 'animation'])
 
+    const resolvedDownloader = tgBotDownloader ?? this.getTgBotDownloader?.()
     for (const media of mediaItems) {
       try {
-        // Note: resolveMediaInput would need to be called from parent
-        // For now, we assume fileSrc is already prepared
+        let fileSrc: any
+        if (typeof (this.fileNormalizer as any).resolveMediaInput === 'function') {
+          try {
+            fileSrc = await (this.fileNormalizer as any).resolveMediaInput(media, resolvedDownloader)
+          }
+          catch (err) {
+            this.logger.warn(err, 'Failed to resolve media input in group, falling back to raw source:')
+          }
+        }
+        if (!fileSrc) {
+          fileSrc = (media as any).data?.file || (media as any).data?.url
+        }
+
+        if (typeof fileSrc === 'string' && fileSrc.startsWith('/')) {
+          (media as any).data.fileName = basename(fileSrc)
+        }
+
         const fileName = (media as any).data.fileName
           || (typeof (media as any).data.file === 'string'
             ? (media as any).data.file
             : media.type === 'video' ? 'video.mp4' : 'image.jpg')
 
-        // This is a simplified version - in practice, you'd need to pass the resolved file
-        const fileSrc = (media as any).data.file || (media as any).data.url
         let normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName)
 
         if (!normalized) {
@@ -110,7 +158,7 @@ export class MediaSender {
           input = { type: 'video', file: normalized.data, fileName: normalized.fileName }
         }
         else if (isGif) {
-          const animation = await this.buildAnimationInput(normalized)
+          const animation = await this.buildAnimationInput(normalized, media)
           input = animation ?? {
             type: 'document',
             file: normalized.data,
@@ -140,50 +188,113 @@ export class MediaSender {
       return null
     }
 
-    // 相册的 caption 只放纯文本，也不设 parseMode ——
-    // 昵称/正文是任意用户文本，按 HTML 解析会把 `<` `&` 当成标签。
-    // caption 是调用方合成好的：卡片落地时只有用户正文，卡片发不出去时开头才有文字头。
     const fullCaption = caption || ''
-
-    if (fullCaption && mediaInputs[0]) {
-      mediaInputs[0].caption = fullCaption
+    const batches = this.splitMediaBatches(mediaInputs)
+    if (fullCaption && batches[0]?.[0]) {
+      batches[0][0].caption = fullCaption
     }
 
-    // Build send parameters
-    const sendParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
-    // 文字在上、相册在下。注意这里的参数名和 sendMedia 不一样：
-    // sendMediaGroup 用 `invertMedia`（send-media-group.d.ts:22），sendMedia 用 `invert`。
-    if (fullCaption)
-      sendParams.invertMedia = true
-
+    const allSentMessages: any[] = []
     try {
-      let sentMessages: any
-      try {
-        sentMessages = await chat.client.sendMediaGroup(chat.id, mediaInputs, sendParams)
-      }
-      catch (err) {
-        if (ttlSeconds) {
-          this.logger.warn(err, 'sendMediaGroup failed with ttlSeconds, retrying without ttlSeconds')
-          for (const item of mediaInputs) {
-            if (item && typeof item === 'object')
-              delete item.ttlSeconds
+      for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+        const batch = batches[batchIdx]
+        const batchReplyTo = batchIdx === 0
+          ? this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
+          : this.richHeaderBuilder.buildReplyTo(pair, undefined)
+        const batchHasCaption = batchIdx === 0 && Boolean(fullCaption)
+        const sendParams: any = telegramSend.applyTelegramReplyTo({}, batchReplyTo)
+
+        if (batch.length === 1 && batches.length > 1 && typeof chat.client?.sendMedia === 'function') {
+          const singleInput = batch[0]
+          const singleParams = {
+            ...sendParams,
+            ...(singleInput.caption ? { caption: singleInput.caption, invert: true } : {}),
           }
-          sentMessages = await chat.client.sendMediaGroup(chat.id, mediaInputs, sendParams)
+          let sentSingle: any
+          try {
+            sentSingle = await chat.client.sendMedia(chat.id, singleInput, singleParams)
+          }
+          catch (err) {
+            if (ttlSeconds && singleInput?.ttlSeconds) {
+              this.logger.warn(err, 'sendMedia failed with ttlSeconds, retrying without ttlSeconds')
+              delete singleInput.ttlSeconds
+              sentSingle = await chat.client.sendMedia(chat.id, singleInput, singleParams)
+            }
+            else {
+              throw err
+            }
+          }
+          if (sentSingle)
+            allSentMessages.push(sentSingle)
+          continue
         }
-        else {
-          throw err
+
+        if (batchHasCaption)
+          sendParams.invertMedia = true
+
+        let sentMessages: any
+        try {
+          sentMessages = await chat.client.sendMediaGroup(chat.id, batch, sendParams)
         }
+        catch (err) {
+          if (ttlSeconds) {
+            this.logger.warn(err, 'sendMediaGroup failed with ttlSeconds, retrying without ttlSeconds')
+            for (const item of batch) {
+              if (item && typeof item === 'object')
+                delete item.ttlSeconds
+            }
+            sentMessages = await chat.client.sendMediaGroup(chat.id, batch, sendParams)
+          }
+          else {
+            throw err
+          }
+        }
+        if (Array.isArray(sentMessages))
+          allSentMessages.push(...sentMessages)
+        else if (sentMessages)
+          allSentMessages.push(sentMessages)
       }
-      this.logger.debug(`[Forward] QQ message ${qqMsgId || ''} -> TG Media Group (${sentMessages.length} items)${fullCaption ? ' with caption' : ''}`)
+
+      this.logger.debug(`[Forward] QQ message ${qqMsgId || ''} -> TG Media Group (${allSentMessages.length} items)${fullCaption ? ' with caption' : ''}`)
       // 剩下的照片发出去了，但被丢掉的那几张必须补一句，否则用户只看到「相册少图」
       if (failedItems.length > 0)
         await this.notifyDroppedMedia(chat, failedItems, failureParams, qqMsgId)
-      return sentMessages[0] // Return first message for consistency
+
+      const first = allSentMessages[0] ?? null
+      return first ? attachSentTelegramMessages(first, allSentMessages) : null
     }
     catch (err) {
       this.logger.error(err, 'Failed to send Media Group:')
       return null
     }
+  }
+
+  private splitMediaBatches(mediaInputs: any[]): any[][] {
+    const batches: any[][] = []
+    let currentBatch: any[] = []
+    let currentBytes = 0
+
+    for (const input of mediaInputs) {
+      const itemBytes = input?.file instanceof Uint8Array
+        ? input.file.byteLength
+        : (typeof input?.file === 'string' ? Buffer.byteLength(input.file) : 0)
+
+      const exceedsCount = currentBatch.length >= MAX_MEDIA_GROUP_ITEMS
+      const exceedsBytes = currentBatch.length > 0 && currentBytes + itemBytes > MAX_MEDIA_GROUP_BYTES
+      if (exceedsCount || exceedsBytes) {
+        batches.push(currentBatch)
+        currentBatch = []
+        currentBytes = 0
+      }
+
+      currentBatch.push(input)
+      currentBytes += itemBytes
+    }
+
+    if (currentBatch.length > 0)
+      batches.push(currentBatch)
+
+    return batches
   }
 
   /**
@@ -300,9 +411,11 @@ export class MediaSender {
    * Returns undefined when the conversion is not possible, so the caller can
    * pick a still frame or a plain document instead.
    */
-  private async buildAnimationInput(normalized: { data: any, fileName?: string }): Promise<any | undefined> {
+  private async buildAnimationInput(normalized: { data: any, fileName?: string }, content?: MessageContent): Promise<any | undefined> {
     try {
-      const converted = await toTelegramAnimationMp4(normalized.data)
+      const data: any = (content as any)?.data ?? {}
+      const cacheKey = qqMediaCacheKey('qq-gif', data.file ?? data.url)
+      const converted = await toTelegramAnimationMp4(normalized.data, cacheKey ? { cacheKey } : undefined)
       return {
         type: 'video',
         isAnimated: true,

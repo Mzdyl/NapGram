@@ -55,9 +55,18 @@ const telegramSenderMocks = (() => ({
   wrapChat: mock((chat: any) => chat),
 }))()
 
+const dbMocks = (() => ({
+  selectRows: [] as any[],
+}))()
+
 mock.module('@napgram/db-kit', async () => ({
     db: {
     execute: mock().mockResolvedValue({ rows: [], rowCount: 1 }),
+    select: mock(() => ({
+      from: mock(() => ({
+        where: mock(() => Promise.resolve(dbMocks.selectRows)),
+      })),
+    })),
     update: mock().mockReturnValue({ set: mock().mockReturnValue({ where: mock().mockResolvedValue(undefined) }) }),
     delete: mock().mockReturnValue({ where: mock().mockResolvedValue(undefined) }),
   },
@@ -68,12 +77,26 @@ mock.module('@napgram/db-kit', async () => ({
   // the mock has to mirror the real surface or the module fails to link.
   or: mock((...conditions: any[]) => ({ or: conditions })),
   schema: {
-    forwardPair: { id: 'forwardPair.id' },
+    forwardPair: {
+      id: 'forwardPair.id',
+      instanceId: 'forwardPair.instanceId',
+      tgChatId: 'forwardPair.tgChatId',
+      tgThreadId: 'forwardPair.tgThreadId',
+      qqRoomId: 'forwardPair.qqRoomId',
+      qqChatType: 'forwardPair.qqChatType',
+      flags: 'forwardPair.flags',
+      qqDisplayName: 'forwardPair.qqDisplayName',
+    },
     message: {
       instanceId: 'message.instanceId',
       tgChatId: 'message.tgChatId',
       tgMsgId: 'message.tgMsgId',
       seq: 'message.seq',
+    },
+    qqRequest: {
+      instanceId: 'qqRequest.instanceId',
+      flag: 'qqRequest.flag',
+      status: 'qqRequest.status',
     },
   },
 }))
@@ -210,6 +233,7 @@ mock.module('../senders/TelegramSender.js', () => ({
   // ForwardFeature 用它在传输层套「单次调用」的 FLOOD_WAIT 重试；mock 必须镜像真实导出，
   // 否则模块链接阶段就会报 "Export named 'withFloodWaitRetry' not found"。
   withFloodWaitRetry: (chat: any, retry: any) => telegramSenderMocks.wrapChat(chat, retry),
+  extractSentTelegramMessages: (sent: any) => (sent ? (Array.isArray(sent) ? sent : [sent]) : []),
 }))
 
 mock.module('../services/MessageMapper.js', () => ({
@@ -221,6 +245,10 @@ mock.module('../services/MessageMapper.js', () => ({
       mapperMocks.instances.push(this)
     }
   },
+  extractTgTextAndFileId: (tgMsg: any) => ({
+    tgMessageText: tgMsg?.text ?? tgMsg?.caption ?? null,
+    tgFileId: tgMsg?.media?.id ? BigInt(tgMsg.media.id) : null,
+  }),
 }))
 
 mock.module('../services/PersonalPairProvisioner.js', () => ({
@@ -437,6 +465,7 @@ beforeAll(async () => {
 describe('forwardFeature', () => {
   beforeEach(() => {
     mock.clearAllMocks()
+    dbMocks.selectRows = []
     hasConfiguredWorkMode.mockReturnValue(true)
     findPairByTGWithChatType.mockResolvedValue(undefined)
     findPairByQQWithChatType.mockResolvedValue(undefined)
@@ -1398,7 +1427,7 @@ describe('forwardFeature', () => {
       const labels = params.replyMarkup.buttons.map((row: any[]) => row[0].text)
       expect(labels).toEqual(['创建关联群', '忽略'])
       const data = new TextDecoder().decode(params.replyMarkup.buttons[0][0].data)
-      expect(data.startsWith('qqown:bind:')).toBe(true)
+      expect(data.startsWith('qqown:1:bind:')).toBe(true)
     })
 
     it('skips in non-personal mode', async () => {
@@ -1457,96 +1486,128 @@ describe('forwardFeature', () => {
     })
   })
 
-  describe('personal lifecycle cleanup', () => {
-    it('removes personal friend binding when the QQ friend is deleted', async () => {
-      const pair = createPair({ qqChatType: 'private', qqRoomId: BigInt(55555), tgChatId: BigInt(-100555) })
-      findPairByQQWithChatType.mockResolvedValue(pair)
-      const inst = createInstance({ workMode: 'personal' })
-      const { qqClient, instance } = buildFeature(inst)
+  describe('personal lifecycle cleanup (delegated to PairLifecycleService)', () => {
+    it('deletes personal friend binding via PairLifecycleService when the QQ friend is deleted', async () => {
+      dbMocks.selectRows = [{
+        id: 10,
+        qqChatType: 'private',
+        qqRoomId: BigInt(55555),
+        tgChatId: BigInt(-100555),
+        tgThreadId: null,
+        flags: 0,
+        qqDisplayName: 'Friend555',
+      }]
+      const inst = createInstance({ workMode: 'personal', owner: 123456 })
+      const { qqClient, tgBot } = buildFeature(inst)
+      ;(db.execute as any).mockResolvedValueOnce([{ id: 10 }])
 
       qqClient.emit('friend.decrease', '55555')
 
       await waitFor(() => {
-        expect(instance.forwardPairs.remove).toHaveBeenCalledWith({ type: 'private', id: '55555' })
-        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
+        expect(db.execute).toHaveBeenCalled()
+        expect(inst.forwardPairs.reload).toHaveBeenCalled()
+        expect(tgBot.sendText).toHaveBeenCalledWith(
+          123456,
+          expect.stringContaining('55555'),
           expect.anything(),
-          'owner-tg-123',
-          expect.stringContaining('好友 55555 已删除'),
         )
       })
     })
 
-    it('removes personal group binding only when the bot itself leaves', async () => {
-      const pair = createPair({ qqChatType: 'group', qqRoomId: BigInt(30003), tgChatId: BigInt(-10030003) })
-      const inst = createInstance({ workMode: 'personal' })
-      const { qqClient, instance } = buildFeature(inst)
+    it('deletes personal group binding via PairLifecycleService only when the bot itself leaves or group disbands', async () => {
+      dbMocks.selectRows = [{
+        id: 11,
+        qqChatType: 'group',
+        qqRoomId: BigInt(30003),
+        tgChatId: BigInt(-10030003),
+        tgThreadId: null,
+        flags: 0,
+        qqDisplayName: 'Group30003',
+      }]
+      const inst = createInstance({ workMode: 'personal', owner: 123456 })
+      const { qqClient, tgBot } = buildFeature(inst)
+      ;(db.execute as any).mockResolvedValueOnce([{ id: 11 }])
 
       qqClient.emit('group.decrease', '30003', '99999')
-      await new Promise(resolve => setTimeout(resolve, 0))
-      expect(instance.forwardPairs.remove).not.toHaveBeenCalled()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(db.execute).not.toHaveBeenCalled()
 
-      findPairByQQWithChatType.mockResolvedValueOnce(pair)
       qqClient.emit('group.decrease', '30003', '88888')
 
       await waitFor(() => {
-        expect(instance.forwardPairs.remove).toHaveBeenCalledWith({ type: 'group', id: '30003' })
-        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
+        expect(db.execute).toHaveBeenCalled()
+        expect(inst.forwardPairs.reload).toHaveBeenCalled()
+        expect(tgBot.sendText).toHaveBeenCalledWith(
+          123456,
+          expect.stringContaining('30003'),
           expect.anything(),
-          'owner-tg-123',
-          expect.stringContaining('QQ 群 30003 已退出'),
         )
       })
     })
 
-    it('skips friend decrease when pair is not found', async () => {
-      findPairByQQWithChatType.mockReset()
-      findPairByQQWithChatType.mockResolvedValue(undefined)
+    it('skips friend decrease when no pair is found in DB', async () => {
+      dbMocks.selectRows = []
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient, instance } = buildFeature(inst)
+      const { qqClient } = buildFeature(inst)
 
       qqClient.emit('friend.decrease', '55555')
-      await new Promise(resolve => setTimeout(resolve, 50))
-      expect(instance.forwardPairs.remove).not.toHaveBeenCalled()
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(db.execute).not.toHaveBeenCalled()
     })
 
-    it('handles friend decrease error gracefully', async () => {
-      findPairByQQWithChatType.mockReset()
-      const pair = createPair({ qqChatType: 'private', qqRoomId: BigInt(55555), tgChatId: BigInt(-100555) })
-      findPairByQQWithChatType.mockResolvedValue(pair)
+    it('handles friend decrease DB error gracefully', async () => {
+      dbMocks.selectRows = [{
+        id: 10,
+        qqChatType: 'private',
+        qqRoomId: BigInt(55555),
+        tgChatId: BigInt(-100555),
+        tgThreadId: null,
+        flags: 0,
+        qqDisplayName: 'Friend',
+      }]
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient, instance } = buildFeature(inst)
-
-      instance.forwardPairs.remove = mock().mockRejectedValue(new Error('DB error'))
+      const { qqClient } = buildFeature(inst)
+      ;(db.execute as any).mockRejectedValueOnce(new Error('DB error'))
 
       qqClient.emit('friend.decrease', '55555')
       await waitFor(() => {
-        expect(loggerMocks.error).toHaveBeenCalledWith('Failed to handle friend decrease:', expect.any(Error))
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ uin: '55555' }),
+          '[PairLifecycle] friend decrease cleanup failed',
+        )
       })
     })
 
-    it('skips group decrease when pair is not found', async () => {
-      findPairByQQWithChatType.mockReset()
-      findPairByQQWithChatType.mockResolvedValue(undefined)
+    it('skips group decrease when no pair is found in DB', async () => {
+      dbMocks.selectRows = []
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient, instance } = buildFeature(inst)
+      const { qqClient } = buildFeature(inst)
 
       qqClient.emit('group.decrease', '30003', '88888')
-      await new Promise(resolve => setTimeout(resolve, 50))
-      expect(instance.forwardPairs.remove).not.toHaveBeenCalled()
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(db.execute).not.toHaveBeenCalled()
     })
 
-    it('handles group decrease error gracefully', async () => {
-      findPairByQQWithChatType.mockReset()
-      const pair = createPair({ qqChatType: 'group', qqRoomId: BigInt(30003), tgChatId: BigInt(-10030003) })
-      findPairByQQWithChatType.mockResolvedValue(pair)
+    it('handles group decrease DB error gracefully', async () => {
+      dbMocks.selectRows = [{
+        id: 11,
+        qqChatType: 'group',
+        qqRoomId: BigInt(30003),
+        tgChatId: BigInt(-10030003),
+        tgThreadId: null,
+        flags: 0,
+        qqDisplayName: 'Group',
+      }]
       const inst = createInstance({ workMode: 'personal' })
-      const { qqClient, instance } = buildFeature(inst)
-
-      instance.forwardPairs.remove = mock().mockRejectedValue(new Error('DB error'))
+      const { qqClient } = buildFeature(inst)
+      ;(db.execute as any).mockRejectedValueOnce(new Error('DB error'))
 
       qqClient.emit('group.decrease', '30003', '88888')
       await waitFor(() => {
-        expect(loggerMocks.error).toHaveBeenCalledWith('Failed to handle group decrease:', expect.any(Error))
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ groupId: '30003' }),
+          '[PairLifecycle] group decrease cleanup failed',
+        )
       })
     })
   })
@@ -1920,7 +1981,7 @@ describe('forwardFeature', () => {
       const { feature } = buildFeature(inst)
       // Make db.update().set().where() throw
       const { db: dbMock } = await import('@napgram/db-kit')
-      ;(dbMock.update as any).mockReturnValue({
+      ;(dbMock.update as any).mockReturnValueOnce({
         set: mock().mockReturnValue({
           where: mock().mockRejectedValue(new Error('DB error')),
         }),
@@ -2145,8 +2206,8 @@ describe('forwardFeature', () => {
       expect(sent.text).toContain('账号: 66666')
       expect(sent.text).toContain('附言: 我是小王')
       expect(sent.buttons.map(b => b.text)).toEqual(['同意', '拒绝'])
-      expect(sent.buttons[0].data.startsWith('qqown:approve:')).toBe(true)
-      expect(sent.buttons[1].data.startsWith('qqown:reject:')).toBe(true)
+      expect(sent.buttons[0].data.startsWith('qqown:1:approve:')).toBe(true)
+      expect(sent.buttons[1].data.startsWith('qqown:1:reject:')).toBe(true)
       // flag 不进 callback data（长 flag 会撞 64 字节上限）
       expect(sent.buttons[0].data).not.toContain('flag-1')
     })
@@ -2684,42 +2745,49 @@ describe('forwardFeature', () => {
       })
     })
 
-    it('ignores friend and group membership events outside personal mode', async () => {
+    it('ignores friend increase outside personal mode and delegates decrease to PairLifecycleService', async () => {
       const { qqClient } = buildFeature()
       qqClient.emit('friend.increase', { id: 'u1', name: 'n' })
       await waitFor(() => {
         expect(findPairByQQWithChatType).not.toHaveBeenCalled()
       })
 
+      dbMocks.selectRows = []
       const personal = createInstance({ workMode: 'personal' })
       const { qqClient: qq2 } = buildFeature(personal)
-      // friend decrease consults the pair map first; no pair -> early return
       qq2.emit('friend.decrease', 'ghost-uin')
-      await waitFor(() => {
-        expect(findPairByQQWithChatType).toHaveBeenCalledTimes(1)
-      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(db.execute).not.toHaveBeenCalled()
 
-      // group decrease with a foreign uin returns before any lookup
+      // group decrease with a foreign uin returns before any DB lookup
       qq2.emit('group.decrease', '20002', '99999')
-      await waitFor(() => {
-        expect(findPairByQQWithChatType).toHaveBeenCalledTimes(1)
-      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(db.execute).not.toHaveBeenCalled()
     })
 
-    it('removes the personal pair through the db when the map lacks remove()', async () => {
-      const inst = createInstance({ workMode: 'personal' })
-      delete (inst.forwardPairs as any).remove
-      const { qqClient } = buildFeature(inst)
-      findPairByQQWithChatType.mockResolvedValue(createPair())
+    it('removes the personal pair through PairLifecycleService DB delete + reload', async () => {
+      dbMocks.selectRows = [{
+        id: 10,
+        qqChatType: 'private',
+        qqRoomId: BigInt(55555),
+        tgChatId: BigInt(-100555),
+        tgThreadId: null,
+        flags: 0,
+        qqDisplayName: 'Ghost',
+      }]
+      const inst = createInstance({ workMode: 'personal', owner: 123456 })
+      const { qqClient, tgBot } = buildFeature(inst)
+      ;(db.execute as any).mockResolvedValueOnce([{ id: 10 }])
 
-      qqClient.emit('friend.decrease', 'ghost-uin')
+      qqClient.emit('friend.decrease', '55555')
 
       await waitFor(() => {
+        expect(db.execute).toHaveBeenCalled()
         expect(inst.forwardPairs.reload).toHaveBeenCalled()
-        expect(MessageUtils.replyTG).toHaveBeenCalledWith(
+        expect(tgBot.sendText).toHaveBeenCalledWith(
+          123456,
+          expect.stringContaining('55555'),
           expect.anything(),
-          expect.anything(),
-          expect.stringContaining('已删除'),
         )
       })
     })
@@ -2904,6 +2972,7 @@ describe('forwardFeature', () => {
 describe('graceful shutdown intake gate', () => {
   beforeEach(() => {
     mock.clearAllMocks()
+    dbMocks.selectRows = []
     hasConfiguredWorkMode.mockReturnValue(true)
     findPairByQQWithChatType.mockResolvedValue(undefined)
     findPairByTGWithChatType.mockResolvedValue(undefined)
@@ -2954,5 +3023,237 @@ describe('graceful shutdown intake gate', () => {
 
     releaseChat()
     await waitFor(() => expect(inFlightTracker.size).toBe(0))
+  })
+})
+
+describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner actions, migration)', () => {
+  beforeEach(() => {
+    mock.clearAllMocks()
+    dbMocks.selectRows = []
+    hasConfiguredWorkMode.mockReturnValue(true)
+    findPairByTGWithChatType.mockResolvedValue(undefined)
+    findPairByQQWithChatType.mockResolvedValue(undefined)
+    applyTgChatMigration.mockResolvedValue({ updated: [], failed: [] })
+    MessageUtils.isAdmin.mockReturnValue(true)
+    MessageUtils.replyTG.mockResolvedValue(undefined)
+    MessageUtils.populateAtDisplayNames.mockResolvedValue(undefined)
+    personalPairProvisionerMocks.instances.length = 0
+    mapperMocks.instances.length = 0
+    telegramMessageHandlerMocks.instances.length = 0
+    threadIdExtractorState.threadId = undefined
+  })
+
+  it('ignores unmapped TG edits and invalid no-op edits, and does not re-emit plugin/gateway events on edit', async () => {
+    const pair = createPair()
+    findPairByTGWithChatType.mockResolvedValue(pair)
+    const { tgBot, qqClient } = buildFeature()
+    const mapper = mapperMocks.instances[0]
+    const editedHandler = tgBot.addEditedMessageEventHandler.mock.calls[0][0]
+
+    // 1) Unmapped edit -> ignored completely
+    mapper.findQqSource.mockResolvedValueOnce(undefined)
+    await editedHandler(createTgMessage({ id: 2001, text: 'hello' }))
+    expect(qqClient.recallMessage).not.toHaveBeenCalled()
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+    expect(eventPublisherMocks.publishMessage).not.toHaveBeenCalled()
+    expect(eventPublisherMocks.publishMessageCreated).not.toHaveBeenCalled()
+
+    // 2) No-op edit (WebPage preview attached, text & fileId unchanged) -> ignored
+    mapper.findQqSource.mockResolvedValueOnce({ seq: 4321, tgMessageText: 'same text', tgFileId: null })
+    await editedHandler(createTgMessage({ id: 2002, text: 'same text' }))
+    expect(qqClient.recallMessage).not.toHaveBeenCalled()
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+
+    // 3) Valid edit -> does NOT re-emit publishMessage / publishMessageCreated
+    mapper.findQqSource.mockResolvedValueOnce({ seq: 4321, tgMessageText: 'old text', tgFileId: null })
+    await editedHandler(createTgMessage({ id: 2003, text: 'new text' }))
+    expect(qqClient.recallMessage).toHaveBeenCalledWith('4321')
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).toHaveBeenCalledTimes(1)
+    expect(eventPublisherMocks.publishMessage).not.toHaveBeenCalled()
+    expect(eventPublisherMocks.publishMessageCreated).not.toHaveBeenCalled()
+  })
+
+  it('marks ignoreDelete=true and prefixes [编辑] when QQ recall throws on edit', async () => {
+    const pair = createPair()
+    findPairByTGWithChatType.mockResolvedValue(pair)
+    const { tgBot, qqClient } = buildFeature()
+    const mapper = mapperMocks.instances[0]
+    mapper.findQqSource.mockResolvedValueOnce({ seq: 4321, tgMessageText: 'before', tgFileId: null })
+    qqClient.recallMessage.mockRejectedValueOnce(new Error('recall timeout > 2min'))
+
+    const editedHandler = tgBot.addEditedMessageEventHandler.mock.calls[0][0]
+    await editedHandler(createTgMessage({ id: 2004, text: 'after' }))
+
+    expect(db.update).toHaveBeenCalledWith(schema.message)
+    const repostCall = telegramMessageHandlerMocks.instances[0].handleTGMessage.mock.calls[0]
+    const repostUnified = repostCall[2]
+    expect(repostUnified.content[0].data.text).toContain('[编辑] ')
+  })
+
+  it('honors DISABLE_FORWARD, DISABLE_TG2Q, DISABLE_POKE, and DISABLE_AUTO_CREATE_PM flags', async () => {
+    const { feature, qqClient, tgBot } = buildFeature(createInstance({ flags: 0 }))
+    const qqHandler = qqClient.on.mock.calls.find((c: any[]) => c[0] === 'message')[1]
+    const tgHandler = tgBot.addNewMessageEventHandler.mock.calls[0][0]
+
+    // DISABLE_FORWARD (1) blocks QQ->TG, TG->QQ, poke
+    findPairByQQWithChatType.mockResolvedValue(createPair({ flags: 1 }))
+    findPairByTGWithChatType.mockResolvedValue(createPair({ flags: 1 }))
+    await qqHandler(createQqMessage({ id: 'df-1' }))
+    await tgHandler(createTgMessage({ id: 3001 }))
+    qqClient.emit('poke', '20002', '10001', '10002')
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect((feature as any).telegramSender.sendToTelegram).not.toHaveBeenCalled()
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+    expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+
+    // DISABLE_TG2Q (2) blocks TG->QQ
+    findPairByTGWithChatType.mockResolvedValue(createPair({ flags: 2 }))
+    await tgHandler(createTgMessage({ id: 3002 }))
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+
+    // DISABLE_POKE (8) blocks poke
+    findPairByQQWithChatType.mockResolvedValue(createPair({ flags: 8 }))
+    qqClient.emit('poke', '20002', '10001', '10002')
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(MessageUtils.replyTG).not.toHaveBeenCalled()
+
+    // DISABLE_AUTO_CREATE_PM (32) blocks auto-provisioning private chat
+    const instPm = createInstance({ workMode: 'personal', flags: 32 })
+    const { qqClient: qqPm } = buildFeature(instPm)
+    findPairByQQWithChatType.mockResolvedValue(undefined)
+    const qqPmHandler = qqPm.on.mock.calls.find((c: any[]) => c[0] === 'message')[1]
+    await qqPmHandler(createQqMessage({ id: 'pm-1', chat: { id: '77777', type: 'private' } as any }))
+    expect(personalPairProvisionerMocks.instances.at(-1).ensurePairForQQMessage).not.toHaveBeenCalled()
+  })
+
+  it('falls back to private pair in handlePokeEvent when group lookup misses', async () => {
+    const privatePair = createPair({ qqChatType: 'private', qqRoomId: '55555', tgChatId: '-100555' })
+    findPairByQQWithChatType
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(privatePair)
+    const { qqClient } = buildFeature()
+
+    qqClient.emit('poke', '55555', '55555', '88888', { action: '戳了戳' })
+    await waitFor(() => {
+      expect(MessageUtils.replyTG).toHaveBeenCalledWith(
+        expect.anything(),
+        BigInt('-100555'),
+        expect.stringContaining('FriendName'),
+        undefined,
+      )
+    })
+  })
+
+  it('attaches tgUserBot newMessage listener for other TG bots with dedup', async () => {
+    const pair = createPair()
+    findPairByTGWithChatType.mockResolvedValue(pair)
+    const userBot = {
+      addNewMessageEventHandler: mock(),
+      removeNewMessageEventHandler: mock(),
+    }
+    const inst = createInstance({ tgUserBot: userBot })
+    const tgBot = { ...createTgBot(), me: { id: 999 } }
+    const { feature } = buildFeature(inst, tgBot)
+
+    expect(userBot.addNewMessageEventHandler).toHaveBeenCalledTimes(1)
+    const ubHandler = userBot.addNewMessageEventHandler.mock.calls[0][0]
+
+    // Non-bot or self-bot messages via userBot are ignored
+    await ubHandler(createTgMessage({ id: 5001, sender: { id: 100, isBot: false } }))
+    await ubHandler(createTgMessage({ id: 5002, sender: { id: 999, isBot: true } }))
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+
+    // Another bot message is forwarded once (deduped if received again)
+    const otherBotMsg = createTgMessage({ id: 5003, sender: { id: 888, isBot: true, displayName: 'OtherBot' } })
+    await ubHandler(otherBotMsg)
+    await ubHandler(otherBotMsg)
+    expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).toHaveBeenCalledTimes(1)
+
+    feature.destroy()
+    expect(userBot.removeNewMessageEventHandler).toHaveBeenCalledWith(ubHandler)
+  })
+
+  it('ignores qqown callback queries from another instanceId, updates qqRequest on approve, and skips unbound add group requests', async () => {
+    const inst = createInstance({ id: 1, workMode: 'personal' })
+    const { qqClient, tgBot } = buildFeature(inst)
+    const cbHandler = tgBot.dispatcher.onCallbackQuery.mock.calls[0][0]
+
+    // Callback addressed to instance 2 -> ignored without answering
+    const foreignCtx = {
+      dataStr: 'qqown:2:approve:abc',
+      chat: { id: -1001 },
+      messageId: 4321,
+      user: { id: 'owner-tg-123' },
+      answer: mock(),
+    }
+    await cbHandler(foreignCtx)
+    expect(foreignCtx.answer).not.toHaveBeenCalled()
+
+    // Friend request approve updates schema.qqRequest
+    qqClient.emit('request.friend', { flag: 'flag-req-1', userId: '66666', comment: 'hi' })
+    await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+    const markup = tgBot.sendText.mock.calls.at(-1)![2].replyMarkup
+    const approveData = new TextDecoder().decode(markup.buttons[0][0].data)
+    await cbHandler({
+      dataStr: approveData,
+      chat: { id: -1001 },
+      messageId: 4321,
+      user: { id: 'owner-tg-123' },
+      answer: mock().mockResolvedValue(undefined),
+    })
+    expect(db.update).toHaveBeenCalledWith((schema as any).qqRequest)
+
+    // Unbound group 'add' request does NOT DM owner; bound group 'add' request DOES DM owner
+    tgBot.sendText.mockClear()
+    findPairByQQWithChatType.mockResolvedValueOnce(undefined)
+    qqClient.emit('request.group', { flag: 'grp-add-1', groupId: '40004', userId: '66666', subType: 'add' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(tgBot.sendText).not.toHaveBeenCalled()
+
+    findPairByQQWithChatType.mockResolvedValueOnce(createPair({ qqRoomId: '40004' }))
+    qqClient.emit('request.group', { flag: 'grp-add-2', groupId: '40004', userId: '66666', subType: 'add' })
+    await waitFor(() => expect(tgBot.sendText).toHaveBeenCalledTimes(1))
+  })
+
+  it('preserves tgThreadId and re-promotes tgBot on TG chat migration in personal mode', async () => {
+    const userClient = {
+      addChatMembers: mock().mockResolvedValue(undefined),
+      editAdminRights: mock().mockResolvedValue(undefined),
+    }
+    const inst = createInstance({
+      workMode: 'personal',
+      tgUserBot: { isOnline: true, client: userClient },
+      forwardPairs: {
+        findByQQ: mock(),
+        findByTG: mock(),
+        getAll: mock().mockReturnValue([{ id: 3, tgChatId: BigInt(-123456), tgThreadId: BigInt(77) }]),
+        reload: mock().mockResolvedValue(undefined),
+        add: mock(),
+        remove: mock(),
+      },
+    })
+    const tgBot = { ...createTgBot(), me: { id: 99, username: 'NapBot' } }
+    buildFeature(inst, tgBot)
+    const tgHandler = tgBot.addNewMessageEventHandler.mock.calls[0][0]
+
+    applyTgChatMigration.mockResolvedValueOnce({
+      updated: [{ pairId: 3, instanceId: 1, qqRoomId: '20002', oldChatId: '-123456', newChatId: '-1001234567890' }],
+      failed: [],
+    })
+
+    await tgHandler(createTgMessage({
+      isService: true,
+      text: undefined,
+      chat: { id: -123456 },
+      action: { type: 'chat_migrate_to', id: -1001234567890 },
+      sender: { id: 7, displayName: 'YG' },
+    }))
+
+    expect(db.update).toHaveBeenCalledWith(schema.forwardPair)
+    expect(inst.forwardPairs.reload).toHaveBeenCalled()
+    expect(userClient.editAdminRights).toHaveBeenCalledWith(expect.objectContaining({
+      chatId: -1001234567890,
+      userId: 'NapBot',
+    }))
   })
 })
