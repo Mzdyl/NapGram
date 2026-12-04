@@ -475,6 +475,10 @@ export class PairLifecycleService {
         logger.debug({ qqRoomId: abs.toString(), cause }, '[PairLifecycle] no pair for unavailable QQ chat')
         return []
       }
+      logger.warn(
+        { qqRoomId: abs.toString(), pairCount: rows.length, cause },
+        '[PairLifecycle] QQ chat unavailable for bound pair(s), cleaning up',
+      )
       return await this.cleanup(rows, 'qq', cause)
     })
   }
@@ -697,9 +701,9 @@ export class PairLifecycleService {
       }
 
       // ④ 自己退群 / 被踢：sub_type（`kick_me` = 被踢）只写进日志，处置相同。
-      logger.warn(
+      logger.debug(
         { groupId, selfUin, subType: subType || undefined, operatorId, cause: 'qq-bot-removed' },
-        '[PairLifecycle] bot itself left the QQ group, cleaning up the pair',
+        '[PairLifecycle] bot itself left the QQ group, checking bound pairs',
       )
       this.markQqChatUnavailableSoon(groupId, 'qq-bot-removed')
     }

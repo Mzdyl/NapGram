@@ -10,6 +10,7 @@ import {
   AUDIO_FETCH_FAILED_TEXT,
   describeMediaSource,
   IMAGE_FETCH_FAILED_TEXT,
+  isMediaFetchError,
   VIDEO_FETCH_FAILED_TEXT,
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { env } from '../../../capabilities/env.js'
@@ -120,7 +121,13 @@ export class MediaSender {
             fileSrc = await (this.fileNormalizer as any).resolveMediaInput(media, resolvedDownloader)
           }
           catch (err) {
-            this.logger.warn(err, 'Failed to resolve media input in group, falling back to raw source:')
+            if (isMediaFetchError(err)) {
+              const reason = errorMessage(err)
+              this.logger.warn(`[Forward] media group item unavailable for QQ msg ${qqMsgId || ''}: ${reason}`)
+              failedItems.push({ content: media, reason })
+              continue
+            }
+            this.logger.warn(`Failed to resolve media input in group, falling back to raw source: ${errorMessage(err)}`)
           }
         }
         if (!fileSrc) {

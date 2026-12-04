@@ -6,6 +6,7 @@ import type { MediaFeatureSource } from './mediaSource.js'
 import type { NormalizedFile } from './FileNormalizer.js'
 import type { SelfAtMentionTarget, TelegramMentionEntity } from '../utils/render.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
+import { errorMessage } from '../../../../../shared/utils/errors.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import {
   describeMediaSource,
@@ -831,7 +832,8 @@ export class TelegramSender {
         replyToMsgId,
         pair,
         msg.id,
-        this.sendMediaToTG.bind(this),
+        (targetChat, cap, item, replyId, targetPair, targetQqMsgId) =>
+          this.sendMediaToTG(targetChat, cap, item, replyId, targetPair, targetQqMsgId, recordSent),
       )
       if (sent)
         recordSent(sent)
@@ -907,7 +909,7 @@ export class TelegramSender {
           meaningfulSegments += 1
           // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
           // （takeCaption 内部先发卡片，卡片成功就不会把昵称写进 caption）
-          recordSent(await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id))
+          recordSent(await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id, recordSent))
           break
 
         case 'forward': {
@@ -1010,7 +1012,7 @@ export class TelegramSender {
 
     try {
       if (await isAnimatedStickerSource(normalized.data)) {
-        this.logger.warn('[Forward] QQ sticker is animated (gif/webp): Telegram 动图贴纸只认 TGS，改走 animation（gif→mp4）')
+        this.logger.debug('[Forward] QQ sticker is animated (gif/webp): Telegram 动图贴纸只认 TGS，改走 animation（gif→mp4）')
         return undefined
       }
       const webp = await this.stickerWebpCached(normalized, data)
@@ -1233,14 +1235,26 @@ export class TelegramSender {
    * 自己的正文，卡片失败时开头才有 `🔴昵称:` 文字头。这里不再接收 `richHeaderUsed/Url` ——
    * 「卡片发过没有」的判断只允许在 `takeCaption()` 里做一次，多一个入参就多一个漏昵称的口子。
    */
-  private async sendMediaToTG(chat: any, captionInput: string, content: MessageContent, replyToMsgId?: number, pair?: any, qqMsgId?: string) {
+  private async sendMediaToTG(
+    chat: any,
+    captionInput: string,
+    content: MessageContent,
+    replyToMsgId?: number,
+    pair?: any,
+    qqMsgId?: string,
+    onNoticeSent?: (sent: any) => void,
+  ) {
+    const commonParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
     let fileSrc: any
 
     try {
       fileSrc = await this.fileNormalizer.resolveMediaInput(content, this.instance?.tgBot?.downloadMedia?.bind(this.instance.tgBot))
     }
     catch (err) {
-      this.logger.warn(err, 'Failed to process media, fallback to placeholder:')
+      if (isMediaFetchError(err)) {
+        return await this.sendMediaFailureNotice(chat, content, commonParams, err, qqMsgId, captionInput, onNoticeSent)
+      }
+      this.logger.warn(`Failed to process media, fallback to placeholder: ${errorMessage(err)}`)
       fileSrc = (content as any).data?.file || (content as any).data?.url
     }
 
@@ -1249,8 +1263,6 @@ export class TelegramSender {
       const fileName = basename(fileSrc);
       (content as any).data.fileName = fileName
     }
-
-    const commonParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
 
     // caption = 用户正文（卡片落地后昵称只在卡片上；卡片失败时 takeCaption 已把文字头并进来）。
     // 只在媒体上挂纯文本 —— 带 web preview 的富头卡片塞进 caption 会变成一张超大卡片。
@@ -1279,7 +1291,7 @@ export class TelegramSender {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'image.jpg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'image.jpg')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'image'), qqMsgId, captionInput)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'image'), qqMsgId, captionInput, onNoticeSent)
 
         const asGif = this.fileNormalizer.isGifMedia(normalized)
         // gif 与动图 webp 都是「会动的图」：TG 动图只认 TGS 贴纸，动画表情只能走 animation。
@@ -1354,7 +1366,7 @@ export class TelegramSender {
         const fileName = (content as any).data.fileName || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file) : 'video.mp4')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'video.mp4')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId, captionInput)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId, captionInput, onNoticeSent)
         chain.push({
           label: 'video',
           build: () => ({
@@ -1371,7 +1383,7 @@ export class TelegramSender {
           || (typeof (content as any).data.file === 'string' ? basename((content as any).data.file).replace(/\.amr$/, '.ogg') : 'audio.ogg')
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'audio.ogg')
         if (!normalized)
-          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'audio'), qqMsgId, captionInput)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'audio'), qqMsgId, captionInput, onNoticeSent)
         chain.push({ label: 'voice', build: () => this.audioConverter.prepareVoiceMedia(normalized) })
       }
       else if (content.type === 'file') {
@@ -1471,7 +1483,7 @@ export class TelegramSender {
     }
     catch (e) {
       // 契约「失败降级」：媒体任一步失败都不许整条丢弃 → 降级成一条文本提示 + logger.warn
-      return await this.sendMediaFailureNotice(chat, content, commonParams, e, qqMsgId, captionInput)
+      return await this.sendMediaFailureNotice(chat, content, commonParams, e, qqMsgId, captionInput, onNoticeSent)
     }
     return null
   }
@@ -1505,19 +1517,22 @@ export class TelegramSender {
     reason: unknown,
     qqMsgId?: string,
     caption?: string,
+    onNoticeSent?: (sent: any) => void,
   ): Promise<null> {
     // 媒体挂掉的降级提示，昵称/正文仍要跟着出现（否则用户只看到「[图片发送失败]」）
     const text = [caption?.trim(), this.mediaFailureText(content, reason)].filter(Boolean).join('\n')
     const elapsedMs = isMediaFetchError(reason) && reason.elapsedMs > 0 ? reason.elapsedMs : undefined
     // 失败必须可查：qqMsgId + 源地址 + 耗时，一个都不能少（以前这里只有一句 warn，图就没了）
     this.logger.warn(
-      reason,
       `[Forward] media unavailable (type=${content.type}, qqMsgId=${qqMsgId || '-'}, `
       + `source=${describeMediaSource((content as any).data)}`
-      + `${elapsedMs !== undefined ? `, elapsed=${elapsedMs}ms` : ''}), degrade to text: ${text}`,
+      + `${elapsedMs !== undefined ? `, elapsed=${elapsedMs}ms` : ''}, `
+      + `reason=${errorMessage(reason)}), degrade to text: ${text}`,
     )
     try {
-      await chat.sendMessage(text, params)
+      const sentNotice = await chat.sendMessage(text, params)
+      if (sentNotice)
+        onNoticeSent?.(sentNotice)
     }
     catch (e) {
       this.logger.warn(e, 'Failed to send media failure notice:')

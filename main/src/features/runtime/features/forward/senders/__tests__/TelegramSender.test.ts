@@ -1,10 +1,11 @@
 import { bytesFromUtf8 } from '../../../../../../shared/utils/binary.js'
+import { MediaFetchError } from '../../../../../../shared/utils/qqMediaFetch.js'
 import { db } from '@napgram/db-kit'
 import { env } from '@napgram/env-kit'
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { forwardColorEmoji } from '../../utils/emoji.js'
 import { Transformer } from '@napi-rs/image'
-import { TelegramSender, withFloodWaitRetry } from '../TelegramSender.js'
+import { extractSentTelegramMessages, TelegramSender, withFloodWaitRetry } from '../TelegramSender.js'
 
 mock.module('@napgram/db-kit', () => ({
   db: {
@@ -1759,6 +1760,34 @@ describe('telegramSender / 图片取不到时必须可见', () => {
     expect(warnText).toContain('qqMsgId=qq-msg-42')
     expect(warnText).toContain('multimedia.nt.qq.com.cn')
     expect(warnText).toContain('[图片获取失败]')
+  })
+
+  it('MediaFetchError 短路直出 [图片获取失败]：不二次下载同一死链，并在 sendToTelegram 中记录占位消息 ID', async () => {
+    chat.sendMessage.mockReset()
+    chat.sendMessage.mockResolvedValue({ id: 6110 })
+    chat.client.sendMedia.mockReset()
+
+    const sender = new TelegramSender(instance)
+    const deadUrl = 'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/raw300.gif'
+    const msg: any = {
+      id: '1332808535',
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{
+        type: 'image',
+        data: { url: deadUrl, file: deadUrl, isSticker: true },
+      }],
+    }
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockRejectedValue(
+      new MediaFetchError(`No image source available: ${deadUrl} (404 Not Found)`, { url: deadUrl, elapsedMs: 1214 }),
+    )
+    const normalizeSpy = spyOn((sender as any).fileNormalizer, 'normalizeInputFile')
+
+    const sent = await sender.sendToTelegram(chat, msg, {}, undefined, '00')
+
+    expect(normalizeSpy).not.toHaveBeenCalled()
+    expect(chat.sendMessage).toHaveBeenCalledTimes(1)
+    expect(chat.sendMessage).toHaveBeenCalledWith('[图片获取失败]', expect.any(Object))
+    expect(extractSentTelegramMessages(sent).map((m: any) => m.id)).toContain(6110)
   })
 })
 

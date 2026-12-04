@@ -1,6 +1,7 @@
 import type { MessageContent } from '@napgram/message-kit'
 import type { MediaFeatureSource } from './mediaSource.js'
 import { concatBytes } from '../../../../../shared/utils/binary.js'
+import { errorMessage } from '../../../../../shared/utils/errors.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import {
   detectMediaType,
@@ -93,7 +94,7 @@ export class FileNormalizer {
           data = await this.downloadHttp(src)
         }
         catch (err) {
-          this.logger.warn(err, `Failed to download media from url (8s budget): ${src}`)
+          this.logger.warn(`Failed to download media from url (8s budget): ${src} (${errorMessage(err)})`)
           return undefined
         }
       }

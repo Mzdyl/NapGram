@@ -12,7 +12,7 @@
  *   ③ 超过 50 条 → 只补最近 50 条
  *   ④ 自己发的消息（senderId === uin）被过滤掉
  */
-import { beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { beforeAll, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 
 /* ---------- 可变的测试状态（mock 工厂里读它） ---------- */
 const state = (() => ({
@@ -87,9 +87,20 @@ mock.module('@napgram/db-kit', async () => ({
     execute: () => Promise.resolve({ rows: [], rowCount: 1 }),
   },
   sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({ strings: [...strings], values }),
+  count: () => ({ count: true }),
+  desc: (col: any) => ({ desc: col }),
   eq: (a: any, b: any) => ({ a, b }),
   and: (...conditions: any[]) => ({ and: conditions }),
   or: (...conditions: any[]) => ({ or: conditions }),
+  gt: (a: any, b: any) => ({ gt: [a, b] }),
+  gte: (a: any, b: any) => ({ gte: [a, b] }),
+  lt: (a: any, b: any) => ({ lt: [a, b] }),
+  lte: (a: any, b: any) => ({ lte: [a, b] }),
+  inArray: (a: any, b: any) => ({ inArray: [a, b] }),
+  isNull: (a: any) => ({ isNull: a }),
+  isNotNull: (a: any) => ({ isNotNull: a }),
+  like: (a: any, b: any) => ({ like: [a, b] }),
+  ForwardMap: class {},
   schema: schemaMock,
 }))
 
@@ -113,6 +124,7 @@ mock.module('@napgram/infra-kit', async () => ({
 
 mock.module('@napgram/env-kit', async () => ({
   env: { FORWARD_MODE: '11', SHOW_NICKNAME_MODE: '11' },
+  flags: { DISABLE_RICH_HEADER: 1, HIDE_ALL_QQ_NUMBER: 65536 },
 }))
 
 mock.module('../../../work-mode-gate.js', () => ({
@@ -641,5 +653,42 @@ describe('startup catch-up', () => {
 
     expect(await feature.catchUpMissedMessages('startup')).toBe(1)
     expect(sentIds()).toEqual(['302'])
+  })
+
+  it('skips pre-watermark messages before conversion and skips raw-less empty history messages (gray tips)', async () => {
+    const { messageConverter } = await import('@napgram/message-kit')
+    const fromNapCatSpy = spyOn(messageConverter, 'fromNapCat')
+    const watermarkAt = Math.floor((NOW - 5 * 60 * 1000) / 1000) * 1000
+    state.cursors = [{ lastMsgTime: watermarkAt, lastMsgId: '500' }]
+
+    const preWatermark = historyMessage(499, watermarkAt - 60_000)
+    const rawLessEmptyGrayTip = {
+      post_type: 'message',
+      message_type: 'group',
+      group_id: ROOM,
+      user_id: '10001',
+      message_id: 501,
+      time: Math.floor((watermarkAt + 30_000) / 1000),
+      sender: { user_id: '10001', nickname: 'User10001' },
+      raw_message: '',
+      message: [],
+    }
+    const validNew = historyMessage(502, watermarkAt + 60_000)
+
+    const { feature } = buildFeature([createPair()], {
+      getGroupMsgHistory: mock().mockResolvedValue({
+        messages: [preWatermark, rawLessEmptyGrayTip, validNew],
+      }),
+    })
+
+    try {
+      expect(await feature.catchUpMissedMessages('startup')).toBe(1)
+      expect(sentIds()).toEqual(['502'])
+      // Neither pre-watermark (499) nor raw-less empty history item (501) should reach fromNapCat
+      expect(fromNapCatSpy).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      fromNapCatSpy.mockRestore()
+    }
   })
 })

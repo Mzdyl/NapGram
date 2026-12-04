@@ -1,0 +1,73 @@
+import { describe, expect, it, mock } from 'bun:test'
+import { expandQqMediaCandidateUrls, fetchQqMedia, MediaFetchError } from '../qqMediaFetch.js'
+
+describe('qqMediaFetch', () => {
+  it('expands gxh.vip.qq.com raw300.gif market face URLs to PNG fallbacks and leaves other URLs untouched', () => {
+    const mface = 'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/raw300.gif'
+    expect(expandQqMediaCandidateUrls(mface)).toEqual([
+      mface,
+      'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/300x300.png',
+      'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/200x200.png',
+    ])
+
+    const normal = 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc'
+    expect(expandQqMediaCandidateUrls(normal)).toEqual([normal])
+  })
+
+  it('falls back from raw300.gif 404 to 300x300.png for static QQ market faces', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    const requestedUrls: string[] = []
+    const fetchImpl = mock(async (input: any) => {
+      const target = String(input)
+      requestedUrls.push(target)
+      if (target.endsWith('/raw300.gif')) {
+        return new Response('Not Found', { status: 404, statusText: 'Not Found' })
+      }
+      if (target.endsWith('/300x300.png')) {
+        return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+      }
+      return new Response('Not Found', { status: 404, statusText: 'Not Found' })
+    })
+
+    const mface = 'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/raw300.gif'
+    const result = await fetchQqMedia(mface, { fetchImpl: fetchImpl as any })
+
+    expect(result).toEqual(pngBytes)
+    expect(requestedUrls).toEqual([
+      'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/raw300.gif',
+      'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/300x300.png',
+    ])
+  })
+
+  it('retries once on transient ECONNRESET and succeeds within budget', async () => {
+    const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+    let calls = 0
+    const fetchImpl = mock(async () => {
+      calls += 1
+      if (calls === 1) {
+        const err: any = new Error('ECONNRESET: The socket connection was closed unexpectedly.')
+        err.code = 'ECONNRESET'
+        throw err
+      }
+      return new Response(gifBytes, { status: 200, headers: { 'content-type': 'image/gif' } })
+    })
+
+    const url = 'https://gxh.vip.qq.com/club/item/parcel/item/4a/4adc75e5b170081e7352cfa2824e4021/raw300.gif'
+    const result = await fetchQqMedia(url, { fetchImpl: fetchImpl as any })
+
+    expect(calls).toBe(2)
+    expect(result).toEqual(gifBytes)
+  })
+
+  it('throws MediaFetchError when all market face candidates return 404', async () => {
+    const requestedUrls: string[] = []
+    const fetchImpl = mock(async (input: any) => {
+      requestedUrls.push(String(input))
+      return new Response('Not Found', { status: 404, statusText: 'Not Found' })
+    })
+
+    const mface = 'https://gxh.vip.qq.com/club/item/parcel/item/48/481e79d112683cc34ced19311e138e0a/raw300.gif'
+    await expect(fetchQqMedia(mface, { fetchImpl: fetchImpl as any })).rejects.toBeInstanceOf(MediaFetchError)
+    expect(requestedUrls).toHaveLength(3)
+  })
+})

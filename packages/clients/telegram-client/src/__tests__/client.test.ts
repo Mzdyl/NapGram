@@ -306,6 +306,49 @@ describe('Telegram client connect/disconnect & logging', () => {
       source: 'user',
     })
 
+    // Detect own reaction via results[].chosenOrder even when recentReactions is omitted
+    await rawUpdateHandlers[0]({
+      update: {
+        _: 'updateMessageReactions',
+        peer: { _: 'peerChannel', channelId: 500 },
+        msgId: 11,
+        reactions: {
+          results: [
+            { chosenOrder: 0, count: 4, reaction: { _: 'reactionEmoji', emoticon: '🎉' } },
+            { count: 2, reaction: { _: 'reactionEmoji', emoticon: '🔥' } },
+          ],
+        },
+      },
+    })
+    expect(received[3]).toEqual({
+      chatId: -1000000000500n,
+      messageId: 11,
+      actorId: 5555n,
+      added: ['🎉'],
+      removed: [],
+      source: 'user',
+    })
+
+    // Subsequent min: true broadcast from another user/bot must NOT falsely emit removed: ['🎉']
+    await rawUpdateHandlers[0]({
+      update: {
+        _: 'updateMessageReactions',
+        peer: { _: 'peerChannel', channelId: 500 },
+        msgId: 11,
+        reactions: {
+          min: true,
+          results: [
+            { count: 5, reaction: { _: 'reactionEmoji', emoticon: '🎉' } },
+            { count: 3, reaction: { _: 'reactionEmoji', emoticon: '🔥' } },
+          ],
+          recentReactions: [
+            { peerId: { _: 'peerUser', userId: 8888 }, reaction: { _: 'reactionEmoji', emoticon: '🔥' } },
+          ],
+        },
+      },
+    })
+    expect(received.length).toBe(4)
+
     await userbot.disconnect()
   })
 })

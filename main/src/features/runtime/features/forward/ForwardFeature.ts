@@ -2808,6 +2808,32 @@ export class ForwardFeature {
     const picked: UnifiedMessage[] = []
     for (const raw of raws) {
       try {
+        const rawId = raw?.message_id ?? raw?.id ?? raw?.seq
+        if (rawId !== undefined && rawId !== null && String(rawId) !== '' && seen.has(String(rawId)))
+          continue
+
+        const rawTimeNum = Number(raw?.time ?? 0)
+        if (Number.isFinite(rawTimeNum) && rawTimeNum > 0) {
+          const rawTimeMs = rawTimeNum > 1_000_000_000_000 ? rawTimeNum : rawTimeNum * 1000
+          if (rawTimeMs < since)
+            continue
+        }
+
+        if (
+          Array.isArray(raw?.message)
+          && raw.message.length === 0
+          && !String(raw?.raw_message ?? '').trim()
+          && !raw?.raw
+        ) {
+          if (rawId !== undefined && rawId !== null && String(rawId) !== '')
+            seen.add(String(rawId))
+          logger.debug(
+            { messageId: rawId, qqChatType, roomId },
+            '[Forward][catch-up] skipped raw-less empty history message (gray-tip without raw metadata)',
+          )
+          continue
+        }
+
         const message = convert.call(messageConverter, raw) as UnifiedMessage
         if (!message?.id)
           continue

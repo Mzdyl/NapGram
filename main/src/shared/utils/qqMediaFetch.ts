@@ -211,9 +211,40 @@ export async function readResponseBytesWithLimit(
   return out
 }
 
+const MFACE_RAW_GIF_RE = /^(https?:\/\/gxh\.vip\.qq\.com\/club\/item\/parcel\/item\/[0-9a-f]{2}\/[0-9a-f]{32})\/raw300\.gif([?#].*)?$/i
+const TRANSIENT_NETWORK_ERROR_RE = /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_SOCKET)\b|socket connection was closed unexpectedly/i
+
+/**
+ * 展开 QQ 媒体候选直链：
+ * NapCat 对所有商城表情（marketFaceElement）固定拼 `.../raw300.gif`，但静态商城表情
+ * 在腾讯 CDN 上只有 `300x300.png` / `200x200.png`（`raw300.gif` 会 302 → 404）。
+ */
+export function expandQqMediaCandidateUrls(url: string): string[] {
+  const match = MFACE_RAW_GIF_RE.exec(url)
+  if (!match)
+    return [url]
+  const [, base, suffix = ''] = match
+  return [
+    url,
+    `${base}/300x300.png${suffix}`,
+    `${base}/200x200.png${suffix}`,
+  ]
+}
+
+function isTransientMediaNetworkError(error: unknown): boolean {
+  if (isMediaFetchError(error))
+    return false
+  const code = String((error as any)?.code ?? (error as any)?.cause?.code ?? '')
+  if (code && TRANSIENT_NETWORK_ERROR_RE.test(code))
+    return true
+  return TRANSIENT_NETWORK_ERROR_RE.test(errorMessage(error))
+}
+
 /**
  * 直连下载媒体字节。
- * 403/401 时补一次 QQ Referer + UA 重试（同一条 URL，同 8s 预算），其余错误直接失败。
+ * - 403/401 时补一次 QQ Referer + UA 重试；
+ * - 瞬时网络断开（ECONNRESET 等）在剩余预算内补试一次；
+ * - 商城表情 `raw300.gif` 返回 404 时，在同预算内回退 `300x300.png` → `200x200.png`。
  */
 export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions = {}): Promise<Uint8Array> {
   const url = normalizeMediaUrl(rawUrl)
@@ -224,71 +255,92 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
   const maxBytes = options.maxBytes ?? QQ_MEDIA_MAX_DOWNLOAD_BYTES
   const fetchImpl = options.fetchImpl ?? fetch
   const startedAt = Date.now()
+  const deadlineAt = startedAt + timeoutMs
   const label = options.label ? ` ${options.label}` : ''
+  const candidates = expandQqMediaCandidateUrls(url)
 
-  let response: Response | undefined
   let lastError: unknown
   let attempt = 0
 
-  for (const headers of [undefined, QQ_MEDIA_HEADERS]) {
-    attempt += 1
-    try {
-      // AbortSignal.timeout 负责真正中断请求；withTimeout 兜住「fetch 不认 signal」的实现，
-      // 保证 8s 预算在调用方一定成立。
-      response = await withTimeout(
-        Promise.resolve(fetchImpl(url, {
-          signal: AbortSignal.timeout(timeoutMs),
-          ...(headers ? { headers } : {}),
-        })),
-        timeoutMs,
-        `fetch(${truncateCodeUnits(url, 80)})`,
-      )
-    }
-    catch (error) {
-      lastError = error
-      // 超时/网络错误不再用同一份预算重试
+  for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+    if (cIdx > 0 && Date.now() >= deadlineAt)
       break
+
+    const candidateUrl = candidates[cIdx]!
+    let response: Response | undefined
+    let emptyBody = false
+
+    for (const headers of [undefined, QQ_MEDIA_HEADERS]) {
+      const remainingMs = Math.max(1, deadlineAt - Date.now())
+      attempt += 1
+      response = undefined
+      try {
+        // AbortSignal.timeout 负责真正中断请求；withTimeout 兜住「fetch 不认 signal」的实现，
+        // 保证总预算在调用方一定成立。
+        response = await withTimeout(
+          Promise.resolve(fetchImpl(candidateUrl, {
+            signal: AbortSignal.timeout(remainingMs),
+            ...(headers ? { headers } : {}),
+          })),
+          remainingMs,
+          `fetch(${truncateCodeUnits(candidateUrl, 80)})`,
+        )
+      }
+      catch (error) {
+        lastError = error
+        if (headers === undefined && isTransientMediaNetworkError(error) && deadlineAt - Date.now() > 500) {
+          continue
+        }
+        break
+      }
+
+      if (response.ok) {
+        let buffer: Uint8Array
+        try {
+          buffer = await readResponseBytesWithLimit(response, maxBytes)
+        }
+        catch (error) {
+          throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(candidateUrl, 160)} (${errorMessage(error)})`, {
+            url,
+            elapsedMs: Date.now() - startedAt,
+            cause: error,
+          })
+        }
+
+        if (buffer.length > 0) {
+          if (cIdx > 0) {
+            options.logger?.debug?.(`[qq-media] fallback url succeeded${label}: ${truncateCodeUnits(candidateUrl, 160)} (${buffer.length} bytes)`)
+          }
+          options.logger?.debug?.(`[qq-media] direct download ok${label}: ${buffer.length} bytes in ${Date.now() - startedAt}ms`)
+          return buffer
+        }
+
+        emptyBody = true
+        lastError = new Error('direct download returned empty body')
+        break
+      }
+
+      lastError = new Error(`Download failed: ${response.status} ${response.statusText}`)
+      // 只有鉴权类拒绝值得补 Referer 再试一次
+      if (response.status !== 401 && response.status !== 403)
+        break
     }
-    if (response.ok)
-      break
-    lastError = new Error(`Download failed: ${response.status} ${response.statusText}`)
-    // 只有鉴权类拒绝值得补 Referer 再试一次
-    if (response.status !== 401 && response.status !== 403)
+
+    const canFallback = cIdx + 1 < candidates.length
+      && (response?.status === 404 || emptyBody)
+      && Date.now() < deadlineAt
+    if (!canFallback)
       break
   }
 
   const elapsedMs = Date.now() - startedAt
-  if (!response || !response.ok) {
-    options.logger?.warn?.(
-      `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)): ${truncateCodeUnits(url, 160)} — ${errorMessage(lastError)}`,
-    )
-    throw new MediaFetchError(
-      `direct download failed after ${elapsedMs}ms: ${truncateCodeUnits(url, 160)} (${errorMessage(lastError)})`,
-      { url, elapsedMs, cause: lastError },
-    )
-  }
-
-  let buffer: Uint8Array
-  try {
-    buffer = await readResponseBytesWithLimit(response, maxBytes)
-  }
-  catch (error) {
-    throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(url, 160)} (${errorMessage(error)})`, {
-      url,
-      elapsedMs: Date.now() - startedAt,
-      cause: error,
-    })
-  }
-
-  if (buffer.length === 0) {
-    throw new MediaFetchError(`direct download returned empty body: ${truncateCodeUnits(url, 160)}`, {
-      url,
-      elapsedMs: Date.now() - startedAt,
-    })
-  }
-
-  options.logger?.debug?.(`[qq-media] direct download ok${label}: ${buffer.length} bytes in ${Date.now() - startedAt}ms`)
-  return buffer
+  options.logger?.warn?.(
+    `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)): ${truncateCodeUnits(url, 160)} — ${errorMessage(lastError)}`,
+  )
+  throw new MediaFetchError(
+    `direct download failed after ${elapsedMs}ms: ${truncateCodeUnits(url, 160)} (${errorMessage(lastError)})`,
+    { url, elapsedMs, cause: lastError },
+  )
 }
 
 function hostOf(url: string): string | undefined {

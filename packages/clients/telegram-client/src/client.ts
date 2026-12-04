@@ -538,19 +538,46 @@ export default class Telegram {
     if (chatId === undefined || !Number.isFinite(messageId))
       return
 
-    const recent = Array.isArray(update.reactions?.recentReactions) ? update.reactions.recentReactions : []
+    const reactionsObj = update.reactions
+    const results = Array.isArray(reactionsObj?.results) ? reactionsObj.results : []
+    const recent = Array.isArray(reactionsObj?.recentReactions) ? reactionsObj.recentReactions : []
+    const isMin = reactionsObj?.min === true
+
     const current = new Set<string>()
+    let foundSelfInMin = false
+
+    // Non-min updates carry authoritative `chosenOrder` on `results: ReactionCount[]`
+    if (!isMin) {
+      for (const item of results) {
+        if (typeof item?.chosenOrder !== 'number')
+          continue
+        if (item?.reaction?._ !== 'reactionEmoji')
+          continue
+        const clean = normalizeReactionEmoji(item.reaction.emoticon)
+        if (clean)
+          current.add(clean)
+      }
+    }
+
     for (const r of recent) {
       if (r?.reaction?._ !== 'reactionEmoji')
         continue
       const peerId = resolveMarkedPeerId(r.peerId)
-      const isMine = r.my === true || (this.me?.id !== undefined && peerId !== undefined && Number(peerId) === this.me.id)
+      const isMine = (!isMin && r.my === true)
+        || (this.me?.id !== undefined && peerId !== undefined && Number(peerId) === this.me.id)
       if (!isMine)
         continue
+      foundSelfInMin = true
       const clean = normalizeReactionEmoji(r.reaction.emoticon)
       if (clean)
         current.add(clean)
     }
+
+    // Telegram broadcasts `min: true` when other users or bots react; `min` objects strip
+    // `chosenOrder` / `my` and cap `recentReactions`, so an absent self entry must not be
+    // treated as a reaction removal.
+    if (isMin && !foundSelfInMin)
+      return
 
     const key = `${chatId}:${messageId}`
     const prev = this.userReactionState.get(key) ?? new Set<string>()
