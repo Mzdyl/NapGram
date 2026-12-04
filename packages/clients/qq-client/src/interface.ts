@@ -1,4 +1,5 @@
-import type { EventEmitter } from './events.js'
+import type { EventEmitter, EventHandler, MsgEmojiLikeEvent } from './events.js'
+export type { MsgEmojiLikeEvent, MsgEmojiLikeItem } from './events.js'
 import type {
   Chat,
   InputStatusEvent,
@@ -291,6 +292,7 @@ export interface IQQClient extends EventEmitter {
   setGroupBan?: (groupId: string, userId: string, duration?: number) => Promise<boolean>
   sendGroupPoke?: (groupId: string, userId: string) => Promise<boolean>
   setGroupCard?: (groupId: string, userId: string, card: string) => Promise<boolean>
+  setMsgEmojiLike?: (messageId: string | number, emojiId: string | number, set?: boolean) => Promise<any>
 
 
   on: ((event: 'message', listener: (message: UnifiedMessage) => void) => this)
@@ -311,6 +313,13 @@ export interface IQQClient extends EventEmitter {
   & ((event: 'self-info', listener: (data: { uin: number, nickname: string }) => void) => this)
   & ((event: 'request.friend', listener: (data: FriendRequestEvent) => void) => this)
   & ((event: 'request.group', listener: (data: GroupRequestEvent) => void) => this)
+  & ((event: 'emoji_like', listener: (event: MsgEmojiLikeEvent) => void) => this)
+
+  off: ((event: 'emoji_like', listener: (event: MsgEmojiLikeEvent) => void) => this)
+  & ((event: string, listener: EventHandler) => this)
+
+  once: ((event: 'emoji_like', listener: (event: MsgEmojiLikeEvent) => void) => this)
+  & ((event: string, listener: EventHandler) => this)
 
 
   login: () => Promise<void>

@@ -78,6 +78,13 @@
       "when": 1796320000000,
       "tag": "0010_message_real_seq_and_request_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796400000000,
+      "tag": "0011_search_indexes_and_webui_auth",
+      "breakpoints": true
     }
   ]
 }

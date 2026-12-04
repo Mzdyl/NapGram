@@ -1,5 +1,5 @@
-import type { MessageEvent } from '@naplink/naplink'
-import type { NapLink } from '@naplink/naplink'
+import type { MessageEvent, NapLink } from '@naplink/naplink'
+import type { MsgEmojiLikeEvent } from './events.js'
 import type { PokeEventMeta } from './interface.js'
 import type { LoggerLike } from './deps.js'
 import type { RecallEvent } from './message.js'
@@ -273,5 +273,27 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
       messageId: String(data.message_id),
       timestamp: Date.now(),
     })
+  })
+
+  client.on('notice.group_msg_emoji_like', (data: any) => {
+    const groupId = String(data?.group_id ?? '')
+    const userId = String(data?.user_id ?? '')
+    const messageId = String(data?.message_id ?? '')
+    const likes = Array.isArray(data?.likes)
+      ? data.likes
+          .map((l: any) => ({ emojiId: String(l?.emoji_id ?? ''), count: Number(l?.count ?? 1) }))
+          .filter((l: any) => l.emojiId)
+      : []
+    if (!groupId || !messageId || likes.length === 0)
+      return
+
+    emit('emoji_like', {
+      groupId,
+      userId,
+      messageId,
+      likes,
+      isAdd: data?.is_add !== false,
+      timestamp: typeof data?.time === 'number' ? data.time * 1000 : Date.now(),
+    } satisfies MsgEmojiLikeEvent)
   })
 }

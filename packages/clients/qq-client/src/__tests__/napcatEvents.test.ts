@@ -171,3 +171,77 @@ describe('setupNapCatEvents — 连接与自身信息顺序', () => {
     ])
   })
 })
+
+describe('setupNapCatEvents — 群消息表情回应 (emoji_like)', () => {
+  let client: any
+  let emit: any
+
+  beforeEach(() => {
+    client = createClient()
+    emit = mock()
+    setupNapCatEvents({ client, logger: createLogger(), emit: emit as any, refreshSelfInfo: mock() })
+  })
+
+  it('normalizes notice.group_msg_emoji_like add and remove events', () => {
+    const handler = client.handlers.get('notice.group_msg_emoji_like')!
+    expect(typeof handler).toBe('function')
+
+    handler({
+      group_id: 10001,
+      user_id: 20002,
+      message_id: 30003,
+      likes: [
+        { emoji_id: 76, count: 2 },
+        { emoji_id: '128077' },
+        { emoji_id: '' },
+      ],
+      is_add: true,
+      time: 1700000123,
+    })
+
+    expect(emit).toHaveBeenCalledWith('emoji_like', {
+      groupId: '10001',
+      userId: '20002',
+      messageId: '30003',
+      likes: [
+        { emojiId: '76', count: 2 },
+        { emojiId: '128077', count: 1 },
+      ],
+      isAdd: true,
+      timestamp: 1700000123000,
+    })
+
+    emit.mockClear()
+    handler({
+      group_id: '10001',
+      user_id: '20002',
+      message_id: '30003',
+      likes: [{ emoji_id: '76', count: 1 }],
+      is_add: false,
+      time: 1700000124,
+    })
+
+    expect(emit).toHaveBeenCalledWith('emoji_like', {
+      groupId: '10001',
+      userId: '20002',
+      messageId: '30003',
+      likes: [{ emojiId: '76', count: 1 }],
+      isAdd: false,
+      timestamp: 1700000124000,
+    })
+  })
+
+  it('ignores incomplete notice.group_msg_emoji_like payloads', () => {
+    const handler = client.handlers.get('notice.group_msg_emoji_like')!
+
+    handler({ group_id: 0, message_id: 1, likes: [{ emoji_id: '76', count: 1 }] })
+    handler({ group_id: '', message_id: 1, likes: [{ emoji_id: '76', count: 1 }] })
+    handler({ group_id: 100, message_id: '', likes: [{ emoji_id: '76', count: 1 }] })
+    handler({ group_id: 100, message_id: 1, likes: [] })
+    handler({ group_id: 100, message_id: 1, likes: [{ emoji_id: '' }] })
+
+    // group_id=0 becomes '0' (truthy string) while empty/missing ones are ignored
+    expect(emit).toHaveBeenCalledTimes(1)
+    expect(emit).toHaveBeenCalledWith('emoji_like', expect.objectContaining({ groupId: '0' }))
+  })
+})

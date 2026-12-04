@@ -1,5 +1,5 @@
 import type { InputPeerLike, InputText, User } from '@mtcute/core'
-import { Message } from '@mtcute/core'
+import { getMarkedPeerId, Message } from '@mtcute/core'
 import { Dispatcher } from '@mtcute/dispatcher'
 import { HttpProxyTcpTransport, SocksProxyTcpTransport, TelegramClient } from '@mtcute/bun'
 import { runtimeFileIO } from '@napgram/runtime-kit'
@@ -24,6 +24,69 @@ const basename = (input: string) => input.replaceAll('\\', '/').split('/').pop()
 // Define types for handlers
 export type MessageHandler = (message: Message) => Promise<boolean | void>
 export type TelegramAuthMode = 'bot' | 'user'
+
+export interface TelegramReactionEvent {
+  chatId: bigint
+  messageId: number
+  actorId?: bigint
+  added: string[]
+  removed: string[]
+  source: 'bot' | 'user'
+}
+
+export type ReactionHandler = (event: TelegramReactionEvent) => void | Promise<void>
+
+const USER_REACTION_CACHE_MAX = 500
+
+function normalizeReactionEmoji(emoji: unknown): string | null {
+  if (typeof emoji !== 'string')
+    return null
+  const clean = emoji.replace(/\uFE0F/g, '').trim()
+  return clean || null
+}
+
+function extractUnicodeEmojis(list: unknown): Set<string> {
+  const result = new Set<string>()
+  if (!Array.isArray(list))
+    return result
+  for (const item of list) {
+    const normalized = normalizeReactionEmoji(item)
+    if (normalized)
+      result.add(normalized)
+  }
+  return result
+}
+
+function resolveMarkedPeerId(peer: any): bigint | undefined {
+  if (peer === null || peer === undefined)
+    return undefined
+  if (typeof peer === 'bigint')
+    return peer
+  if (typeof peer === 'number')
+    return Number.isFinite(peer) ? BigInt(peer) : undefined
+  if (typeof peer === 'string' && /^-?\d+$/.test(peer.trim()))
+    return BigInt(peer.trim())
+  if (typeof peer === 'object') {
+    if (typeof peer._ === 'string') {
+      try {
+        if (typeof getMarkedPeerId === 'function')
+          return BigInt(getMarkedPeerId(peer))
+      }
+      catch {
+        // Fallback below for partial/mock peer objects
+      }
+      if (peer._ === 'peerUser' && peer.userId !== undefined)
+        return BigInt(peer.userId)
+      if (peer._ === 'peerChat' && peer.chatId !== undefined)
+        return -BigInt(peer.chatId)
+      if (peer._ === 'peerChannel' && peer.channelId !== undefined)
+        return -1000000000000n - BigInt(peer.channelId)
+    }
+    if (peer.id !== undefined)
+      return resolveMarkedPeerId(peer.id)
+  }
+  return undefined
+}
 
 export interface TelegramConnectOptions {
   authMode?: TelegramAuthMode
@@ -364,6 +427,14 @@ export default class Telegram {
     this.dispatcher.onNewMessage(this.onMessage)
     this.dispatcher.onEditMessage(this.onEditedMessage)
     this.dispatcher.onDeleteMessage(this.onDeleteMessage)
+
+    const rawClient = this.client as any
+    if (typeof rawClient.onBotReactionUpdate?.add === 'function') {
+      rawClient.onBotReactionUpdate.add(this.onBotReaction)
+    }
+    if (!this.me?.isBot && typeof rawClient.onRawUpdate?.add === 'function') {
+      rawClient.onRawUpdate.add(this.onUserRawUpdate)
+    }
   }
 
   private onMessage = async (msg: Message) => {
@@ -399,6 +470,115 @@ export default class Telegram {
   private readonly onMessageHandlers: Array<MessageHandler> = []
   private readonly onEditedMessageHandlers: Array<MessageHandler> = []
   private readonly onDeletedMessageHandlers: Array<(update: any) => void | Promise<void>> = []
+  private readonly onReactionHandlers: Array<ReactionHandler> = []
+  private readonly userReactionState = new Map<string, Set<string>>()
+
+  private dispatchReaction = async (event: TelegramReactionEvent) => {
+    for (const handler of this.onReactionHandlers.slice()) {
+      try {
+        await handler(event)
+      }
+      catch (err) {
+        this.logger.warn('[TG] reaction handler error:', err)
+      }
+    }
+  }
+
+  private onBotReaction = async (upd: any) => {
+    if (this.onReactionHandlers.length === 0)
+      return
+
+    let chatId = resolveMarkedPeerId(upd?.raw?.peer)
+    if (chatId === undefined) {
+      try {
+        chatId = resolveMarkedPeerId(upd?.chat?.id)
+      }
+      catch {
+        chatId = undefined
+      }
+    }
+    const messageId = typeof upd?.messageId === 'number' ? upd.messageId : Number(upd?.raw?.msgId)
+    if (chatId === undefined || !Number.isFinite(messageId))
+      return
+
+    let actorId = resolveMarkedPeerId(upd?.raw?.actor)
+    if (actorId === undefined) {
+      try {
+        actorId = resolveMarkedPeerId(upd?.actor?.id)
+      }
+      catch {
+        actorId = undefined
+      }
+    }
+
+    const beforeSet = extractUnicodeEmojis(upd?.before)
+    const afterSet = extractUnicodeEmojis(upd?.after)
+    const added = Array.from(afterSet).filter(emoji => !beforeSet.has(emoji))
+    const removed = Array.from(beforeSet).filter(emoji => !afterSet.has(emoji))
+    if (added.length === 0 && removed.length === 0)
+      return
+
+    await this.dispatchReaction({
+      chatId,
+      messageId,
+      ...(actorId !== undefined ? { actorId } : {}),
+      added,
+      removed,
+      source: 'bot',
+    })
+  }
+
+  private onUserRawUpdate = async (rawInfo: any) => {
+    const update = rawInfo?.update ?? rawInfo
+    if (this.onReactionHandlers.length === 0 || update?._ !== 'updateMessageReactions')
+      return
+
+    const chatId = resolveMarkedPeerId(update.peer)
+    const messageId = Number(update.msgId)
+    if (chatId === undefined || !Number.isFinite(messageId))
+      return
+
+    const recent = Array.isArray(update.reactions?.recentReactions) ? update.reactions.recentReactions : []
+    const current = new Set<string>()
+    for (const r of recent) {
+      if (r?.reaction?._ !== 'reactionEmoji')
+        continue
+      const peerId = resolveMarkedPeerId(r.peerId)
+      const isMine = r.my === true || (this.me?.id !== undefined && peerId !== undefined && Number(peerId) === this.me.id)
+      if (!isMine)
+        continue
+      const clean = normalizeReactionEmoji(r.reaction.emoticon)
+      if (clean)
+        current.add(clean)
+    }
+
+    const key = `${chatId}:${messageId}`
+    const prev = this.userReactionState.get(key) ?? new Set<string>()
+    this.userReactionState.delete(key)
+    if (current.size > 0) {
+      this.userReactionState.set(key, current)
+      while (this.userReactionState.size > USER_REACTION_CACHE_MAX) {
+        const oldest = this.userReactionState.keys().next()
+        if (oldest.done)
+          break
+        this.userReactionState.delete(oldest.value)
+      }
+    }
+
+    const added = Array.from(current).filter(emoji => !prev.has(emoji))
+    const removed = Array.from(prev).filter(emoji => !current.has(emoji))
+    if (added.length === 0 && removed.length === 0)
+      return
+
+    await this.dispatchReaction({
+      chatId,
+      messageId,
+      actorId: this.me?.id !== undefined ? BigInt(this.me.id) : undefined,
+      added,
+      removed,
+      source: 'user',
+    })
+  }
 
   public addNewMessageEventHandler(handler: MessageHandler) {
     this.onMessageHandlers.push(handler)
@@ -431,6 +611,27 @@ export default class Telegram {
     if (index > -1) {
       this.onDeletedMessageHandlers.splice(index, 1)
     }
+  }
+
+  public addReactionEventHandler(handler: ReactionHandler) {
+    this.onReactionHandlers.push(handler)
+  }
+
+  public removeReactionEventHandler(handler: ReactionHandler) {
+    const index = this.onReactionHandlers.indexOf(handler)
+    if (index > -1) {
+      this.onReactionHandlers.splice(index, 1)
+    }
+  }
+
+  public async sendReaction(chatId: number | string | bigint, messageId: number, emoji: string | null, big?: boolean) {
+    const clean = emoji ? emoji.replace(/\uFE0F/g, '') : null
+    return await (this.client as any).sendReaction({
+      chatId: Number(chatId) as any,
+      message: Number(messageId),
+      emoji: clean as any,
+      ...(big ? { big } : {}),
+    })
   }
 
   public async getChat(chatId: number | string | bigint) {
@@ -542,6 +743,7 @@ export default class Telegram {
     try {
       await this.client.disconnect()
       this.me = undefined
+      this.userReactionState.clear()
       this.logger.info('Disconnected successfully')
     }
     catch (error) {

@@ -1,5 +1,19 @@
 export type EventHandler = (...args: any[]) => void
 
+export interface MsgEmojiLikeItem {
+  emojiId: string
+  count: number
+}
+
+export interface MsgEmojiLikeEvent {
+  groupId: string
+  userId: string
+  messageId: string
+  likes: MsgEmojiLikeItem[]
+  isAdd: boolean
+  timestamp: number
+}
+
 export class EventEmitter {
   private readonly listeners = new Map<string, Set<EventHandler>>()
 

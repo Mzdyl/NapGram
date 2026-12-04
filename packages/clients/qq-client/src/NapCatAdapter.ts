@@ -1556,6 +1556,17 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
+  async setMsgEmojiLike(messageId: string | number, emojiId: string | number, set: boolean = true): Promise<any> {
+    const api: any = (this.client as any).api
+    if (typeof api?.setMsgEmojiLike === 'function')
+      return api.setMsgEmojiLike(messageId, String(emojiId), set)
+    return this.callApiWithOptions(
+      'set_msg_emoji_like',
+      { message_id: messageId, emoji_id: String(emojiId), set },
+      { timeoutMs: 10_000, retries: 0 },
+    )
+  }
+
   async getEmojiLikes(params: { message_id: string; emoji_id: string; count?: number }): Promise<any> {
     const api: any = this.client.api as any
     if (typeof api.getEmojiLikes === 'function')

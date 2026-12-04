@@ -99,7 +99,7 @@ export default async function (fastify: FastifyInstance) {
    * 会随实例详情一起返回给任何只读账号。现改为只回显 `hasPassword` 这类布尔标记，
    * 前端据此显示「已配置」状态；写入接口（POST / PATCH）保持不变。
    */
-  const QQ_BOT_SECRET_FIELDS = ['password', 'wsToken', 'officialAppSecret'] as const
+  const QQ_BOT_SECRET_FIELDS = ['password', 'wsToken', 'officialAppSecret', 'webuiToken'] as const
 
   const hasSecret = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0
 
@@ -215,6 +215,8 @@ export default async function (fastify: FastifyInstance) {
     type: z.enum(['napcat', 'qqofficial']).default('napcat'),
     name: optionalString,
     wsUrl: optionalString,
+    webuiUrl: optionalString,
+    webuiToken: optionalString,
     uin: toOptionalBigInt,
     officialAppId: optionalString,
     officialAppSecret: optionalString,
@@ -241,6 +243,8 @@ export default async function (fastify: FastifyInstance) {
     type: z.enum(['napcat', 'qqofficial']).default('napcat'),
     name: optionalString,
     wsUrl: optionalString,
+    webuiUrl: optionalString,
+    webuiToken: optionalString,
     uin: toOptionalBigInt,
     officialAppId: optionalString,
     officialAppSecret: optionalString,
@@ -364,6 +368,8 @@ export default async function (fastify: FastifyInstance) {
           type: body.qqBot.type,
           name: body.qqBot.name || null,
           wsUrl: body.qqBot.wsUrl || null,
+          ...(body.qqBot.webuiUrl !== undefined ? { webuiUrl: body.qqBot.webuiUrl } : {}),
+          ...(body.qqBot.webuiToken !== undefined ? { webuiToken: body.qqBot.webuiToken } : {}),
           uin: body.qqBot.uin ?? null,
           officialAppId: body.qqBot.officialAppId || null,
           officialAppSecret: body.qqBot.officialAppSecret || null,
@@ -448,6 +454,8 @@ export default async function (fastify: FastifyInstance) {
               type: body.qqBot.type,
               name: body.qqBot.name || null,
               wsUrl: body.qqBot.wsUrl || null,
+              ...(body.qqBot.webuiUrl !== undefined ? { webuiUrl: body.qqBot.webuiUrl } : {}),
+              ...(body.qqBot.webuiToken !== undefined ? { webuiToken: body.qqBot.webuiToken } : {}),
               uin: body.qqBot.uin ?? null,
             })
             .where(eq(schema.qqBot.id, currentInstance.qqBotId))
@@ -458,6 +466,8 @@ export default async function (fastify: FastifyInstance) {
             type: body.qqBot.type,
             name: body.qqBot.name || null,
             wsUrl: body.qqBot.wsUrl || null,
+            ...(body.qqBot.webuiUrl !== undefined ? { webuiUrl: body.qqBot.webuiUrl } : {}),
+            ...(body.qqBot.webuiToken !== undefined ? { webuiToken: body.qqBot.webuiToken } : {}),
             uin: body.qqBot.uin ?? null,
             officialAppId: body.qqBot.officialAppId || null,
             officialAppSecret: body.qqBot.officialAppSecret || null,
@@ -483,12 +493,13 @@ export default async function (fastify: FastifyInstance) {
 
       // 审计日志
       const { AuthService } = await import('@napgram/auth-kit')
+      const sanitizedAuditBody = body.qqBot ? { ...body, qqBot: maskQqBotSecrets(body.qqBot) } : body
       await AuthService.logAudit(
         auth.userId,
         'update_instance',
         'instance',
         instance.id.toString(),
-        body,
+        sanitizedAuditBody,
         request.ip,
         request.headers['user-agent'],
       )
@@ -656,6 +667,8 @@ export default async function (fastify: FastifyInstance) {
         type: body.type,
         name: body.name || null,
         wsUrl: body.wsUrl || null,
+        ...(body.webuiUrl !== undefined ? { webuiUrl: body.webuiUrl } : {}),
+        ...(body.webuiToken !== undefined ? { webuiToken: body.webuiToken } : {}),
         uin: body.uin ?? null,
         officialAppId: body.officialAppId || null,
         officialAppSecret: body.officialAppSecret || null,
@@ -665,11 +678,7 @@ export default async function (fastify: FastifyInstance) {
 
       return {
         success: true,
-        data: {
-          ...bot,
-          uin: bot.uin?.toString() || null,
-          password: bot.password ? '******' : null,
-        },
+        data: serializeQqBot(bot),
       }
     }
     catch (error: any) {

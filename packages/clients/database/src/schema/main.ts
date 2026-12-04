@@ -96,6 +96,8 @@ export const qqBot = pgTable('QqBot', {
     type: qqBotType('type').default('napcat'),
     wsUrl: text('wsUrl'),
     wsToken: text('wsToken'),
+    webuiUrl: text('webuiUrl'),
+    webuiToken: text('webuiToken'),
     officialAppId: text('officialAppId'),
     officialAppSecret: text('officialAppSecret'),
 });
@@ -150,6 +152,9 @@ export const message = pgTable('Message', {
 }, (t) => ({
     pkIndex: index('Message_qqChatType_qqRoomId_qqSenderId_seq_rand_pktnum_time_instanceId_idx').on(t.qqChatType, t.qqRoomId, t.qqSenderId, t.seq, t.rand, t.pktnum, t.time, t.instanceId),
     tgIndex: index('Message_tgChatId_tgMsgId_instanceId_idx').on(t.tgChatId, t.tgMsgId, t.instanceId),
+    seqIndex: index('Message_instanceId_seq_idx').on(t.instanceId, t.seq),
+    timeIndex: index('Message_instanceId_time_idx').on(t.instanceId, t.time),
+    chatTimeIndex: index('Message_instanceId_tgChatId_time_idx').on(t.instanceId, t.tgChatId, t.time),
 }));
 
 export const messageRelations = relations(message, ({ one }) => ({
