@@ -2127,6 +2127,18 @@ export class ForwardFeature {
       // 这里是**最后一道网**：转换器属于 `@napgram/message-kit` 的 dist，包没重编译时
       // 只有这里能兜住，也顺手兜住其它适配器。
       const emptyContentFallback = ensureNonEmptyContent(msg)
+      if (msg.metadata?.isGrayTip === true && (!Array.isArray(msg.content) || msg.content.length === 0)) {
+        logger.debug(
+          {
+            qqMsgId: String(msg.id ?? ''),
+            qqRoomId: String(msg.chat?.id ?? ''),
+          },
+          '[Forward][QQ->TG] skipping non-actionable gray-tip message',
+        )
+        await this.recordCatchupWatermark(msg, qqChatType)
+        this.markQQMessageForwarded(processedMsgKey)
+        return
+      }
       if (emptyContentFallback) {
         logger.warn(
           {

@@ -532,12 +532,10 @@ describe('napCatConverter', () => {
     })
 
     it('an empty array still yields one visible placeholder (never an empty bubble)', () => {
-      // 以前这里返回空数组，理由是「空数组 = 没话可说」。但真实链路上空数组只有一种成因：
-      // NapCat 把整个元素丢掉了（QQ 红包 = `ElementType.WALLET = 9`），见
-      // `fixtures/redpacket-wallet-dropped.json`。空 content 到发送侧 = 一条只剩昵称
-      // 卡片的空壳，所以现在必须给一条可见文案。
+      // 无 raw 元数据的空数组应给出中性可见占位，既不产空壳也不再把文件回执等灰条误标成 [红包]
       expect(convert([])).toHaveLength(1)
-      expect(String(convert([])[0].data.text)).toContain('[红包]')
+      expect(String(convert([])[0].data.text)).toContain('[消息]')
+      expect(String(convert([])[0].data.text)).not.toContain('[红包]')
       // 非数组的畸形输入（空白 CQ 串 / undefined）不在这里瞎猜，交给转发层兜底
       expect(convert('   ')).toHaveLength(0)
       expect(convert(undefined)).toHaveLength(0)
@@ -958,6 +956,42 @@ describe('NapCatConverter fixes (gray-tip, elements, forward, xml, media fileCod
     }))
     expect(byElements.content).toEqual([])
     expect(byElements.metadata?.isGrayTip).toBe(true)
+  })
+
+  it('converts file-receipt gray-tip messages to a readable notice and does not guess [红包] without raw wallet metadata', () => {
+    const converter = new NapCatConverter()
+
+    const bySubType = converter.fromNapCat(baseMsg({
+      message_type: 'private',
+      raw: {
+        msgType: 5,
+        elements: [{ elementType: 8, grayTipElement: { subElementType: 10 } }],
+      },
+    }))
+    expect(bySubType.content).toEqual([{ type: 'text', data: { text: '📥 对方已成功接收文件' } }])
+    expect(bySubType.metadata?.isGrayTip).toBeUndefined()
+    expect(bySubType.metadata?.isFileReceipt).toBe(true)
+
+    const withFileName = converter.fromNapCat(baseMsg({
+      message_type: 'private',
+      raw: {
+        msgType: 5,
+        elements: [{ elementType: 8, grayTipElement: { subElementType: 10, fileReceiptElement: { fileName: '矩阵论.pdf' } } }],
+      },
+    }))
+    expect(withFileName.content).toEqual([{ type: 'text', data: { text: '📥 对方已成功接收文件「矩阵论.pdf」' } }])
+
+    const byJsonWording = converter.fromNapCat(baseMsg({
+      message_type: 'private',
+      raw: {
+        msgType: 5,
+        elements: [{ elementType: 8, grayTipElement: { subElementType: 17, jsonGrayTipElement: { recentAbstract: '对方已成功接收文件' } } }],
+      },
+    }))
+    expect(byJsonWording.content).toEqual([{ type: 'text', data: { text: '📥 对方已成功接收文件' } }])
+
+    const noRaw = converter.fromNapCat(baseMsg({ message_type: 'private' }))
+    expect(noRaw.content).toEqual([{ type: 'text', data: { text: '[消息] 暂不支持展示此消息类型' } }])
   })
 
   it('maps explicit non-wallet elementType and keeps wallet fallback for elementType 9 / msgType 10', () => {

@@ -608,7 +608,11 @@ describe('forwardFeature', () => {
       const { feature, qqClient } = buildFeature()
       const send = (feature as any).telegramSender.sendToTelegram
 
-      qqClient.emit('message', createQqMessage({ id: '533998329', content: [] }))
+      qqClient.emit('message', createQqMessage({
+        id: '533998329',
+        content: [],
+        metadata: { raw: { msgType: 10, elements: [{ elementType: 9, walletElement: {} }] } },
+      }))
 
       await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
       const sent = send.mock.calls[0][1]
@@ -3433,5 +3437,44 @@ describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner
     expect(tgBot.removeReactionEventHandler).toHaveBeenCalledTimes(1)
     expect(userBot.removeReactionEventHandler).toHaveBeenCalledTimes(1)
     expect(inst.off).toHaveBeenCalledWith('userbot-online', expect.any(Function))
+  })
+
+  it('forwards file-receipt gray-tip messages as 📥 对方已成功接收文件 and skips non-actionable gray-tips without sending empty-body error to QQ', async () => {
+    const pair = createPair({ qqChatType: 'private', qqRoomId: 1020864007n })
+    findPairByQQWithChatType.mockResolvedValue(pair)
+    const { feature, qqClient, tgBot } = buildFeature()
+    tgBot.getChat.mockResolvedValue({ sendMessage: mock().mockResolvedValue({ id: 701 }) })
+
+    // 1. File-receipt gray tip -> forwarded to Telegram with readable notice
+    const fileReceiptMsg = createQqMessage({
+      id: '168897606',
+      chat: { id: '1020864007', type: 'private' },
+      content: [],
+      metadata: {
+        raw: {
+          msgType: 5,
+          elements: [{ elementType: 8, grayTipElement: { subElementType: 10 } }],
+        },
+      },
+    })
+    await (feature as any).processQQMessage(fileReceiptMsg)
+    expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+    expect(fileReceiptMsg.content).toEqual([{ type: 'text', data: { text: '📥 对方已成功接收文件' } }])
+
+    // 2. Non-actionable gray tip (e.g. revoke/system gray tip) -> skipped cleanly, never calls sendToTelegram or notifyEmptyBodyDropped
+    const nonActionableGrayTip = createQqMessage({
+      id: '168897607',
+      chat: { id: '1020864007', type: 'private' },
+      content: [],
+      metadata: {
+        raw: {
+          msgType: 5,
+          elements: [{ elementType: 8, grayTipElement: { subElementType: 1 } }],
+        },
+      },
+    })
+    await (feature as any).processQQMessage(nonActionableGrayTip)
+    expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+    expect(qqClient.sendMessage).not.toHaveBeenCalled()
   })
 })

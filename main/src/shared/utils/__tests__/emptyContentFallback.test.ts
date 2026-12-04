@@ -4,28 +4,62 @@ import {
   DROPPED_ELEMENT_TEXT,
   ensureNonEmptyContent,
   FACE_BUBBLE_FALLBACK_TEXT,
+  FILE_RECEIPT_FALLBACK_TEXT,
   GENERIC_EMPTY_CONTENT_TEXT,
   SHARE_LOCATION_FALLBACK_TEXT,
   UNSUPPORTED_ELEMENT_TEXT,
 } from '../emptyContentFallback.js'
 
 /**
- * 回归：QQ 红包在这条链路上**不能只剩空壳**。
- *
- * 真实报文（2026-11-29 真机，群 1018676581，`message_id` 533998329 / 418192458）：
- * NapCat 把 `ElementType.WALLET (9)` 整个丢掉，OneBot 层给的 `message` 是 `[]`、
- * `raw_message` 是 `""`；`get_msg` 与 `get_group_msg_history` 回的是同样的空结构。
- * 所以这里钉死的是「转换器/适配器漏了，转发层必须补一条可见文案」。
+ * 回归：QQ 红包在这条链路上**不能只剩空壳**，同时不能把无 raw 的灰条/未知空消息误标成红包。
  */
 describe('ensureNonEmptyContent', () => {
-  it('给显式空数组补一条红包占位（不返回 null）', () => {
-    const msg: any = { id: '533998329', chat: { id: '1018676581', type: 'group' }, content: [] }
+  it('给显式钱包元素空数组补一条红包占位（不返回 null）', () => {
+    const msg: any = {
+      id: '533998329',
+      chat: { id: '1018676581', type: 'group' },
+      content: [],
+      metadata: { raw: { msgType: 10, elements: [{ elementType: 9, walletElement: {} }] } },
+    }
 
     const applied = ensureNonEmptyContent(msg)
 
     expect(applied).toBe(DROPPED_ELEMENT_TEXT)
     expect(msg.content).toHaveLength(1)
     expect(msg.content[0]).toEqual({ type: 'text', data: { text: DROPPED_ELEMENT_TEXT } })
+  })
+
+  it('无 raw 元数据的空数组退化为中性不支持文案，绝不再误判成红包', () => {
+    const msg: any = { id: '168897606', chat: { id: '1020864007', type: 'private' }, content: [] }
+
+    const applied = ensureNonEmptyContent(msg)
+
+    expect(applied).toBe(UNSUPPORTED_ELEMENT_TEXT)
+    expect(msg.content).toEqual([{ type: 'text', data: { text: UNSUPPORTED_ELEMENT_TEXT } }])
+  })
+
+  it('文件接收回执灰条转为可读提示，不标记 isGrayTip 丢弃', () => {
+    const bySubType: any = {
+      id: '168897606',
+      content: [],
+      metadata: { raw: { msgType: 5, elements: [{ elementType: 8, grayTipElement: { subElementType: 10 } }] } },
+    }
+    expect(ensureNonEmptyContent(bySubType)).toBe(FILE_RECEIPT_FALLBACK_TEXT)
+    expect(bySubType.content).toEqual([{ type: 'text', data: { text: FILE_RECEIPT_FALLBACK_TEXT } }])
+    expect(bySubType.metadata.isFileReceipt).toBe(true)
+    expect(bySubType.metadata.isGrayTip).toBeUndefined()
+
+    const byJson: any = {
+      id: '168897607',
+      content: [],
+      metadata: {
+        raw: {
+          msgType: 5,
+          elements: [{ elementType: 8, grayTipElement: { subElementType: 17, jsonGrayTipElement: { jsonStr: '{"items":[{"txt":"对方已成功接收文件"}]}' } } }],
+        },
+      },
+    }
+    expect(ensureNonEmptyContent(byJson)).toBe(FILE_RECEIPT_FALLBACK_TEXT)
   })
 
   it('文案里带得出「红包」且说明金额不可见（不是一句 `[消息]`）', () => {
@@ -53,7 +87,11 @@ describe('ensureNonEmptyContent', () => {
   })
 
   it('只补一次（幂等）：第二次调用不再加段', () => {
-    const msg: any = { id: '3', content: [] }
+    const msg: any = {
+      id: '3',
+      content: [],
+      metadata: { raw: { msgType: 10, elements: [{ elementType: 9 }] } },
+    }
 
     expect(ensureNonEmptyContent(msg)).toBe(DROPPED_ELEMENT_TEXT)
     expect(ensureNonEmptyContent(msg)).toBeNull()

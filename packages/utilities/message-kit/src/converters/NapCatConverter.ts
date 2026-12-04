@@ -37,10 +37,13 @@ const CQ_TAG = /\[CQ:([\w.-]+)((?:,[^\]]*)?)\]/g
  * 光写 `[红包]` 会让用户以为桥接把金额吞了，实际是 QQ 端元素没被解析。
  */
 const DROPPED_ELEMENT_TEXT = '[红包] 恭喜发财（NapCat 未解析的钱包元素，金额不可见）'
+const FILE_RECEIPT_FALLBACK_TEXT = '📥 对方已成功接收文件'
 const CALL_RECORD_FALLBACK_TEXT = '[通话记录]'
 const FACE_BUBBLE_FALLBACK_TEXT = '[表情]'
 const SHARE_LOCATION_FALLBACK_TEXT = '[位置共享]'
 const UNSUPPORTED_ELEMENT_TEXT = '[消息] 暂不支持展示此消息类型'
+
+const FILE_RECEIPT_GRAY_TIP_RE = /(?:成功接收|已接收|接收了你发送的)[^"'\n]{0,20}文件|fileReceipt/iu
 
 function isGrayTipRaw(raw: any): boolean {
   if (!raw || typeof raw !== 'object')
@@ -49,6 +52,42 @@ function isGrayTipRaw(raw: any): boolean {
     return true
   const elements = Array.isArray(raw.elements) ? raw.elements : []
   return elements.length > 0 && elements.every((e: any) => e?.elementType === 8 || e?.grayTipElement != null)
+}
+
+function extractFileReceiptGrayTipText(raw: any): string | null {
+  if (!raw || typeof raw !== 'object')
+    return null
+  const elements = Array.isArray(raw.elements) ? raw.elements : []
+  for (const elem of elements) {
+    const gt = elem?.grayTipElement
+    if (!gt || typeof gt !== 'object')
+      continue
+    const fileReceipt = (gt as any).fileReceiptElement
+    if (gt.subElementType === 10 || fileReceipt != null) {
+      const fileName = typeof fileReceipt?.fileName === 'string' ? fileReceipt.fileName.trim() : ''
+      return fileName ? `📥 对方已成功接收文件「${fileName}」` : FILE_RECEIPT_FALLBACK_TEXT
+    }
+    const candidates: string[] = [
+      gt.jsonGrayTipElement?.recentAbstract,
+      gt.jsonGrayTipElement?.jsonStr,
+      gt.xmlElement?.content,
+      (gt as any).aioOpGrayTipElement?.wording,
+    ].filter((s): s is string => typeof s === 'string' && s.length > 0)
+    for (const text of candidates) {
+      if (FILE_RECEIPT_GRAY_TIP_RE.test(text)) {
+        return FILE_RECEIPT_FALLBACK_TEXT
+      }
+    }
+    try {
+      if (FILE_RECEIPT_GRAY_TIP_RE.test(JSON.stringify(gt))) {
+        return FILE_RECEIPT_FALLBACK_TEXT
+      }
+    }
+    catch {
+      // ignore non-serializable mock objects
+    }
+  }
+  return null
 }
 
 function resolveEmptySegmentFallbackText(raw: any): string {
@@ -66,9 +105,7 @@ function resolveEmptySegmentFallbackText(raw: any): string {
   }
   if (raw?.msgType === 10)
     return DROPPED_ELEMENT_TEXT
-  if (raw?.msgType !== undefined && raw?.msgType !== null)
-    return UNSUPPORTED_ELEMENT_TEXT
-  return DROPPED_ELEMENT_TEXT
+  return UNSUPPORTED_ELEMENT_TEXT
 }
 
 /** CQ 段类型 → 可读标签。**只用于渲染占位**，不会造出真实媒体段。 */
@@ -273,9 +310,19 @@ export class NapCatConverter extends BaseConverter {
       ? { ...napCatMsg, ...napCatMsg.raw }
       : napCatMsg
     const isGrayTip = isGrayTipRaw(rawSource)
+    const fileReceiptText = isGrayTip ? extractFileReceiptGrayTipText(rawSource) : null
+    let isNonActionableGrayTip = false
 
     if (content.length === 0 && Array.isArray(napCatMsg.message) && napCatMsg.message.length === 0) {
-      if (isGrayTip) {
+      if (fileReceiptText) {
+        this.logger.debug(
+          { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type, fileReceiptText },
+          'NapCat file-receipt gray-tip converted to readable notice',
+        )
+        content.push(this.textSegment(fileReceiptText))
+      }
+      else if (isGrayTip) {
+        isNonActionableGrayTip = true
         this.logger.debug(
           { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type },
           'NapCat gray-tip message arrived with empty segments; skipping fallback text',
@@ -283,10 +330,19 @@ export class NapCatConverter extends BaseConverter {
       }
       else {
         const fallbackText = resolveEmptySegmentFallbackText(rawSource)
-        this.logger.warn(
-          { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type, fallbackText },
-          'NapCat message arrived with an empty segment array (element dropped); using fallback text',
-        )
+        const hasRawMeta = rawSource?.msgType !== undefined || Array.isArray(rawSource?.elements)
+        if (hasRawMeta) {
+          this.logger.warn(
+            { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type, fallbackText },
+            'NapCat message arrived with an empty segment array (element dropped); using fallback text',
+          )
+        }
+        else {
+          this.logger.debug(
+            { messageId: napCatMsg.message_id, messageType: napCatMsg.message_type, fallbackText },
+            'NapCat message arrived with an empty segment array without raw metadata; using neutral fallback text',
+          )
+        }
         content.push(this.textSegment(fallbackText))
       }
     }
@@ -324,7 +380,8 @@ export class NapCatConverter extends BaseConverter {
         raw: napCatMsg,
         messageType: napCatMsg.message_type,
         subType: napCatMsg.sub_type,
-        ...(isGrayTip ? { isGrayTip: true } : {}),
+        ...(isNonActionableGrayTip ? { isGrayTip: true } : {}),
+        ...(fileReceiptText ? { isFileReceipt: true } : {}),
       },
     }
   }

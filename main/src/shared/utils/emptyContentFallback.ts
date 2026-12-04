@@ -23,10 +23,13 @@ import type { MessageContent } from '@napgram/message-kit'
  * 两边文案必须一致，改一处要改两处（converter 的常量注释里指回本文件）。
  */
 export const DROPPED_ELEMENT_TEXT = '[红包] 恭喜发财（NapCat 未解析的钱包元素，金额不可见）'
+export const FILE_RECEIPT_FALLBACK_TEXT = '📥 对方已成功接收文件'
 export const CALL_RECORD_FALLBACK_TEXT = '[通话记录]'
 export const FACE_BUBBLE_FALLBACK_TEXT = '[表情]'
 export const SHARE_LOCATION_FALLBACK_TEXT = '[位置共享]'
 export const UNSUPPORTED_ELEMENT_TEXT = '[消息] 暂不支持展示此消息类型'
+
+const FILE_RECEIPT_GRAY_TIP_RE = /(?:成功接收|已接收|接收了你发送的)[^"'\n]{0,20}文件|fileReceipt/iu
 
 /**
  * 连「元素被丢掉」都算不上（`content` 缺失 / 空数组但消息本身还在）时的通用文案。
@@ -51,6 +54,42 @@ function isGrayTipRaw(raw: any): boolean {
   return elements.length > 0 && elements.every((e: any) => e?.elementType === 8 || e?.grayTipElement != null)
 }
 
+export function extractFileReceiptGrayTipText(raw: any): string | null {
+  if (!raw || typeof raw !== 'object')
+    return null
+  const elements = Array.isArray(raw.elements) ? raw.elements : []
+  for (const elem of elements) {
+    const gt = elem?.grayTipElement
+    if (!gt || typeof gt !== 'object')
+      continue
+    const fileReceipt = (gt as any).fileReceiptElement
+    if (gt.subElementType === 10 || fileReceipt != null) {
+      const fileName = typeof fileReceipt?.fileName === 'string' ? fileReceipt.fileName.trim() : ''
+      return fileName ? `📥 对方已成功接收文件「${fileName}」` : FILE_RECEIPT_FALLBACK_TEXT
+    }
+    const candidates: string[] = [
+      gt.jsonGrayTipElement?.recentAbstract,
+      gt.jsonGrayTipElement?.jsonStr,
+      gt.xmlElement?.content,
+      (gt as any).aioOpGrayTipElement?.wording,
+    ].filter((s): s is string => typeof s === 'string' && s.length > 0)
+    for (const text of candidates) {
+      if (FILE_RECEIPT_GRAY_TIP_RE.test(text)) {
+        return FILE_RECEIPT_FALLBACK_TEXT
+      }
+    }
+    try {
+      if (FILE_RECEIPT_GRAY_TIP_RE.test(JSON.stringify(gt))) {
+        return FILE_RECEIPT_FALLBACK_TEXT
+      }
+    }
+    catch {
+      // ignore non-serializable mock objects
+    }
+  }
+  return null
+}
+
 function resolveEmptyContentFallbackText(raw: any): string {
   const elements = Array.isArray(raw?.elements) ? raw.elements : []
   if (elements.length > 0) {
@@ -66,10 +105,7 @@ function resolveEmptyContentFallbackText(raw: any): string {
   }
   if (raw?.msgType === 10)
     return DROPPED_ELEMENT_TEXT
-  if (raw?.msgType !== undefined && raw?.msgType !== null)
-    return UNSUPPORTED_ELEMENT_TEXT
-  // 未提供 msgType/elements 的显式空数组：保持向后兼容的钱包元素兜底
-  return DROPPED_ELEMENT_TEXT
+  return UNSUPPORTED_ELEMENT_TEXT
 }
 
 /**
@@ -89,6 +125,18 @@ export function ensureNonEmptyContent(msg: { content?: MessageContent[], metadat
   }
   const raw = unwrapRaw(msg)
   if (isGrayTipRaw(raw)) {
+    const fileReceiptText = extractFileReceiptGrayTipText(raw)
+    if (fileReceiptText) {
+      const segment = { type: 'text', data: { text: fileReceiptText } } as MessageContent
+      if (Array.isArray(msg.content)) {
+        msg.content.push(segment)
+      }
+      else {
+        msg.content = [segment]
+      }
+      msg.metadata = { ...msg.metadata, isFileReceipt: true }
+      return fileReceiptText
+    }
     msg.metadata = { ...msg.metadata, isGrayTip: true }
     return null
   }

@@ -18,5 +18,14 @@
   "message": [],
   "message_format": "array",
   "post_type": "message",
-  "group_id": 1018676581
+  "group_id": 1018676581,
+  "raw": {
+    "msgType": 10,
+    "elements": [
+      {
+        "elementType": 9,
+        "walletElement": {}
+      }
+    ]
+  }
 }

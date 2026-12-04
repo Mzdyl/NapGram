@@ -77,7 +77,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   })
 
   /** 一条 NapCat 消息 → 统一消息（走真实 converter，避免手搓 content 掩盖形状差异）。 */
-  const fromNapCat = (segments: any[]) => messageConverter.fromNapCat({
+  const fromNapCat = (segments: any[], extra: Record<string, any> = {}) => messageConverter.fromNapCat({
     message_id: 1,
     user_id: Number(SENDER_ID),
     group_id: 987654321,
@@ -86,6 +86,7 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
     time: 1700000000,
     message: segments,
     raw_message: '',
+    ...extra,
   } as any)
 
   const bubbles = () =>
@@ -268,11 +269,8 @@ describe('qqToTg / 卡片落地后任何出口都不许再有 🔴昵称:', () =
   })
 
   // ── 8. 剩下的「正文为空」：以前会退化成 `🔴昵称:`，再往后是零宽字符（被判空）───
-  it('空消息（`message: []`，NapCat 把元素整条丢掉 = QQ 红包）：卡片正文是 `[红包] …`，不是昵称', async () => {
-    // 这条输入现在**不再**产出空 content：转换层对「显式空段数组」补了 `[红包]` 兜底文案
-    // （见 message-kit 的 `DROPPED_ELEMENT_TEXT`），因为真实链路上空数组只来自
-    // `ElementType.WALLET` 被丢弃。这里要守的仍然是不变量：1 个气泡、昵称只在卡片上。
-    await send([])
+  it('空消息（`message: []` + 钱包 raw）：卡片正文是 `[红包] …`，不是昵称', async () => {
+    await sender.sendToTelegram(chat, fromNapCat([], { raw: { msgType: 10, elements: [{ elementType: 9 }] } }), groupPair, undefined, mode)
 
     expect(bubbles()).toBe(1)
     expect(cardBody()).toContain('[红包]')
