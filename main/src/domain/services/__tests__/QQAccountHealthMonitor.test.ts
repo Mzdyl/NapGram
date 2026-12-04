@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { env } from '@napgram/env-kit'
 import flags from '../../constants/flags.js'
 import {
   DEFAULT_ACCOUNT_HEALTH_INTERVAL_MS,
@@ -82,8 +83,18 @@ describe('normalizeAccountStatus', () => {
 })
 
 describe('qqAccountHealthMonitor', () => {
+  const originalAdminAlertTg = env.ADMIN_ALERT_TG
+  const originalAdminTg = env.ADMIN_TG
+
   beforeEach(() => {
     mock.restore()
+    env.ADMIN_ALERT_TG = undefined
+    env.ADMIN_TG = undefined
+  })
+
+  afterEach(() => {
+    env.ADMIN_ALERT_TG = originalAdminAlertTg
+    env.ADMIN_TG = originalAdminTg
   })
 
   it('默认 3 分钟巡检、连续 2 次离线、10 分钟去重窗口', () => {
@@ -124,6 +135,7 @@ describe('qqAccountHealthMonitor', () => {
     expect(text).toContain('小号')
     expect(text).toContain('实例 #7')
     expect(text).toContain('online=false, good=false')
+    expect(text).toContain('💡 可私聊当前 Bot 发送 /qqlogin 获取二维码扫码恢复')
   })
 
   it('同一次离线期间只提醒一次，即使超过去重窗口也不重复刷屏', async () => {
@@ -338,5 +350,68 @@ describe('qqAccountHealthMonitor', () => {
     const retried = await monitor.checkOnce()
     expect(retried.notified).toBe('offline')
     expect(tgBot.sendText).toHaveBeenCalledTimes(2)
+  })
+
+  it('WS 断连（isConnected() === false 或 isSetup === false）时跳过探测且不累加 offlineStreak', async () => {
+    const getStatus = mock().mockResolvedValue({ online: false })
+    const isConnected = mock(() => false)
+    const client = makeClient({ getStatus, isConnected })
+    const host = makeHost({ qqClient: client, isSetup: true })
+    const monitor = new QQAccountHealthMonitor(host)
+
+    // 1) isConnected() === false -> 跳过，不调用 getStatus，offlineStreak 保持 0
+    const snap1 = await monitor.checkOnce()
+    expect(snap1.checked).toBe(false)
+    expect(snap1.online).toBe(false)
+    expect(snap1.skipped).toBe('ws-disconnected')
+    expect(snap1.consecutiveOffline).toBe(0)
+    expect(getStatus).not.toHaveBeenCalled()
+    expect(host.tgBot!.sendText).not.toHaveBeenCalled()
+
+    // 2) WS 恢复连上，先记一次协议离线（streak=1）
+    isConnected.mockReturnValue(true)
+    const snap2 = await monitor.checkOnce()
+    expect(snap2.checked).toBe(true)
+    expect(snap2.online).toBe(false)
+    expect(snap2.consecutiveOffline).toBe(1)
+    expect(getStatus).toHaveBeenCalledTimes(1)
+
+    // 3) 此时 host.isSetup === false -> 再次跳过，不累加 offlineStreak（保持 1），不发重复提醒
+    ;(host as any).isSetup = false
+    const snap3 = await monitor.checkOnce()
+    expect(snap3.checked).toBe(false)
+    expect(snap3.online).toBe(false)
+    expect(snap3.skipped).toBe('ws-disconnected')
+    expect(snap3.consecutiveOffline).toBe(1)
+    expect(getStatus).toHaveBeenCalledTimes(1)
+    expect(host.tgBot!.sendText).not.toHaveBeenCalled()
+  })
+
+  it('host.owner 为 0 时依次回退 ADMIN_ALERT_TG / ADMIN_TG', async () => {
+    // 1) 优先回退 ADMIN_ALERT_TG
+    env.ADMIN_ALERT_TG = 888001
+    env.ADMIN_TG = 999002
+    const client1 = makeClient({ getStatus: mock().mockResolvedValue({ online: false }) })
+    const host1 = makeHost({ qqClient: client1, owner: 0 })
+    const monitor1 = new QQAccountHealthMonitor(host1)
+
+    await monitor1.checkOnce()
+    const snap1 = await monitor1.checkOnce()
+    expect(snap1.notified).toBe('offline')
+    expect(host1.tgBot!.sendText).toHaveBeenCalledTimes(1)
+    expect(host1.tgBot!.sendText.mock.calls[0][0]).toBe(888001)
+
+    // 2) 未配 ADMIN_ALERT_TG 时回退 ADMIN_TG
+    env.ADMIN_ALERT_TG = undefined
+    env.ADMIN_TG = 999002
+    const client2 = makeClient({ getStatus: mock().mockResolvedValue({ online: false }) })
+    const host2 = makeHost({ qqClient: client2, owner: 0 })
+    const monitor2 = new QQAccountHealthMonitor(host2)
+
+    await monitor2.checkOnce()
+    const snap2 = await monitor2.checkOnce()
+    expect(snap2.notified).toBe('offline')
+    expect(host2.tgBot!.sendText).toHaveBeenCalledTimes(1)
+    expect(host2.tgBot!.sendText.mock.calls[0][0]).toBe(999002)
   })
 })

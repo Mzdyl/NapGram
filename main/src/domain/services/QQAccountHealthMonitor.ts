@@ -1,5 +1,6 @@
 import type { AppLogger } from '@napgram/logger-kit'
 import type Telegram from '@napgram/telegram-client'
+import { env } from '@napgram/env-kit'
 import type { IQQClient } from '../../infrastructure/clients/qq'
 import { describeConnectError } from '../../features/runtime/connection-retry.js'
 import { withTimeout } from '../../shared/utils/promise.js'
@@ -54,6 +55,8 @@ export interface AccountHealthHost {
   readonly log: AppLogger
   /** 生命周期状态：只有 `running` 的实例需要巡检（连接失败由 ConnectionSupervisor 自己报）。 */
   readonly status?: string
+  /** QQ 连接是否已就绪；显式为 `false` 表示 WS 处于断连态（交由 `plugin-notifications` 处理）。 */
+  readonly isSetup?: boolean
   /** TG owner（私聊通知的收件人）。 */
   readonly owner?: number
   /** 实例功能位掩码（判断 `DISABLE_OFFLINE_NOTICE`）。 */
@@ -89,7 +92,7 @@ export interface AccountHealthSnapshot {
   /** 探测到的可读原因（`online=false, good=false` / 异常文本）。 */
   reason?: string
   /** 未探测的原因。 */
-  skipped?: 'disposed' | 'no-client' | 'not-running' | 'probe-in-flight'
+  skipped?: 'disposed' | 'no-client' | 'not-running' | 'probe-in-flight' | 'ws-disconnected'
 }
 
 /** `get_status` 归一化结果（与 `NapCatAccountStatus` 结构兼容）。 */
@@ -222,6 +225,19 @@ export class QQAccountHealthMonitor {
       this.offlineStreak = 0
       return this.finish({ checked: false, online: true, consecutiveOffline: 0, notified: null, skipped: 'not-running' })
     }
+    const clientIsConnected = (client as { isConnected?: () => boolean }).isConnected
+    if (
+      (typeof clientIsConnected === 'function' && clientIsConnected.call(client) === false)
+      || (this.host as { isSetup?: boolean }).isSetup === false
+    ) {
+      return this.finish({
+        checked: false,
+        online: false,
+        consecutiveOffline: this.offlineStreak,
+        notified: null,
+        skipped: 'ws-disconnected',
+      })
+    }
 
     this.probing = true
     try {
@@ -317,7 +333,11 @@ export class QQAccountHealthMonitor {
       return false
     }
 
-    const ownerId = Number(this.host.owner ?? 0)
+    const rawOwner = Number(this.host.owner ?? 0)
+    const fallbackAdmin = Number(env?.ADMIN_ALERT_TG || env?.ADMIN_TG || 0)
+    const ownerId = Number.isFinite(rawOwner) && rawOwner > 0
+      ? rawOwner
+      : (Number.isFinite(fallbackAdmin) && fallbackAdmin !== 0 ? fallbackAdmin : 0)
     const tgBot = this.host.tgBot
     if (!ownerId || typeof tgBot?.sendText !== 'function') {
       this.host.log.warn('QQ 账号提醒跳过：实例没有配置 owner，或 TG Bot 不可用')
@@ -383,6 +403,7 @@ export class QQAccountHealthMonitor {
       `⚠️【QQ 账号离线】${instance} · ${account} 连续 ${this.offlineThreshold} 次健康巡检未通过（约 ${minutes} 分钟）。`,
       `NapCat 进程与 WebSocket 可能都还正常，但协议端已经掉线——QQ 可能被踢下线 / 冻结 / 需要验证。${reason ? `\n原因：${reason}` : ''}`,
       `请到手机 QQ 检查并按提示重新登录；恢复后会自动补一条「已恢复」。`,
+      `💡 可私聊当前 Bot 发送 /qqlogin 获取二维码扫码恢复`,
     ].join('\n')
   }
 
