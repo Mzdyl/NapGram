@@ -25,6 +25,9 @@ export interface CommandHandlerTargets {
    * 这里只给出「调用时去解析」的入口，构造期的先后顺序因此不影响命令注册。
    */
   mode: CommandHandler
+  qqlogin: CommandHandler
+  files: CommandHandler
+  search: CommandHandler
 }
 
 /**
@@ -57,5 +60,11 @@ export function createCommandHandler(binding: CommandBinding, targets: CommandHa
       return (msg, args) => targets.forwardControl(msg, args, binding.action)
     case 'mode':
       return (msg, args) => targets.mode(msg, args)
+    case 'qqlogin':
+      return (msg, args) => targets.qqlogin(msg, args)
+    case 'files':
+      return (msg, args) => targets.files(msg, args)
+    case 'search':
+      return (msg, args) => targets.search(msg, args)
   }
 }

@@ -18,10 +18,13 @@ import { AddFriendPickerHandler, AddGroupPickerHandler } from './handlers/AddGro
 import type { AddGroupCallbackContext } from './handlers/AddGroupPickerHandler.js'
 import { BindCommandHandler } from './handlers/BindCommandHandler.js'
 import { CommandContext } from './handlers/CommandContext.js'
+import { FilesCommandHandler, QFILE_CALLBACK_PREFIX } from './handlers/FilesCommandHandler.js'
 import { ForwardControlCommandHandler } from './handlers/ForwardControlCommandHandler.js'
 import { HelpCommandHandler } from './handlers/HelpCommandHandler.js'
 import { InfoCommandHandler } from './handlers/InfoCommandHandler.js'
+import { QQLOGIN_CALLBACK_PREFIX, QqLoginCommandHandler } from './handlers/QqLoginCommandHandler.js'
 import { RecallCommandHandler } from './handlers/RecallCommandHandler.js'
+import { SearchCommandHandler } from './handlers/SearchCommandHandler.js'
 import { StatusCommandHandler } from './handlers/StatusCommandHandler.js'
 import { UnbindCommandHandler } from './handlers/UnbindCommandHandler.js'
 import { createCommandHandler } from './registry/CommandHandlerBinder.js'
@@ -117,6 +120,9 @@ export class CommandsFeature {
   private readonly recallHandler: RecallCommandHandler
   private readonly forwardControlHandler: ForwardControlCommandHandler
   private readonly infoHandler: InfoCommandHandler
+  private readonly qqLoginHandler: QqLoginCommandHandler
+  private readonly filesHandler: FilesCommandHandler
+  private readonly searchHandler: SearchCommandHandler
   private personalPairProvisioner?: PersonalPairProvisioner
   private addGroupPicker?: AddGroupPickerHandler
   private addFriendPicker?: AddFriendPickerHandler
@@ -150,6 +156,9 @@ export class CommandsFeature {
     this.recallHandler = new RecallCommandHandler(this.commandContext)
     this.forwardControlHandler = new ForwardControlCommandHandler(this.commandContext)
     this.infoHandler = new InfoCommandHandler(this.commandContext)
+    this.qqLoginHandler = new QqLoginCommandHandler(this.commandContext)
+    this.filesHandler = new FilesCommandHandler(this.commandContext)
+    this.searchHandler = new SearchCommandHandler(this.commandContext)
 
     // 异步注册命令（包括从插件加载）
     this.registerDefaultCommands().catch((err) => {
@@ -547,11 +556,47 @@ export class CommandsFeature {
     }
   }
 
-  /** TG 按钮点击入口：只处理 /addgroup、/addfriend 选择器的回调数据，其余数据不插手 */
+  /** TG 按钮点击入口：处理 /addgroup、/addfriend、/qqlogin、/files 的回调数据，其余数据不插手 */
   private async handleTgCallbackQuery(ctx: any): Promise<void> {
     const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
     if (!dataStr)
       return
+
+    if (dataStr.startsWith(`${QQLOGIN_CALLBACK_PREFIX}:`)) {
+      if (!this.qqLoginHandler)
+        return
+      try {
+        await this.qqLoginHandler.handleCallback(this.toAddGroupCallbackContext(ctx))
+      }
+      catch (error) {
+        logger.warn(error, '[Commands] qqlogin callback query failed')
+        try {
+          await ctx?.answer?.({ text: '❌ 处理失败，请查看日志', alert: true })
+        }
+        catch (answerError) {
+          logger.debug(answerError, 'answerCallbackQuery failed')
+        }
+      }
+      return
+    }
+
+    if (dataStr.startsWith(`${QFILE_CALLBACK_PREFIX}:`)) {
+      if (!this.filesHandler)
+        return
+      try {
+        await this.filesHandler.handleCallback(this.toAddGroupCallbackContext(ctx))
+      }
+      catch (error) {
+        logger.warn(error, '[Commands] qfile callback query failed')
+        try {
+          await ctx?.answer?.({ text: '❌ 处理失败，请查看日志', alert: true })
+        }
+        catch (answerError) {
+          logger.debug(answerError, 'answerCallbackQuery failed')
+        }
+      }
+      return
+    }
 
     const parsed = parseAddTargetCallbackData(dataStr)
     if (parsed) {
@@ -670,6 +715,9 @@ export class CommandsFeature {
       addQQTarget: (msg, args, chatType) => this.handleAddQQTargetCommand(msg, args, chatType),
       forwardControl: (msg, args, action) => this.forwardControlHandler.execute(msg, args, action),
       mode: (msg, args) => this.handleForwardModeCommand(msg, args),
+      qqlogin: (msg, args) => this.qqLoginHandler.execute(msg, args),
+      files: (msg, args) => this.filesHandler.execute(msg, args),
+      search: (msg, args) => this.searchHandler.execute(msg, args),
     }
   }
 

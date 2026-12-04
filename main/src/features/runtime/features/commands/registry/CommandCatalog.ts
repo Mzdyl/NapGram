@@ -43,6 +43,9 @@ export type CommandBinding =
    * 命令定义进表，行为留在原处，handler 由 CommandsFeature **调用时**解析。
    */
   | { readonly kind: 'mode' }
+  | { readonly kind: 'qqlogin' }
+  | { readonly kind: 'files' }
+  | { readonly kind: 'search' }
 
 /** 内置命令定义 */
 export interface BuiltinCommandDefinition {
@@ -240,6 +243,31 @@ export const BUILTIN_COMMAND_DEFINITIONS: readonly BuiltinCommandDefinition[] = 
     permission: { level: 1 },
     adminOnly: true,
     binding: { kind: 'mode' },
+  },
+  {
+    name: 'qqlogin',
+    aliases: ['扫码登录'],
+    description: '查看 QQ 登录状态或获取扫码登录二维码',
+    usage: '/qqlogin [WebUI_Token|refresh|force]',
+    permission: { level: 1 },
+    adminOnly: true,
+    binding: { kind: 'qqlogin' },
+  },
+  {
+    name: 'files',
+    aliases: ['群文件'],
+    description: '浏览并下载当前绑定 QQ 群的群文件',
+    usage: '/files',
+    permission: { level: 3 },
+    binding: { kind: 'files' },
+  },
+  {
+    name: 'search',
+    aliases: ['搜索'],
+    description: '搜索已转发的历史消息',
+    usage: '/search <关键词> [页码]',
+    permission: { level: 3 },
+    binding: { kind: 'search' },
   },
 ]
 
