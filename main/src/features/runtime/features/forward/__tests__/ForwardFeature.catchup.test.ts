@@ -208,12 +208,23 @@ mock.module('../senders/TelegramSender.js', () => ({
   },
   withFloodWaitRetry: (chat: any) => chat,
   extractSentTelegramMessages: (sent: any) => (sent ? (Array.isArray(sent) ? sent : [sent]) : []),
+  resolveSelfQqUin: (instance: any) => {
+    for (const raw of [instance?.qqClient?.uin, instance?.qqUin, instance?.qq?.uin]) {
+      if (raw === undefined || raw === null)
+        continue
+      const uin = String(raw).trim()
+      if (uin && uin !== '0')
+        return uin
+    }
+    return ''
+  },
 }))
 
 mock.module('../services/MessageMapper.js', () => ({
   ForwardMapper: class {
     saveMessage = mock().mockResolvedValue(undefined)
     findQqSource = mock().mockResolvedValue(undefined)
+    findTgTargetByQqSeq = mock().mockResolvedValue(undefined)
 
     constructor() {
       state.mappers.push(this)

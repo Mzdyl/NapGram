@@ -234,12 +234,23 @@ mock.module('../senders/TelegramSender.js', () => ({
   // 否则模块链接阶段就会报 "Export named 'withFloodWaitRetry' not found"。
   withFloodWaitRetry: (chat: any, retry: any) => telegramSenderMocks.wrapChat(chat, retry),
   extractSentTelegramMessages: (sent: any) => (sent ? (Array.isArray(sent) ? sent : [sent]) : []),
+  resolveSelfQqUin: (instance: any) => {
+    for (const raw of [instance?.qqClient?.uin, instance?.qqUin, instance?.qq?.uin]) {
+      if (raw === undefined || raw === null)
+        continue
+      const uin = String(raw).trim()
+      if (uin && uin !== '0')
+        return uin
+    }
+    return ''
+  },
 }))
 
 mock.module('../services/MessageMapper.js', () => ({
   ForwardMapper: class {
     saveMessage = mock().mockResolvedValue(undefined)
     findQqSource = mock().mockResolvedValue(undefined)
+    findTgTargetByQqSeq = mock().mockResolvedValue(undefined)
 
     constructor() {
       mapperMocks.instances.push(this)
@@ -1236,7 +1247,7 @@ describe('forwardFeature', () => {
       await handler(createTgMessage({ id: 55 }))
 
       expect(sendReaction).toHaveBeenCalledWith(
-        expect.objectContaining({ chatId: -100400, messageId: 55, emoji: '❌' }),
+        expect.objectContaining({ chatId: -100400, message: 55, emoji: '❌' }),
       )
     })
 
@@ -3259,5 +3270,168 @@ describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner
       chatId: -1001234567890,
       userId: 'NapBot',
     }))
+  })
+
+  it('skips slash commands in unbound TG chats silently without warning or no-pair notice', async () => {
+    findPairByTGWithChatType.mockResolvedValue(undefined)
+    const { tgBot } = buildFeature()
+    const handler = tgBot.addNewMessageEventHandler.mock.calls[0][0]
+    loggerMocks.warn.mockClear()
+    loggerMocks.debug.mockClear()
+
+    await handler(createTgMessage({ id: 301, text: '/search hello' }))
+
+    expect(loggerMocks.warn).not.toHaveBeenCalled()
+    expect(tgBot.getChat).not.toHaveBeenCalled()
+    expect(loggerMocks.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId: '-100400', text: '/search hello' }),
+      '[Forward][TG->QQ] skipping slash command in unbound chat',
+    )
+  })
+
+  it('alerts owner on unbound QQ group @me in personal mode, logs drop at debug, and forwards buffered message on bind', async () => {
+    findPairByQQWithChatType.mockResolvedValue(undefined)
+    const inst = createInstance({ workMode: 'personal', owner: '777777' })
+    const { feature, qqClient, tgBot } = buildFeature(inst)
+    inst.qqClient = qqClient
+    const provisioner = personalPairProvisionerMocks.instances[0]
+    provisioner.ensurePairForQQMessage.mockResolvedValue(undefined)
+    provisioner.ensurePairForQQTarget.mockResolvedValue({
+      id: 42,
+      instanceId: 1,
+      qqRoomId: BigInt(90123),
+      tgChatId: BigInt(-100999),
+      qqChatType: 'group',
+    })
+    qqClient.getGroupInfo.mockResolvedValue({ name: 'AlertGroup' })
+    loggerMocks.warn.mockClear()
+    loggerMocks.debug.mockClear()
+
+    const alertMsg = createQqMessage({
+      id: 'unbound-at-me-1',
+      chat: { id: '90123', type: 'group', name: 'AlertGroup' },
+      content: [
+        { type: 'at', data: { userId: String(qqClient.uin), userName: 'BotSelf' } },
+        { type: 'text', data: { text: ' 紧急看下' } },
+      ],
+    })
+    qqClient.emit('message', alertMsg)
+
+    await waitFor(() => {
+      expect(tgBot.sendText).toHaveBeenCalledTimes(1)
+    })
+
+    // Unbound group drop in personal mode is debug, not warn
+    expect(loggerMocks.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ qqRoomId: '90123' }),
+      expect.stringContaining('no TG pair'),
+    )
+    expect(loggerMocks.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ qqRoomId: '90123', qqChatType: 'group' }),
+      expect.stringContaining('no TG pair'),
+    )
+
+    // Extract bind button callback data from inline keyboard
+    const sendCall = tgBot.sendText.mock.calls[0]
+    expect(sendCall[1]).toContain('🔔 未绑定 QQ 群提醒（有人 @了你）')
+    const buttons = sendCall[2].replyMarkup.buttons.flat()
+    const bindBtn = buttons.find((b: any) => b.text.includes('一键建群并绑定'))
+    expect(bindBtn).toBeDefined()
+    const dataStr = Buffer.from(bindBtn.data).toString('utf8')
+
+    // Click bind -> creates pair AND forwards buffered triggering message
+    const cbHandler = tgBot._callbackHandlers[0]
+    const answer = mock().mockResolvedValue(undefined)
+    await cbHandler({
+      dataStr,
+      chat: { id: 777777 },
+      messageId: 4321,
+      user: { id: 777777 },
+      answer,
+    })
+
+    expect(provisioner.ensurePairForQQTarget).toHaveBeenCalledWith('90123', 'group', 'AlertGroup')
+    expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
+    expect((feature as any).telegramSender.sendToTelegram.mock.calls[0][1].id).toBe('unbound-at-me-1')
+  })
+
+  it('allows non-personal unbound group alert with ignore button only and persists mute on ignore click', async () => {
+    findPairByQQWithChatType.mockResolvedValue(undefined)
+    const inst = createInstance({ workMode: 'group', owner: '777777' })
+    const { feature, qqClient, tgBot } = buildFeature(inst)
+    inst.qqClient = qqClient
+    qqClient.getGroupInfo.mockResolvedValue({ name: 'PublicGroup' })
+    const ignoreSpy = spyOn((feature as any).unboundGroupAlerts, 'ignoreGroup').mockResolvedValue(undefined)
+
+    qqClient.emit('message', createQqMessage({
+      id: 'unbound-at-all-1',
+      chat: { id: '90456', type: 'group', name: 'PublicGroup' },
+      content: [{ type: 'text', data: { text: '@全体成员 放假通知' } }],
+    }))
+
+    await waitFor(() => {
+      expect(tgBot.sendText).toHaveBeenCalledTimes(1)
+    })
+
+    const sendCall = tgBot.sendText.mock.calls[0]
+    expect(sendCall[1]).toContain('🔔 未绑定 QQ 群提醒（@全体成员）')
+    const buttons = sendCall[2].replyMarkup.buttons.flat()
+    expect(buttons.length).toBe(1)
+    expect(buttons[0].text).toContain('忽略此群')
+
+    const dataStr = Buffer.from(buttons[0].data).toString('utf8')
+    const cbHandler = tgBot._callbackHandlers[0]
+    const answer = mock().mockResolvedValue(undefined)
+    await cbHandler({
+      dataStr,
+      chat: { id: 777777 },
+      messageId: 4321,
+      user: { id: 777777 },
+      answer,
+    })
+
+    expect(ignoreSpy).toHaveBeenCalledWith('90456')
+    expect(answer).toHaveBeenCalledWith({ text: '已忽略此群' })
+    expect(tgBot.client.editMessage).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringContaining('🙈 已忽略此群（后续不再提醒）'),
+    }))
+  })
+
+  it('wires reactionSync start, userbot-online rebind, and destroy cleanup', () => {
+    const instanceListeners = new Map<string, Set<Function>>()
+    const inst = createInstance({
+      on: mock((event: string, fn: Function) => {
+        if (!instanceListeners.has(event))
+          instanceListeners.set(event, new Set())
+        instanceListeners.get(event)!.add(fn)
+      }),
+      off: mock((event: string, fn: Function) => {
+        instanceListeners.get(event)?.delete(fn)
+      }),
+    })
+    const tgBot = {
+      ...createTgBot(),
+      addReactionEventHandler: mock(),
+      removeReactionEventHandler: mock(),
+    }
+    const { feature } = buildFeature(inst, tgBot)
+    expect(tgBot.addReactionEventHandler).toHaveBeenCalledTimes(1)
+
+    const userBot = {
+      addNewMessageEventHandler: mock(),
+      removeNewMessageEventHandler: mock(),
+      addReactionEventHandler: mock(),
+      removeReactionEventHandler: mock(),
+    }
+    inst.tgUserBot = userBot
+    for (const listener of instanceListeners.get('userbot-online') ?? []) {
+      listener()
+    }
+    expect(userBot.addReactionEventHandler).toHaveBeenCalledTimes(1)
+
+    feature.destroy()
+    expect(tgBot.removeReactionEventHandler).toHaveBeenCalledTimes(1)
+    expect(userBot.removeReactionEventHandler).toHaveBeenCalledTimes(1)
+    expect(inst.off).toHaveBeenCalledWith('userbot-online', expect.any(Function))
   })
 })

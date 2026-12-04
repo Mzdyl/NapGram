@@ -558,4 +558,42 @@ export class ForwardMapper {
     `)
     return rows.length > 0
   }
+
+  async findTgTargetByQqSeq(
+    instanceId: number,
+    qqRoomId: string | number | bigint,
+    seq: number,
+    qqChatType: QqChatType = 'group',
+  ): Promise<{ tgChatId: bigint, tgMsgId: bigint } | undefined> {
+    if (this.shouldSkipPersistence() || !Number.isFinite(seq))
+      return undefined
+
+    let roomIdBigInt: bigint
+    try {
+      roomIdBigInt = BigInt(qqRoomId)
+    }
+    catch {
+      return undefined
+    }
+
+    const row = (await this.executeRows<{ tgChatId?: string | number | bigint, tgMsgId?: string | number | bigint }>(sql`
+      SELECT "tgChatId", "tgMsgId"
+      FROM "Message"
+      WHERE "instanceId" = ${instanceId}
+        AND "qqChatType" = ${qqChatType}
+        AND "qqRoomId" = ${roomIdBigInt}
+        AND "seq" = ${Math.trunc(seq)}
+        AND "ignoreDelete" = false
+      ORDER BY "id" DESC
+      LIMIT 1
+    `))[0]
+
+    if (!row || row.tgChatId === undefined || row.tgChatId === null || row.tgMsgId === undefined || row.tgMsgId === null)
+      return undefined
+
+    return {
+      tgChatId: BigInt(row.tgChatId),
+      tgMsgId: BigInt(row.tgMsgId),
+    }
+  }
 }

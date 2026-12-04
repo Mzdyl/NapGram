@@ -45,8 +45,10 @@ import {
 import { PersonalPairProvisioner } from './services/PersonalPairProvisioner.js'
 import { PersonalSyncService } from './services/PersonalSyncService.js'
 import { isPairInactive, PairLifecycleService } from './services/PairLifecycleService.js'
+import { ReactionSyncService } from './services/ReactionSyncService.js'
 import { getTgFolderService } from './services/TgFolderService.js'
 import { ReplyResolver } from './services/ReplyResolver.js'
+import { UnboundGroupAlertService } from './services/UnboundGroupAlertService.js'
 import { resolveQQFlashPlaceholder } from './utils/flashPlaceholder.js'
 import { MessageUtils } from './utils/MessageUtils.js'
 import { renderTgToQqContent } from './utils/render.js'
@@ -155,6 +157,8 @@ export class ForwardFeature {
   private groupMemberNotice?: GroupMemberNoticeService
   private groupMetaSync?: GroupMetaSyncService
   private pairLifecycle?: PairLifecycleService
+  private readonly unboundGroupAlerts: UnboundGroupAlertService
+  private readonly reactionSync: ReactionSyncService
   /**
    * 「已经**成功**转发出去」的 QQ 消息键（30s 窗口）。
    *
@@ -241,6 +245,7 @@ export class ForwardFeature {
       return
     }
     this.ensureUserBotOtherBotListener()
+    this.reactionSync?.rebindUserBot()
     const release = inFlightTracker.enter()
     try {
       await this.processTelegramMessage(tgMsg, false)
@@ -517,6 +522,13 @@ export class ForwardFeature {
       }
     }
     if (!pair) {
+      if (rawText.trim().startsWith('/')) {
+        logger.debug(
+          { chatId: String(tgMsg.chat.id), text: rawText.slice(0, 60) },
+          '[Forward][TG->QQ] skipping slash command in unbound chat',
+        )
+        return
+      }
       // 以前这里是 debug：默认 LOG_LEVEL=info 时，TG 用户以为发了、其实在
       // 「找不到配对」这一行就没了，服务端一个字都没有。改成 warn，并带上
       // 定位所需的全部字段 + 进程内累计次数。
@@ -716,7 +728,7 @@ export class ForwardFeature {
       const client: any = (this.tgBot as any)?.client
       if (client && typeof client.sendReaction === 'function' && replyTo) {
         try {
-          await client.sendReaction({ chatId, messageId: replyTo, emoji: NO_PAIR_REACTION_EMOJI })
+          await client.sendReaction({ chatId, message: replyTo, emoji: NO_PAIR_REACTION_EMOJI })
           delivered = true
         }
         catch (error) {
@@ -836,6 +848,14 @@ export class ForwardFeature {
     this.personalPairProvisioner = new PersonalPairProvisioner(instance, this.forwardMap, this.qqClient)
     this.personalSyncService = new PersonalSyncService(instance, this.forwardMap, this.qqClient)
     this.personalSyncService.start()
+    this.unboundGroupAlerts = new UnboundGroupAlertService(instance, this.qqClient)
+    this.reactionSync = new ReactionSyncService({
+      instance,
+      forwardMap: this.forwardMap,
+      qqClient: this.qqClient,
+      tgBot: this.tgBot,
+      messageMapper: this.mapper,
+    })
     this.pairLifecycle = PairLifecycleService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
     // 群成员入群/退群播报 + 群名/群头像变更同步：事件驱动，自己订阅、自己退订
     this.groupMemberNotice = GroupMemberNoticeService.attach(instance, this.forwardMap, this.qqClient, this.tgBot)
@@ -981,6 +1001,11 @@ export class ForwardFeature {
     return current
   }
 
+  private readonly handleUserBotOnline = () => {
+    this.ensureUserBotOtherBotListener()
+    this.reactionSync?.rebindUserBot()
+  }
+
   private setupListeners() {
     this.qqClient.on('message', this.handleQQMessage)
     this.qqClient.on('poke', this.handlePokeEvent)
@@ -997,6 +1022,8 @@ export class ForwardFeature {
     this.tgBot.addEditedMessageEventHandler?.(this.handleTgEditedMessage)
     this.ensureUserBotOtherBotListener()
     this.setupOwnerActionCallbackListener()
+    this.reactionSync.start()
+    ;(this.instance as any)?.on?.('userbot-online', this.handleUserBotOnline)
     logger.debug('[ForwardFeature] listeners attached')
   }
 
@@ -1148,13 +1175,30 @@ export class ForwardFeature {
         }
       }
 
+      if (subject.kind === 'group') {
+        const buffered = this.unboundGroupAlerts.consumeBufferedMessage(subject.qqGroupId)
+        if (buffered) {
+          try {
+            await this.sendToTelegram(buffered, pair as ForwardPairRecord)
+          }
+          catch (error) {
+            logger.debug({ error, qqGroupId: subject.qqGroupId }, '[Forward] failed to forward buffered unbound group message after bind')
+          }
+        }
+      }
+
       const inviteLink = provisioner.consumeInviteLink?.(chatType, qqId)
       const extra = inviteLink ? `${pair.tgChatId}\n邀请链接: ${inviteLink}` : `${pair.tgChatId}`
       return { ok: true, line: ownerActionResultLine('bind', extra), toast: '已创建关联群' }
     }
 
-    if (action === 'ignore')
+    if (action === 'ignore') {
+      if (subject.kind === 'group') {
+        await this.unboundGroupAlerts.ignoreGroup(subject.qqGroupId)
+        return { ok: true, line: '🙈 已忽略此群（后续不再提醒）', toast: '已忽略此群' }
+      }
       return { ok: true, line: ownerActionResultLine('ignore'), toast: '已忽略' }
+    }
 
     const approve = action === 'approve'
     if (subject.kind === 'friendRequest') {
@@ -1257,8 +1301,11 @@ export class ForwardFeature {
     text: string
     actions: OwnerActionButtonSpec[]
     logLabel: string
+    allowNonPersonal?: boolean
   }): Promise<void> {
-    if (!hasConfiguredWorkMode(this.instance) || !this.isPersonalMode())
+    if (!hasConfiguredWorkMode(this.instance))
+      return
+    if (!params.allowNonPersonal && !this.isPersonalMode())
       return
 
     const ownerId = this.instance.owner
@@ -1271,6 +1318,60 @@ export class ForwardFeature {
       { subject: params.subject.kind, messageId, nonce: session.nonce },
       `Notified owner: ${params.logLabel}`,
     )
+  }
+
+  private async handleUnboundGroupAlert(msg: UnifiedMessage): Promise<void> {
+    try {
+      const alert = await this.unboundGroupAlerts.evaluate(msg)
+      if (!alert)
+        return
+
+      const actions: OwnerActionButtonSpec[] = this.isPersonalMode()
+        ? [
+            { action: 'bind', text: '➕ 一键建群并绑定' },
+            { action: 'ignore', text: '🙈 忽略此群' },
+          ]
+        : [
+            { action: 'ignore', text: '🙈 忽略此群' },
+          ]
+
+      await this.notifyOwnerWithActions({
+        subject: { kind: 'group', qqGroupId: alert.qqGroupId, name: alert.groupName },
+        text: alert.text,
+        actions,
+        logLabel: 'unbound-group-alert',
+        allowNonPersonal: true,
+      })
+    }
+    catch (error) {
+      logger.debug({ error, qqRoomId: String(msg.chat?.id ?? '') }, '[Forward] unbound group alert failed')
+    }
+  }
+
+  private async sendToTelegram(msg: UnifiedMessage, pair: ForwardPairRecord): Promise<any> {
+    await MessageUtils.populateAtDisplayNames(msg, this.qqClient)
+    const tgChatId = Number(pair.tgChatId)
+    const chat = await this.getCachedTgChat(tgChatId)
+    const retryingChat = this.wrapTelegramChatWithFloodRetry(chat)
+    const sentMsg = await this.enqueueTelegramSend(() =>
+      this.telegramSender.sendToTelegram(
+        retryingChat,
+        msg,
+        pair,
+        undefined,
+        this.getNicknameMode(pair),
+      ),
+    )
+    if (sentMsg) {
+      const instanceId = pair.instanceId ?? this.instance.id
+      const qqRoomId = pair.qqRoomId !== undefined && pair.qqRoomId !== null
+        ? BigInt(pair.qqRoomId)
+        : BigInt(String(msg.chat.id))
+      for (const sentItem of extractSentTelegramMessages(sentMsg)) {
+        await this.mapper.saveMessage(msg, sentItem, instanceId, qqRoomId, BigInt(tgChatId))
+      }
+    }
+    return sentMsg
   }
 
   /**
@@ -1917,6 +2018,9 @@ export class ForwardFeature {
         }
       }
       if (!pair) {
+        if (qqChatType === 'group' && hasConfiguredWorkMode(this.instance)) {
+          await this.handleUnboundGroupAlert(msg)
+        }
         // 这里以前是 warn（为了「发出去的消息凭空消失」有据可查）。但**未绑定配对**是
         // 稳态，不是故障：13 小时 71 条里 63 条来自同一个没绑定的群，warn 位被它占满。
         // 现在按群限流：每小时第一条 warn（带累计数），其余降到 debug —— 既不丢线索，
@@ -1934,7 +2038,10 @@ export class ForwardFeature {
           droppedTotal: this.qqNoPairDrops,
         }
         const text = `[Forward][QQ->TG] no TG pair for QQ chat ${msg.chat.id} (${qqChatType}), message dropped`
-        if (now - lastWarnedAt >= NO_PAIR_WARN_INTERVAL_MS) {
+        if (this.isPersonalMode() && qqChatType === 'group') {
+          logger.debug(payload, text)
+        }
+        else if (now - lastWarnedAt >= NO_PAIR_WARN_INTERVAL_MS) {
           this.qqNoPairWarnedAt.set(qqRoomId, now)
           logger.warn(payload, text)
         }
@@ -2815,6 +2922,8 @@ export class ForwardFeature {
   }
 
   destroy() {
+    ;(this.instance as any)?.off?.('userbot-online', this.handleUserBotOnline)
+    this.reactionSync?.destroy()
     this.personalSyncService?.stop()
     this.groupMemberNotice?.stop()
     this.groupMetaSync?.stop()

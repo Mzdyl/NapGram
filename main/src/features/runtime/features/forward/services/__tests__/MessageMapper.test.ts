@@ -276,4 +276,30 @@ describe('forwardMapper', () => {
     ;(db.execute as any).mockResolvedValueOnce(queryResult([]))
     expect(await mapper.existsQqMessage(7, 'group', BigInt(20002), 124)).toBe(false)
   })
+
+  it('finds TG target (tgChatId + tgMsgId) by QQ seq without calling get_msg or reply preview', async () => {
+    const getMessage = mock()
+    ;(mapper as any).resolveQqClient = async () => ({ getMessage })
+
+    ;(db.execute as any).mockResolvedValueOnce(queryResult([{ tgChatId: '-10040004', tgMsgId: '77' }]))
+    const found = await mapper.findTgTargetByQqSeq(7, '20002', 123, 'group')
+    expect(found).toEqual({ tgChatId: BigInt(-10040004), tgMsgId: BigInt(77) })
+    const querySql = (db.execute as any).mock.calls[0][0].strings.join(' ')
+    expect(querySql).toContain('"ignoreDelete" = false')
+    expect(querySql).toContain('ORDER BY "id" DESC')
+    expect(querySql).toContain('LIMIT 1')
+
+    ;(db.execute as any).mockResolvedValueOnce(queryResult([]))
+    const missing = await mapper.findTgTargetByQqSeq(7, BigInt(20002), 999, 'group')
+    expect(missing).toBeUndefined()
+    expect(getMessage).not.toHaveBeenCalled()
+
+    expect(await mapper.findTgTargetByQqSeq(7, 'not-a-number', 123)).toBeUndefined()
+    expect(await mapper.findTgTargetByQqSeq(7, '20002', Number.NaN)).toBeUndefined()
+
+    bunEnv.NODE_ENV = 'test'
+    ;(db.execute as any).mockClear()
+    expect(await mapper.findTgTargetByQqSeq(7, '20002', 123)).toBeUndefined()
+    expect(db.execute).not.toHaveBeenCalled()
+  })
 })
