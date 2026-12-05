@@ -220,6 +220,13 @@ export class NapCatAdapter extends EventEmitter {
       }
     }
 
+    let inSustainedReconnect = false
+    const normalizeNapLinkErrorMsg = (msg: unknown): unknown => (
+      typeof msg === 'string'
+        ? msg.replace(/:\s*WebSocket 错误 undefined$/, ': WebSocket 连接被拒绝或未就绪')
+        : msg
+    )
+
     this.client = new NapLink({
       connection: {
         url: params.wsUrl,
@@ -238,18 +245,62 @@ export class NapCatAdapter extends EventEmitter {
         level: 'info',
         logger: {
           debug: (_msg, ..._args) => { },
-          info: (msg, ...args) => clientLogger.info(msg, ...args),
+          info: (msg, ...args) => {
+            if (
+              inSustainedReconnect
+              && typeof msg === 'string'
+              && (msg.startsWith('连接到 ') || msg.startsWith('连接关闭'))
+            ) {
+              clientLogger.debug(msg, ...args)
+              return
+            }
+            clientLogger.info(msg, ...args)
+          },
           warn: (msg, ...args) => {
             // Suppress "收到未知请求的响应: undefined" warning
             // This is caused by NapCat sending responses without echo field
             if (typeof msg === 'string' && msg.includes('收到未知请求的响应: undefined')) {
               return
             }
+            if (typeof msg === 'string' && msg.includes('转入持续重连')) {
+              inSustainedReconnect = true
+            }
             clientLogger.warn(msg, ...args)
           },
-          error: (msg, err, ...args) => clientLogger.error(msg, err, ...args),
+          error: (msg, err, ...args) => {
+            if (typeof msg === 'string' && msg.includes('自动重连已达上限')) {
+              inSustainedReconnect = true
+              clientLogger.warn(msg)
+              return
+            }
+            const normalizedMsg = normalizeNapLinkErrorMsg(msg)
+            if (
+              inSustainedReconnect
+              && typeof normalizedMsg === 'string'
+              && (normalizedMsg.startsWith('连接错误') || normalizedMsg.startsWith('重连失败'))
+            ) {
+              clientLogger.debug(normalizedMsg)
+              return
+            }
+            if (err !== undefined) {
+              clientLogger.error(normalizedMsg, err, ...args)
+            }
+            else {
+              clientLogger.error(normalizedMsg, ...args)
+            }
+          },
         },
       },
+    })
+
+    this.client.on('connect', () => {
+      inSustainedReconnect = false
+    })
+    this.client.on('connection:restored', () => {
+      inSustainedReconnect = false
+    })
+    this.client.on('connection:lost', () => {
+      inSustainedReconnect = true
     })
 
     setupNapCatEvents({

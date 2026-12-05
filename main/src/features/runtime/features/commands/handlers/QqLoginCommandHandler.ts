@@ -293,8 +293,8 @@ export class QqLoginCommandHandler {
       }
     }
     catch (error) {
-      logger.warn(error, '[qqlogin] Failed to query NapCat WebUI')
       const message = error instanceof Error ? error.message : String(error)
+      logger.warn(`[qqlogin] Failed to query NapCat WebUI: ${message}`)
       await this.sendPlainText(
         isPrivate ? dmChatId : msg.chat.id,
         `❌ 连接 NapCat WebUI 失败：${message}`,
@@ -357,14 +357,21 @@ export class QqLoginCommandHandler {
       }
 
       if (parsed.action === 'q' && parsed.uin) {
+        if (session.uin && parsed.uin !== session.uin) {
+          await this.safeAnswer(ctx, {
+            text: `❌ 快速登录账号 (${parsed.uin}) 与当前实例账号 (${session.uin}) 不一致，请直接扫码`,
+            alert: true,
+          })
+          return true
+        }
         await this.webUiClient.setQuickLogin(session.baseUrl, session.token, parsed.uin)
         await this.safeAnswer(ctx, { text: `⚡ 已发起 ${parsed.uin} 快速登录，请在手机 QQ 确认后检查状态`, alert: false })
         return true
       }
     }
     catch (error) {
-      logger.warn(error, `[qqlogin] Callback action=${parsed.action} failed`)
       const message = error instanceof Error ? error.message : String(error)
+      logger.warn(`[qqlogin] Callback action=${parsed.action} failed: ${message}`)
       await this.safeAnswer(ctx, { text: `❌ 操作失败: ${message.slice(0, 120)}`, alert: true })
       return true
     }
@@ -374,7 +381,9 @@ export class QqLoginCommandHandler {
 
   private async sendQrPhoto(session: QqLoginSession, qrcodeurl: string, loginError?: string): Promise<void> {
     const quickList = await this.webUiClient.getQuickLoginList(session.baseUrl, session.token)
-    const quickUin = session.uin && quickList.includes(session.uin) ? session.uin : quickList[0]
+    const quickUin = session.uin
+      ? (quickList.includes(session.uin) ? session.uin : undefined)
+      : quickList[0]
     const pngBuffer = await this.renderQrPng(qrcodeurl)
 
     const buttons: AddTargetPickerButton[][] = [

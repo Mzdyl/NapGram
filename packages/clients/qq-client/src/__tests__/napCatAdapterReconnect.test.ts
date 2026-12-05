@@ -12,37 +12,47 @@ import { configureQQClient } from '../deps.js'
  */
 
 const silentLogger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  trace: () => {},
+  debug: mock(() => {}),
+  info: mock(() => {}),
+  warn: mock(() => {}),
+  error: mock(() => {}),
+  trace: mock(() => {}),
 }
 
 let napLinkConfig: any
+let lastNapLinkInstance: MockNapLink | undefined
 let statusPayload: any = { online: true, good: true }
 let statusError: Error | undefined
 /** 传输层的真实连接状态（NapLink `isConnected()` 的返回值）。 */
 let transportConnected = false
 
 class MockNapLink {
+  private readonly listeners = new Map<string, Array<(...args: any[]) => void>>()
+
   constructor(config: any) {
     napLinkConfig = config
+    lastNapLinkInstance = this
   }
 
-  on() {
+  on(event: string, fn: (...args: any[]) => void) {
+    const list = this.listeners.get(event) ?? []
+    list.push(fn)
+    this.listeners.set(event, list)
     return this
   }
 
-  once() {
-    return this
+  once(event: string, fn: (...args: any[]) => void) {
+    return this.on(event, fn)
   }
 
   off() {
     return this
   }
 
-  emit() {
+  emit(event: string, ...args: any[]) {
+    for (const fn of this.listeners.get(event) ?? []) {
+      fn(...args)
+    }
     return true
   }
 
@@ -202,5 +212,47 @@ describe('napCatAdapter 账号状态探测', () => {
   it('normalizeAccountStatus 直接吃原始布尔', () => {
     expect(normalizeAccountStatus(true)).toMatchObject({ online: true, detail: 'online=true' })
     expect(normalizeAccountStatus(false)).toMatchObject({ online: false, detail: 'online=false' })
+  })
+})
+
+describe('napCatAdapter 持续重连日志降噪', () => {
+  beforeEach(() => {
+    silentLogger.debug.mockClear()
+    silentLogger.info.mockClear()
+    silentLogger.warn.mockClear()
+    silentLogger.error.mockClear()
+  })
+
+  it('进入持续重连后将周期性连接失败降级为 debug，重连成功后自动恢复', () => {
+    makeAdapter({ maxAttempts: 3, interval: 5_000 })
+    const log = napLinkConfig.logging.logger
+
+    // 首次快速重连期间：正常打 error，且清理 "WebSocket 错误 undefined"
+    log.error('连接错误: WebSocket 错误 undefined', undefined)
+    expect(silentLogger.error).toHaveBeenCalledTimes(1)
+    expect(silentLogger.error).toHaveBeenCalledWith('连接错误: WebSocket 连接被拒绝或未就绪')
+
+    // 达到重连上限转入持续重连：降为单行 warn（不打印 12 行堆栈）
+    log.error('自动重连已达上限，转入持续重连模式', new Error('MaxReconnect'))
+    expect(silentLogger.warn).toHaveBeenCalledWith('自动重连已达上限，转入持续重连模式')
+    expect(silentLogger.error).toHaveBeenCalledTimes(1)
+
+    // 后续每 60s 探活：全部走 debug，不刷 info/error
+    silentLogger.debug.mockClear()
+    silentLogger.info.mockClear()
+    silentLogger.error.mockClear()
+    log.info('连接到 ws://napcat2:3001')
+    log.error('连接错误: WebSocket 错误 undefined', undefined)
+    log.info('连接关闭 (code: 1006, reason: )')
+    log.error('重连失败: WebSocket 错误 undefined', undefined)
+
+    expect(silentLogger.info).not.toHaveBeenCalled()
+    expect(silentLogger.error).not.toHaveBeenCalled()
+    expect(silentLogger.debug).toHaveBeenCalledTimes(4)
+
+    // 扫码恢复连接后：重置状态，未来断连重新正常打 error
+    lastNapLinkInstance?.emit('connect')
+    log.error('连接错误: WebSocket 错误 undefined', undefined)
+    expect(silentLogger.error).toHaveBeenCalledTimes(1)
   })
 })

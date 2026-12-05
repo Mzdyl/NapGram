@@ -311,4 +311,75 @@ describe('QqLoginCommandHandler', () => {
     })
     expect(answerStatus).toHaveBeenCalledWith({ text: '✅ QQ 已在线', alert: false })
   })
+
+  it('never offers or accepts quick-login for a different UIN when the instance already has a bound UIN', async () => {
+    const ctx = makeContext({
+      instance: {
+        id: 2,
+        owner: 99999,
+        qqBotId: 3,
+        qq: { id: 3, wsUrl: 'ws://napcat3:3001', uin: 1020864007n, name: '若木' },
+      },
+      qqClient: { uin: 1020864007, nickname: '若木' },
+    })
+    const webUiClient = {
+      checkLoginStatus: mock().mockResolvedValue({
+        isLogin: false,
+        isOffline: false,
+        loginPhase: 'waiting_qrcode',
+        coreReady: false,
+        qrcodeurl: 'https://txz.qq.com/p?k=abc',
+      }),
+      refreshQrCode: mock(),
+      // NapCat returned another instance's UIN (477048063) instead of 1020864007
+      getQuickLoginList: mock().mockResolvedValue(['477048063']),
+      setQuickLogin: mock().mockResolvedValue(undefined),
+    } as unknown as NapCatWebUiClient
+
+    const handler = new QqLoginCommandHandler(ctx, {
+      webUiClient,
+      renderQrPng: mock().mockResolvedValue(Buffer.from('png')),
+      loadQqBot: mock().mockResolvedValue({
+        id: 3,
+        wsUrl: 'ws://napcat3:3001',
+        webuiToken: 'tok',
+        uin: 1020864007n,
+        name: '若木',
+      }),
+    })
+
+    await handler.execute(makeMsg(), [])
+    const mediaOpts = (ctx.tgBot.client.sendMedia as any).mock.calls[0][2]
+    const btnTexts = mediaOpts.replyMarkup.buttons.flat().map((b: any) => b.text)
+    expect(btnTexts.some((t: string) => t.includes('快速登录'))).toBe(false)
+
+    // Even a direct callback targeting mismatched UIN must be rejected
+    const rawRefresh = new TextDecoder().decode(mediaOpts.replyMarkup.buttons[0][0].data)
+    const parsed = parseQqLoginCallbackData(rawRefresh)!
+    const answerMismatch = mock().mockResolvedValue(undefined)
+    await handler.handleCallback({
+      dataStr: `qqlogin:q:477048063:${parsed.nonce}`,
+      chatId: 99999,
+      messageId: 1,
+      userId: '99999',
+      answer: answerMismatch,
+    })
+    expect(webUiClient.setQuickLogin).not.toHaveBeenCalled()
+    expect(answerMismatch).toHaveBeenCalledWith(expect.objectContaining({ alert: true }))
+
+    // Unbound instance (no UIN) still offers quickList[0]
+    const unboundCtx = makeContext({
+      instance: { id: 3, owner: 99999, qqBotId: 9, qq: { id: 9, wsUrl: 'ws://napcat4:3001', uin: 0n, name: '' } },
+      qqClient: { uin: 0, nickname: '' },
+    })
+    const unboundHandler = new QqLoginCommandHandler(unboundCtx, {
+      webUiClient,
+      renderQrPng: mock().mockResolvedValue(Buffer.from('png')),
+      loadQqBot: mock().mockResolvedValue({ id: 9, wsUrl: 'ws://napcat4:3001', webuiToken: 'tok', uin: 0n, name: '' }),
+    })
+    await unboundHandler.execute(makeMsg(), [])
+    const unboundOpts = (unboundCtx.tgBot.client.sendMedia as any).mock.calls[0][2]
+    const unboundBtns = unboundOpts.replyMarkup.buttons.flat().map((b: any) => b.text)
+    expect(unboundBtns).toContain('⚡ 快速登录 477048063')
+  })
 })

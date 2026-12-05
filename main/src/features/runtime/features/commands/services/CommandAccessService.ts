@@ -74,13 +74,10 @@ export function toPermissionExports(value: unknown): PermissionPluginExports | n
     return null
   }
 
+  // Keep the original permissionService instance intact so prototype methods
+  // (`checkCommandPermission`, `logAudit`) retain their `this` receiver.
   return {
-    permissionService: {
-      checkCommandPermission: permissionService.checkCommandPermission as PermissionServiceLike['checkCommandPermission'],
-      logAudit: typeof permissionService.logAudit === 'function'
-        ? permissionService.logAudit as PermissionServiceLike['logAudit']
-        : undefined,
-    },
+    permissionService: permissionService as unknown as PermissionServiceLike,
   }
 }
 
@@ -180,7 +177,8 @@ export class CommandAccessService {
         )
       }
       catch (error) {
-        logger.warn('Permission check failed, falling back to fail-closed CommandAccessChecker:', error)
+        const msg = error instanceof Error ? error.message : String(error)
+        logger.warn(`Permission check failed, falling back to fail-closed CommandAccessChecker: ${msg}`)
       }
     }
 
@@ -215,7 +213,8 @@ export class CommandAccessService {
         })
       }
       catch (error) {
-        logger.debug('Failed to log audit:', error)
+        const msg = error instanceof Error ? error.message : String(error)
+        logger.debug(`Failed to log audit: ${msg}`)
       }
     }
   }
