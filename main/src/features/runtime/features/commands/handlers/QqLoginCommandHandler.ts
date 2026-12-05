@@ -258,6 +258,7 @@ export class QqLoginCommandHandler {
       const session = this.createSession({ baseUrl, token, uin, name, dmChatId })
 
       if (status.isLogin && status.coreReady !== false && normalizedArg !== 'force') {
+        this.triggerReconnectIfNeeded()
         const label = this.formatInstanceLabel(uin, name)
         const text = `✅ 实例 #${this.context.instance.id}（${label}）当前已在线（状态: ${status.loginPhase || 'ready'}），无需扫码。`
         await this.sendPlainText(dmChatId, text, undefined, [
@@ -327,6 +328,7 @@ export class QqLoginCommandHandler {
       if (parsed.action === 's') {
         const status = await this.webUiClient.checkLoginStatus(session.baseUrl, session.token)
         if (status.isLogin && status.coreReady !== false) {
+          this.triggerReconnectIfNeeded()
           await this.safeAnswer(ctx, { text: '✅ QQ 已在线', alert: false })
           const label = this.formatInstanceLabel(session.uin, session.name)
           await this.sendPlainText(
@@ -509,6 +511,15 @@ export class QqLoginCommandHandler {
       params.replyMarkup = toInlineKeyboardMarkup(buttons)
     }
     await this.context.tgBot.sendText(normalizedChatId, text, params)
+  }
+
+  private triggerReconnectIfNeeded(): void {
+    const qqClient = this.context.qqClient
+    if (qqClient && typeof qqClient.login === 'function' && !qqClient.isConnected?.()) {
+      void qqClient.login().catch((err) => {
+        logger.debug(err, '[qqlogin] Immediate qqClient reconnect probe did not succeed yet')
+      })
+    }
   }
 
   private async safeAnswer(

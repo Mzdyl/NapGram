@@ -34,6 +34,7 @@ describe('core Plugins', () => {
 
     expect(bindInstanceLifecycle).toHaveBeenCalled()
     const binder = bindInstanceLifecycle.mock.calls[0][1]
+    expect(binder.attachWhileOffline).toBe(true)
 
     const instanceWithBot = { tgBot: {}, qqClient: {}, commandsFeature: undefined } as any
     const instanceWithoutBot = { tgBot: undefined, qqClient: undefined } as any
@@ -64,6 +65,7 @@ describe('core Plugins', () => {
     await coreForwardPlugin.install(ctx as any)
 
     const binder = bindInstanceLifecycle.mock.calls[0][1]
+    expect(binder.attachWhileOffline).toBeUndefined()
 
     const instanceWithBot = {
       tgBot: {},
@@ -132,6 +134,7 @@ describe('core Plugins', () => {
     await coreMediaPlugin.install(ctx as any)
 
     const binder = bindInstanceLifecycle.mock.calls[0][1]
+    expect(binder.attachWhileOffline).toBeUndefined()
 
     const instanceWithBot = { tgBot: {}, qqClient: {}, mediaFeature: undefined } as any
     const instanceWithoutBot = { tgBot: undefined } as any

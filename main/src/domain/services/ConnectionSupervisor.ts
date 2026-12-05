@@ -98,6 +98,7 @@ export class ConnectionSupervisor {
   private readonly accountHealth: QQAccountHealthMonitor
 
   private readonly maxAttempts: number
+  private readonly hasExplicitMaxAttempts: boolean
   private readonly retryDelaysMs: readonly number[]
   private readonly reconnectIntervalMs: number
   private readonly backgroundReconnect: boolean
@@ -109,6 +110,7 @@ export class ConnectionSupervisor {
     options: ConnectionSupervisorOptions = {},
   ) {
     this.maxAttempts = Math.max(1, options.connectRetry?.maxAttempts ?? STARTUP_CONNECT_RETRY.maxAttempts)
+    this.hasExplicitMaxAttempts = options.connectRetry?.maxAttempts !== undefined
     this.retryDelaysMs = options.connectRetry?.delaysMs ?? STARTUP_CONNECT_RETRY.delaysMs
     this.reconnectIntervalMs = options.reconnectIntervalMs ?? STARTUP_RECONNECT_INTERVAL_MS
     this.backgroundReconnect = options.backgroundReconnect !== false
@@ -291,8 +293,14 @@ export class ConnectionSupervisor {
     this.connectPhase = 'connecting'
     let lastError: unknown
     let authFailures = 0
+    // NapCatAdapter.login() 内部已经走完 NapLink 3 次快速重试并转入 60s 持续重连；
+    // 除非调用方显式指定 connectRetry.maxAttempts，否则非认证错误无需外层再跑 4 轮退避。
+    const baseMaxAttempts = (!this.hasExplicitMaxAttempts && client.clientType === 'napcat')
+      ? 1
+      : this.maxAttempts
+    let maxAttempts = baseMaxAttempts
 
-    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.disposed) {
         return false
       }
@@ -302,7 +310,7 @@ export class ConnectionSupervisor {
         this.authFailureCount = 0
         await this.syncQqBotSelfInfo(client)
         if (attempt > 1) {
-          this.host.log.info(`NapCat 第 ${attempt}/${this.maxAttempts} 次连接成功`)
+          this.host.log.info(`NapCat 第 ${attempt}/${maxAttempts} 次连接成功`)
         }
         return true
       }
@@ -315,6 +323,7 @@ export class ConnectionSupervisor {
         }
 
         if (kind === 'auth') {
+          maxAttempts = Math.max(maxAttempts, AUTH_CONNECT_MAX_ATTEMPTS)
           authFailures += 1
           this.authFailureCount = authFailures
           if (authFailures >= AUTH_CONNECT_MAX_ATTEMPTS) {
@@ -327,18 +336,18 @@ export class ConnectionSupervisor {
           )
         }
 
-        if (attempt >= this.maxAttempts) {
+        if (attempt >= maxAttempts) {
           break
         }
         const delay = nextConnectRetryDelay(attempt, this.retryDelaysMs)
         this.host.log.info(
-          `NapCat 连接失败（第 ${attempt}/${this.maxAttempts} 次），${delay}ms 后重试：${describeConnectError(error)}`,
+          `NapCat 连接失败（第 ${attempt}/${maxAttempts} 次），${delay}ms 后重试：${describeConnectError(error)}`,
         )
         await this.sleep(delay)
       }
     }
 
-    await this.markConnectFailed(lastError, client)
+    await this.markConnectFailed(lastError, client, maxAttempts)
     return false
   }
 
@@ -369,12 +378,12 @@ export class ConnectionSupervisor {
   }
 
   /** 启动阶段重试全部失败：标记失败，但保留客户端并转入后台重连。 */
-  private async markConnectFailed(error: unknown, client: IQQClient) {
+  private async markConnectFailed(error: unknown, client: IQQClient, attempts = this.maxAttempts) {
     this.connectPhase = 'failed'
     const message = describeConnectError(error)
     this.host.status = 'error'
     this.host.log.error(
-      `NapCat 连接重试全部失败（${this.maxAttempts} 次），最后一次错误：${message}；转入后台每 ${Math.round(this.reconnectIntervalMs / 1000)}s 重连`,
+      `NapCat 连接重试全部失败（${attempts} 次），最后一次错误：${message}；转入后台每 ${Math.round(this.reconnectIntervalMs / 1000)}s 重连`,
     )
     try {
       await getEventPublisher().publishInstanceStatus({

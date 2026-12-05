@@ -14,6 +14,7 @@ const plugin = definePlugin({
       on: ctx.on.bind(ctx),
       logger: ctx.logger,
     }, {
+      attachWhileOffline: true,
       ...createInstanceFeatureBinder<any, CommandsFeature>({
         shouldAttach: instance => Boolean(instance.tgBot && instance.qqClient),
         getFeature: instance => instance.commandsFeature as CommandsFeature | undefined,

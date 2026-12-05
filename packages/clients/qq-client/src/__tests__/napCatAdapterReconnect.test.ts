@@ -23,6 +23,7 @@ let napLinkConfig: any
 let lastNapLinkInstance: MockNapLink | undefined
 let statusPayload: any = { online: true, good: true }
 let statusError: Error | undefined
+let connectError: Error | undefined
 /** 传输层的真实连接状态（NapLink `isConnected()` 的返回值）。 */
 let transportConnected = false
 
@@ -63,7 +64,12 @@ class MockNapLink {
     return statusPayload
   }
 
-  async connect() {}
+  async connect() {
+    if (connectError) {
+      throw connectError
+    }
+    this.emit('connect')
+  }
 
   disconnect() {}
 
@@ -252,6 +258,27 @@ describe('napCatAdapter 持续重连日志降噪', () => {
 
     // 扫码恢复连接后：重置状态，未来断连重新正常打 error
     lastNapLinkInstance?.emit('connect')
+    log.error('连接错误: WebSocket 错误 undefined', undefined)
+    expect(silentLogger.error).toHaveBeenCalledTimes(1)
+  })
+
+  it('进入持续重连后再次调用 login() 不会永久挂死，失败时立即 reject，成功时立即恢复并复位状态', async () => {
+    connectError = undefined
+    const adapter = makeAdapter({ maxAttempts: 3, interval: 5_000 })
+    const log = napLinkConfig.logging.logger
+
+    // 模拟首次启动重连用尽，NapLink 发出一次性 connection:lost 并转入持续重连
+    lastNapLinkInstance?.emit('connection:lost', { attempts: 3 })
+
+    // 再次调用 login() 时 connect() 立即失败：必须立即 reject，而非永久等待永远不会再发的 connection:lost
+    connectError = new Error('ConnectionError: WebSocket 连接被拒绝')
+    await expect(adapter.login()).rejects.toThrow('WebSocket 连接被拒绝')
+
+    // 扫码后端口打开：再次调用 login() 立即连上并复位 inSustainedReconnect
+    connectError = undefined
+    await expect(adapter.login()).resolves.toBeUndefined()
+
+    silentLogger.error.mockClear()
     log.error('连接错误: WebSocket 错误 undefined', undefined)
     expect(silentLogger.error).toHaveBeenCalledTimes(1)
   })

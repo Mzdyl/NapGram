@@ -314,4 +314,55 @@ describe('connectionSupervisor 启动连接重试', () => {
     expect(host.status).toBe('running')
     expect(supervisor.connectionPhase).toBe('connected')
   })
+
+  it('NapCatAdapter 未显式覆盖 connectRetry 时：非认证失败只调用 1 次 login()，401 认证失败仍重试 2 次并停手', async () => {
+    // 场景 A：非认证错误（NapCat 离线等扫码），不重复跑外层 3s/6s/12s/24s 重试
+    const offlineClient = makeFakeClient() as any
+    offlineClient.clientType = 'napcat'
+    offlineClient.login.mockRejectedValue(new Error('ConnectionError: WebSocket 连接被拒绝'))
+    qqFactory.create.mockResolvedValue(offlineClient)
+
+    const sleeps: number[] = []
+    const hostA = makeHost()
+    supervisor = new ConnectionSupervisor(hostA, makeService(), {
+      sleep: async (ms) => {
+        sleeps.push(ms)
+      },
+      reconnectIntervalMs: 5,
+    })
+
+    await supervisor.login('token')
+    expect(offlineClient.login).toHaveBeenCalledTimes(1)
+    expect(sleeps).toEqual([])
+    expect(hostA.status).toBe('error')
+    expect(supervisor.connectionPhase).toBe('failed')
+    await supervisor.disposeRuntimeResources()
+
+    // 场景 B：401 认证错误，即使对 napcat 也仍验证 AUTH_CONNECT_MAX_ATTEMPTS (2) 次并 logout 停手
+    const authClient = makeFakeClient() as any
+    authClient.clientType = 'napcat'
+    authClient.logout = mock().mockResolvedValue(undefined)
+    authClient.login.mockRejectedValue(Object.assign(new Error('WebSocket 错误'), {
+      name: 'ConnectionError',
+      code: 'E_CONNECTION',
+      details: { code: 401, reason: 'Unauthorized' },
+    }))
+    qqFactory.create.mockResolvedValue(authClient)
+
+    const authSleeps: number[] = []
+    const hostB = makeHost()
+    supervisor = new ConnectionSupervisor(hostB, makeService(), {
+      sleep: async (ms) => {
+        authSleeps.push(ms)
+      },
+      reconnectIntervalMs: 5,
+    })
+
+    await supervisor.login('token')
+    expect(authClient.login).toHaveBeenCalledTimes(2)
+    expect(authClient.logout).toHaveBeenCalledTimes(1)
+    expect(authSleeps).toEqual([3_000])
+    expect(hostB.status).toBe('error')
+    expect(supervisor.connectionPhase).toBe('failed')
+  })
 })

@@ -15,6 +15,8 @@ export interface NativeInstanceLifecycleHandlers<TInstance extends PluginRuntime
   attach: (instance: TInstance) => boolean | void | Promise<boolean | void>
   detach: (instance: TInstance) => void | Promise<void>
   shouldAttach?: (instance: TInstance) => boolean
+  /** 为 true 时在 starting / error 阶段也允许挂载（仅在 stopping / stopped 时卸载），供命令层离线可用（如 /qqlogin） */
+  attachWhileOffline?: boolean
 }
 
 export interface NativeInstanceLifecycle {
@@ -30,8 +32,15 @@ function isRunningInstance(instance: PluginRuntimeInstance): boolean {
   return Boolean(instance.qqClient?.isConnected && instance.tgBot?.isRunning)
 }
 
-function isDetachingStatus(status: InstanceStatusEvent['status']): boolean {
-  return status === 'stopping' || status === 'stopped' || status === 'error'
+function canAttachInstance(instance: PluginRuntimeInstance, attachWhileOffline?: boolean): boolean {
+  if (attachWhileOffline) {
+    return instance.status !== 'stopping' && instance.status !== 'stopped'
+  }
+  return isRunningInstance(instance)
+}
+
+function isDetachingStatus(status: InstanceStatusEvent['status'], attachWhileOffline?: boolean): boolean {
+  return status === 'stopping' || status === 'stopped' || (!attachWhileOffline && status === 'error')
 }
 
 /**
@@ -50,7 +59,7 @@ export async function bindInstanceLifecycle<TInstance extends PluginRuntimeInsta
     }
 
     const instance = ctx.native.getInstance(instanceId) as TInstance | undefined
-    if (!instance || !isRunningInstance(instance)) {
+    if (!instance || !canAttachInstance(instance, handlers.attachWhileOffline)) {
       return
     }
 
@@ -101,12 +110,15 @@ export async function bindInstanceLifecycle<TInstance extends PluginRuntimeInsta
   }
 
   const subscription: EventSubscription = ctx.on('instance-status', async (event) => {
-    if (event.status === 'running') {
+    if (
+      event.status === 'running'
+      || (handlers.attachWhileOffline && (event.status === 'starting' || event.status === 'error'))
+    ) {
       await attachInstance(event.instanceId)
       return
     }
 
-    if (isDetachingStatus(event.status)) {
+    if (isDetachingStatus(event.status, handlers.attachWhileOffline)) {
       await detachInstance(event.instanceId)
     }
   })
@@ -116,7 +128,7 @@ export async function bindInstanceLifecycle<TInstance extends PluginRuntimeInsta
   async function refresh(): Promise<void> {
     const instances = ctx.native.getInstances() as TInstance[]
     for (const instance of instances) {
-      if (!isRunningInstance(instance)) {
+      if (!canAttachInstance(instance, handlers.attachWhileOffline)) {
         continue
       }
 

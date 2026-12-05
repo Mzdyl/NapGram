@@ -179,6 +179,7 @@ export class NapCatAdapter extends EventEmitter {
   /** ResID → 正在飞的请求：并发取同一条转发只打一次 RPC */
   private readonly forwardInflight = new Map<string, Promise<ForwardMessage[]>>()
   private selfInfoInflight?: Promise<void>
+  private inSustainedReconnect = false
 
   constructor(private readonly params: NapCatCreateParams) {
     const clientLogger = getLogger('NapLink')
@@ -220,7 +221,6 @@ export class NapCatAdapter extends EventEmitter {
       }
     }
 
-    let inSustainedReconnect = false
     const normalizeNapLinkErrorMsg = (msg: unknown): unknown => (
       typeof msg === 'string'
         ? msg.replace(/:\s*WebSocket 错误 undefined$/, ': WebSocket 连接被拒绝或未就绪')
@@ -247,7 +247,7 @@ export class NapCatAdapter extends EventEmitter {
           debug: (_msg, ..._args) => { },
           info: (msg, ...args) => {
             if (
-              inSustainedReconnect
+              this.inSustainedReconnect
               && typeof msg === 'string'
               && (msg.startsWith('连接到 ') || msg.startsWith('连接关闭'))
             ) {
@@ -263,19 +263,19 @@ export class NapCatAdapter extends EventEmitter {
               return
             }
             if (typeof msg === 'string' && msg.includes('转入持续重连')) {
-              inSustainedReconnect = true
+              this.inSustainedReconnect = true
             }
             clientLogger.warn(msg, ...args)
           },
           error: (msg, err, ...args) => {
             if (typeof msg === 'string' && msg.includes('自动重连已达上限')) {
-              inSustainedReconnect = true
+              this.inSustainedReconnect = true
               clientLogger.warn(msg)
               return
             }
             const normalizedMsg = normalizeNapLinkErrorMsg(msg)
             if (
-              inSustainedReconnect
+              this.inSustainedReconnect
               && typeof normalizedMsg === 'string'
               && (normalizedMsg.startsWith('连接错误') || normalizedMsg.startsWith('重连失败'))
             ) {
@@ -294,13 +294,13 @@ export class NapCatAdapter extends EventEmitter {
     })
 
     this.client.on('connect', () => {
-      inSustainedReconnect = false
+      this.inSustainedReconnect = false
     })
     this.client.on('connection:restored', () => {
-      inSustainedReconnect = false
+      this.inSustainedReconnect = false
     })
     this.client.on('connection:lost', () => {
-      inSustainedReconnect = true
+      this.inSustainedReconnect = true
     })
 
     setupNapCatEvents({
@@ -756,7 +756,7 @@ export class NapCatAdapter extends EventEmitter {
   }
 
   async login(): Promise<void> {
-    if (this.params.reconnect === false) {
+    if (this.params.reconnect === false || this.inSustainedReconnect) {
       await this.client.connect()
       await this.refreshSelfInfo()
       return
@@ -811,6 +811,7 @@ export class NapCatAdapter extends EventEmitter {
   }
 
   private teardownClient(): void {
+    this.inSustainedReconnect = false
     const client = this.client as any
     if (typeof client?.dispose === 'function') {
       client.dispose()
