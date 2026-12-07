@@ -756,4 +756,73 @@ describe('plugin-recall', () => {
     expect(dbMocks.query.message.findFirst).not.toHaveBeenCalled()
     expect(fakeQqClient.recallMessage).not.toHaveBeenCalled()
   })
+
+  it('skips QQ recall when deleted TG message belongs to another QQ user, and recalls own messages', async () => {
+    fakeQqClient.uin = 993794095
+    dbMocks.query.message.findFirst
+      .mockResolvedValueOnce({
+        id: 31,
+        qqChatType: 'group',
+        qqRoomId: BigInt(1109490480),
+        qqSenderId: BigInt(2301933735),
+        tgChatId: BigInt(-10088),
+        tgMsgId: BigInt(601),
+        seq: 1111,
+        ignoreDelete: false,
+      })
+      .mockResolvedValueOnce({
+        id: 32,
+        qqChatType: 'group',
+        qqRoomId: BigInt(1109490480),
+        qqSenderId: BigInt(993794095),
+        tgChatId: BigInt(-10088),
+        tgMsgId: BigInt(602),
+        seq: 2222,
+        ignoreDelete: false,
+      })
+
+    await plugin.install(ctx)
+
+    // 删除群友发的消息：绝不调用 QQ 撤回（防止群主/管理员权限误撤群友消息）
+    await deleteHandler?.({ channelId: BigInt(-10088), messageIds: [601] })
+    expect(fakeQqClient.recallMessage).not.toHaveBeenCalled()
+
+    // 删除自己发的消息：正常同步撤回 QQ
+    await deleteHandler?.({ channelId: BigInt(-10088), messageIds: [602] })
+    expect(fakeQqClient.recallMessage).toHaveBeenCalledTimes(1)
+    expect(fakeQqClient.recallMessage).toHaveBeenCalledWith('2222')
+  })
+
+  it('supports RECALL_TOMBSTONE_PLACEHOLDER env override for text tombstone label', async () => {
+    const prev = process.env.RECALL_TOMBSTONE_PLACEHOLDER
+    process.env.RECALL_TOMBSTONE_PLACEHOLDER = '🗑️ 对方已撤回'
+    try {
+      dbMocks.query.message.findFirst.mockResolvedValueOnce({
+        id: 33,
+        tgChatId: BigInt(-10088),
+        tgMsgId: BigInt(TG_MSG_ID),
+        seq: 3333,
+      })
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '3333', chatId: '-10088', chatType: 'group' })
+
+      expect(fakeClient.editMessage).toHaveBeenCalledWith({
+        chatId: -10088,
+        message: TG_MSG_ID,
+        text: {
+          text: '明天见 🗑️ 对方已撤回',
+          entities: [{ _: 'messageEntityStrike', offset: 0, length: 3 }],
+        },
+      })
+    }
+    finally {
+      if (prev === undefined) {
+        delete process.env.RECALL_TOMBSTONE_PLACEHOLDER
+      }
+      else {
+        process.env.RECALL_TOMBSTONE_PLACEHOLDER = prev
+      }
+    }
+  })
 })

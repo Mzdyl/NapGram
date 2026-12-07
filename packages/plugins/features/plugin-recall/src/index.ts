@@ -51,6 +51,7 @@ const DEFAULT_RECALL_CONFIG: Required<RecallPluginConfig> = {
 }
 
 type RecallQqClient = PluginQqClientLike & {
+  uin?: number | bigint | string
   on: (event: 'recall', listener: (event: RecallEvent) => void | Promise<void>) => unknown
   off?: (event: 'recall', listener: (event: RecallEvent) => void | Promise<void>) => unknown
 }
@@ -100,6 +101,8 @@ type RecallTgClientLike = {
 type RecallNativeInstance = PluginRuntimeInstance & {
   id: number
   workMode?: string
+  qqUin?: number | bigint | string
+  qq?: { uin?: number | bigint | string | null } | null
   qqClient?: RecallQqClient | null
   tgBot?: RecallTgBot | null
   tgUserBot?: RecallTgBot | null
@@ -233,10 +236,24 @@ type TgDeleteEvent = {
 
 type RecallMessageRow = {
   id?: number
+  qqChatType?: string | null
+  qqRoomId?: bigint | number | string | null
+  qqSenderId?: bigint | number | string | null
   tgChatId: bigint
   tgMsgId: bigint
   seq?: number | bigint | null
   ignoreDelete?: boolean | null
+}
+
+function resolveSelfQqUin(instance: RecallNativeInstance, qqClient: RecallQqClient): bigint | undefined {
+  const candidates = [qqClient.uin, instance.qqUin, instance.qq?.uin]
+  for (const candidate of candidates) {
+    const val = toBigIntValue(candidate)
+    if (val !== undefined && val > 0n) {
+      return val
+    }
+  }
+  return undefined
 }
 
 /**
@@ -307,6 +324,7 @@ async function lookupTgDeleteMapping(
 
 function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
   const input = (raw && typeof raw === 'object') ? raw as RecallPluginConfig : {}
+  const envPlaceholder = typeof process !== 'undefined' ? process.env?.RECALL_TOMBSTONE_PLACEHOLDER : undefined
 
   const text = (value: unknown, fallback: string): string => (
     typeof value === 'string' && value.trim() ? value.trim() : fallback
@@ -316,7 +334,7 @@ function normalizeRecallConfig(raw: unknown): Required<RecallPluginConfig> {
     recallTombstone: typeof input.recallTombstone === 'boolean'
       ? input.recallTombstone
       : DEFAULT_RECALL_CONFIG.recallTombstone,
-    recallTombstonePlaceholder: text(input.recallTombstonePlaceholder, DEFAULT_RECALL_CONFIG.recallTombstonePlaceholder),
+    recallTombstonePlaceholder: text(input.recallTombstonePlaceholder ?? envPlaceholder, DEFAULT_RECALL_CONFIG.recallTombstonePlaceholder),
     recallMediaMarker: text(input.recallMediaMarker, DEFAULT_RECALL_CONFIG.recallMediaMarker),
     recallFallbackNotice: text(input.recallFallbackNotice, DEFAULT_RECALL_CONFIG.recallFallbackNotice),
   }
@@ -1006,6 +1024,13 @@ function createInstanceRecallBinding(
       return
     }
 
+    const echoKey = row.qqRoomId !== undefined && row.qqRoomId !== null
+      ? `${instanceId}:${row.qqChatType === 'private' ? 'private' : 'group'}:${String(row.qqRoomId)}:${String(seq)}`
+      : undefined
+    if (echoKey) {
+      rememberQqRecall(echoKey)
+    }
+
     try {
       await qqClient.recallMessage(String(seq))
       ctx.logger.info(
@@ -1014,6 +1039,9 @@ function createInstanceRecallBinding(
       )
     }
     catch (error) {
+      if (echoKey) {
+        handledQqRecalls.delete(echoKey)
+      }
       // 消息太旧 / 已被撤回 / 无权限：只降级到 debug，不刷屏
       ctx.logger.debug(
         { instanceId, tgMsgId: String(tgMsgId), seq, error },
@@ -1094,6 +1122,26 @@ function createInstanceRecallBinding(
 
           if (row.ignoreDelete) {
             ctx.logger.debug({ instanceId: instance.id, tgMsgId: String(tgMsgId) }, 'TG message already handled, skipping')
+            continue
+          }
+
+          const selfUin = resolveSelfQqUin(instance, qqClient)
+          const rowQqSenderId = toBigIntValue(row.qqSenderId)
+          if (
+            selfUin !== undefined
+            && rowQqSenderId !== undefined
+            && rowQqSenderId > 0n
+            && rowQqSenderId !== selfUin
+          ) {
+            ctx.logger.debug(
+              {
+                instanceId: instance.id,
+                tgMsgId: String(tgMsgId),
+                qqSenderId: String(rowQqSenderId),
+                selfUin: String(selfUin),
+              },
+              'Deleted TG message was sent by another QQ user, skipping QQ recall',
+            )
             continue
           }
 
