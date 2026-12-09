@@ -530,6 +530,8 @@ export class TelegramSender {
     // 一律走 takeFallbackLabel() —— 一条 QQ 消息里 `🔴昵称:` 最多出现一次，而且只在卡片失败时出现。
     let pendingLabel = showQQToTGNickname && senderLabel ? `${senderLabel}:` : ''
     let textParts: string[] = []
+    /** 当前待发媒体批次之前是否已出现可见用户文本（`[text, image]` = true，`[image, text]` = false） */
+    let textBeforeMedia = false
 
     const disableFlag = pair ? ((pair.flags | this.instance.flags) & flags.DISABLE_RICH_HEADER) : 0
     const useRichHeader = pair && env.WEB_ENDPOINT && !disableFlag && showQQToTGNickname
@@ -605,16 +607,24 @@ export class TelegramSender {
      * 卡片成功 → 昵称已经由卡片承担，返回值只剩用户自己的正文；
      * 卡片失败（或压根没配富头）→ `🔴昵称:` 作为文字头退回，身份信息不丢。
      */
-    const takeCaption = async (): Promise<string> => {
+    const takeCaptionWithLayout = async (): Promise<{ text: string, aboveMedia: boolean }> => {
       await sendHeaderCard()
+      const hadTextBeforeMedia = textBeforeMedia
       // caption 走不了 entities（mtcute 媒体 caption 这条路径这里只传字符串），
       // 所以「@ 我」的占位符在这里落成 `@owner` 纯文本，位置保持不变
       const body = toPlainMentionText(textParts.join(' ').trim())
       const label = takeFallbackLabel()
       textParts = []
+      textBeforeMedia = false
       richHeaderUrl = undefined
-      return [label, body].filter(Boolean).join('\n')
+      return {
+        text: [label, body].filter(Boolean).join('\n'),
+        // 仅当 caption 顶部带有退回的 `🔴昵称:` 文字头，或 QQ 原消息本就是「字在前、图在后」时才置顶 caption；
+        // 对 QQ 默认的「图在前、字在后」（如 `[image, text]`）保持图片在上、文字在下。
+        aboveMedia: Boolean(label) || (Boolean(body) && hadTextBeforeMedia),
+      }
     }
+    const takeCaption = async (): Promise<string> => (await takeCaptionWithLayout()).text
 
     /**
      * caption 上限 1024（服务端 MEDIA_CAPTION_TOO_LONG）。
@@ -793,6 +803,7 @@ export class TelegramSender {
           return
         }
         textParts = []
+        textBeforeMedia = false
         // 纯文本：卡片就挂在这一条上（正文在上、预览卡在下）→ 总共 1 个气泡。
         // 正文为空（空 content / 空文本段）时卡片那条的正文是**可见的类型文案**
         // （`[发送了图片]` / `[发送了消息]` …）：昵称已经在卡片里，绝不写成正文
@@ -819,9 +830,10 @@ export class TelegramSender {
       }
 
       const items = mediaBatch.splice(0, mediaBatch.length)
-      // 卡片先落地，媒体后发：takeCaption 内部保证这个顺序（await 串行，TG 不保证并发落地顺序）。
+      // 卡片先落地，媒体后发：takeCaptionWithLayout 内部保证这个顺序（await 串行，TG 不保证并发落地顺序）。
       // 卡片成功即消费掉昵称 → 下面的 caption 只剩用户自己的正文。
-      const { caption, overflow } = splitCaption(await takeCaption())
+      const { text: rawCaption, aboveMedia } = await takeCaptionWithLayout()
+      const { caption, overflow } = splitCaption(rawCaption)
       // 单张也走 sendMediaGroup：它内部会把单张转给 sendMediaToTG（caption 一路传下去），
       // 保证「1 张」和「1 组」是同一条代码路径，不会各自漂移。
       // caption 是**已经合成好的**（含卡片失败时的文字头）—— MediaSender 不认识昵称，
@@ -834,7 +846,9 @@ export class TelegramSender {
         pair,
         msg.id,
         (targetChat, cap, item, replyId, targetPair, targetQqMsgId) =>
-          this.sendMediaToTG(targetChat, cap, item, replyId, targetPair, targetQqMsgId, recordSent),
+          this.sendMediaToTG(targetChat, cap, item, replyId, targetPair, targetQqMsgId, recordSent, aboveMedia),
+        undefined,
+        aboveMedia,
       )
       if (sent)
         recordSent(sent)
@@ -862,17 +876,21 @@ export class TelegramSender {
 
         case 'text':
         case 'at':
-        case 'face':
+        case 'face': {
           // 占位符哨兵改成**内部字段**（`data.placeholder === true`），不再匹配正文：
           // 以前正文恰好等于 `[图片]`/`[视频]`/`[语音]` 就整段吞掉，用户手打这三个字也会消失。
           if ((content.data as any)?.placeholder === true)
             break
 
-          // 文本不再抢在媒体前面单发：它并进本条消息里媒体的 caption，
-          // 由 invert 保证「文字在上、图片在下」，整条只占 1 个气泡。
-          textParts.push(renderSegment(content))
+          // 文本不再抢在媒体前面单发：并进本条消息里媒体的 caption，整条只占 1 个气泡；
+          // 并记录是否出现在媒体之前，供 invert 还原 QQ 原始「字在前 / 图在前」布局。
+          const rendered = renderSegment(content)
+          if (mediaBatch.length === 0 && rendered.trim())
+            textBeforeMedia = true
+          textParts.push(rendered)
           meaningfulSegments += 1
           break
+        }
 
         case 'image':
         case 'video': {
@@ -890,7 +908,10 @@ export class TelegramSender {
           const stickerSrc = (content as any).data?.file || (content as any).data?.url
           if (!stickerSrc) {
             // 没有媒体源（NapCat 只给了 emoji/summary）时退回文本，别让整条消息消失
-            textParts.push(renderSegment(content))
+            const rendered = renderSegment(content)
+            if (mediaBatch.length === 0 && rendered.trim())
+              textBeforeMedia = true
+            textParts.push(rendered)
             break
           }
           if (mediaBatch.length > 0) {
@@ -902,16 +923,18 @@ export class TelegramSender {
         }
 
         case 'audio':
-        case 'file':
+        case 'file': {
           // 相册只为图片/视频服务：先把相册落盘，语音/文件自己带上 caption
           if (mediaBatch.length > 0) {
             await flushPending()
           }
           meaningfulSegments += 1
           // 卡片口径和图片一致：身份单独一条，语音/文件的 caption 只放用户正文
-          // （takeCaption 内部先发卡片，卡片成功就不会把昵称写进 caption）
-          recordSent(await this.sendMediaToTG(chat, await takeCaption(), content, replyToMsgId, pair, msg.id, recordSent))
+          // （takeCaptionWithLayout 内部先发卡片，卡片成功就不会把昵称写进 caption）
+          const { text: mediaCaption, aboveMedia } = await takeCaptionWithLayout()
+          recordSent(await this.sendMediaToTG(chat, mediaCaption, content, replyToMsgId, pair, msg.id, recordSent, aboveMedia))
           break
+        }
 
         case 'forward': {
           if (mediaBatch.length > 0) {
@@ -952,9 +975,13 @@ export class TelegramSender {
           recordSent(await this.mediaSender.sendDiceToTG(chat, content, replyTo, topicId, ''))
           break
 
-        default:
-          textParts.push(renderSegment(content))
+        default: {
+          const rendered = renderSegment(content)
+          if (mediaBatch.length === 0 && rendered.trim())
+            textBeforeMedia = true
+          textParts.push(rendered)
           break
+        }
       }
     }
 
@@ -1244,6 +1271,7 @@ export class TelegramSender {
     pair?: any,
     qqMsgId?: string,
     onNoticeSent?: (sent: any) => void,
+    captionAboveMedia: boolean = false,
   ) {
     const commonParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
     let fileSrc: any
@@ -1420,10 +1448,10 @@ export class TelegramSender {
           ...commonParams,
           ...formattingParams,
           caption: captionText, // 昵称 + 正文与媒体同一条消息
-          // 文字在上、媒体在下。mtcute 这个名字不统一：
+          // 仅在「文字在前」或「昵称退回文字头」时置顶 caption。mtcute 这个名字不统一：
           // sendMedia 的这个参数叫 `invert`（send-media.d.ts:44，实现里映射到 TL 的 invertMedia，
           // send-media.js:63），sendMediaGroup 那边才叫 `invertMedia`。写错就静默失效。
-          ...(captionText ? { invert: true } : {}),
+          ...(captionText && captionAboveMedia ? { invert: true } : {}),
         }
 
         const sendMediaWithTtlRetry = async (input: any) => {

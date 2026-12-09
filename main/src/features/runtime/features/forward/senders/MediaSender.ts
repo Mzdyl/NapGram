@@ -84,6 +84,7 @@ export class MediaSender {
     qqMsgId?: string,
     sendMediaToTG?: (chat: any, caption: string, content: MessageContent, replyToMsgId?: number, pair?: any, qqMsgId?: string) => Promise<any>,
     tgBotDownloader?: (media: any) => Promise<Uint8Array>,
+    captionAboveMedia: boolean = false,
   ) {
     if (mediaItems.length === 0)
       return null
@@ -215,7 +216,12 @@ export class MediaSender {
           const singleInput = batch[0]
           const singleParams = {
             ...sendParams,
-            ...(singleInput.caption ? { caption: singleInput.caption, invert: true } : {}),
+            ...(singleInput.caption
+              ? {
+                  caption: singleInput.caption,
+                  ...(captionAboveMedia ? { invert: true } : {}),
+                }
+              : {}),
           }
           let sentSingle: any
           try {
@@ -236,7 +242,7 @@ export class MediaSender {
           continue
         }
 
-        if (batchHasCaption)
+        if (batchHasCaption && captionAboveMedia)
           sendParams.invertMedia = true
 
         let sentMessages: any

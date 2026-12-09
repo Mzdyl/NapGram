@@ -185,6 +185,23 @@ describe('mediaSender', () => {
     const inputs = chat.client.sendMediaGroup.mock.calls[0][1] as any[]
     expect(inputs[0].caption).toBe('caption')
     expect(inputs[0].parseMode).toBeUndefined()
+    expect(chat.client.sendMediaGroup.mock.calls[0][2].invertMedia).toBeUndefined()
+
+    chat.client.sendMediaGroup.mockClear()
+    await sender.sendMediaGroup(
+      chat,
+      [
+        { type: 'image', data: { file: 'file-a' } },
+        { type: 'image', data: { file: 'file-b' } },
+      ] as any,
+      'caption',
+      55,
+      { tgThreadId: 1 },
+      'qq3',
+      undefined,
+      undefined,
+      true,
+    )
     expect(chat.client.sendMediaGroup.mock.calls[0][2].invertMedia).toBe(true)
   })
 

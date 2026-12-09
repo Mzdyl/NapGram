@@ -1370,16 +1370,18 @@ describe('telegramSender', () => {
       return Promise.resolve({ id: 7 }) as any
     })
     await sender.sendToTelegram(mockChat, msg, {}, undefined, '00')
-    // 「图在前、字在后」并成 1 条：文字进相册 caption（invert 让它显示在上），不再单发
+    // 「图在前、字在后」并成 1 条：文字进相册 caption（图片在上、文字在下），不再单发
     expect(calls).toHaveLength(1)
     expect(calls[0][1]).toEqual([msg.content[0]])
     expect(calls[0][2]).toBe('caption text')
     expect(calls[0][3]).toBe(undefined)
     expect(calls[0][4]).toEqual({})
-    // caption 之后只剩 qqMsgId / sendMediaToTG：MediaSender 没有第二个「文字头」入口
+    // caption 之后只剩 qqMsgId / sendMediaToTG / tgBotDownloader / captionAboveMedia
     expect(calls[0][5]).toBe(msg.id)
     expect(typeof calls[0][6]).toBe('function')
-    expect(calls[0]).toHaveLength(7)
+    expect(calls[0][7]).toBeUndefined()
+    expect(calls[0][8]).toBe(false)
+    expect(calls[0]).toHaveLength(9)
     expect(mockChat.sendMessage).not.toHaveBeenCalled()
   })
 
@@ -1718,9 +1720,11 @@ describe('telegramSender', () => {
       // 昵称前置 UIN 定色圆点，号码不再挂在昵称后面
       expect(albumCaption).toContain(`${forwardColorEmoji('q1')}QQUser:`)
       expect(albumCaption).not.toContain('(q1)')
-      // caption 之后只有 qqMsgId / sendMediaToTG：MediaSender 不再收「文字头」参数，
-      // 昵称只可能出现在已经合成好的 caption 里（卡片失败才由 takeCaption 并进去）
-      expect(groupSpy.mock.calls[0]).toHaveLength(7)
+      // caption 之后只有 qqMsgId / sendMediaToTG / tgBotDownloader / captionAboveMedia：
+      // MediaSender 不再收「文字头」参数，但因退回文字头需置顶 caption（aboveMedia = true）
+      expect(groupSpy.mock.calls[0][7]).toBeUndefined()
+      expect(groupSpy.mock.calls[0][8]).toBe(true)
+      expect(groupSpy.mock.calls[0]).toHaveLength(9)
     })
 
     it('merges nickname and text into the media caption (one bubble, text above)', async () => {
@@ -1943,7 +1947,7 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
     expect(mediaCaption()).toBe('caption text')
   })
 
-  it('图+文字（图在前，QQ 默认）→ 2，文字仍在上', async () => {
+  it('图+文字（图在前，QQ 默认）→ 2，图片在上、文字在下', async () => {
     await sender.sendToTelegram(chat, {
       sender: { id: 'q1', name: 'QQUser' },
       content: [
@@ -1954,8 +1958,38 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
 
     expect(bubbles()).toBe(2)
     expect(chat.sendMessage).toHaveBeenCalledTimes(1)
-    expect(mediaParams().invert).toBe(true)
+    expect(mediaParams().invert).toBeUndefined()
     expect(mediaCaption()).toBe('caption text')
+  })
+
+  it('私聊好友 图+文字（图在前）→ 1，图片在上、文字在下（不加 invert）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: '2316954406', name: '槿～辰' },
+      content: [
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'text', data: { text: '太真实了' } },
+      ],
+    } as any, { id: 90, apiKey: 'k', flags: 0, qqChatType: 'private' }, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(chat.sendMessage).not.toHaveBeenCalled()
+    expect(mediaParams().invert).toBeUndefined()
+    expect(mediaCaption()).toBe('太真实了')
+  })
+
+  it('群聊关闭富头卡片（flags=1）时图前字后退回文字头 → 仍置顶 caption（invert: true）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'text', data: { text: '太真实了' } },
+      ],
+    } as any, { id: 1, apiKey: 'key', flags: 1, qqChatType: 'group' }, undefined, mode)
+
+    expect(bubbles()).toBe(1)
+    expect(mediaCaption()).toContain('QQUser:')
+    expect(mediaCaption()).toContain('太真实了')
+    expect(mediaParams().invert).toBe(true)
   })
 
   it('相册 3 张 → 2（卡片 1 + mediaGroup 1，不是 4）', async () => {
@@ -1977,7 +2011,7 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
     expect(mediaCaption()).toBe('')
   })
 
-  it('相册 3 张 + 文字 → 2，caption 只有正文', async () => {
+  it('相册 3 张 + 文字（图在前）→ 2，caption 只有正文且图片在上', async () => {
     await sender.sendToTelegram(chat, {
       sender: { id: 'q1', name: 'QQUser' },
       content: [
@@ -1991,6 +2025,22 @@ describe('telegramSender / QQ→TG 消息条数（纯文本 1 条，带媒体 = 
     expect(bubbles()).toBe(2)
     expect(chat.client.sendMediaGroup).toHaveBeenCalledTimes(1)
     expect(mediaCaption()).toBe('九宫格')
+    expect(mediaParams().invertMedia).toBeUndefined()
+  })
+
+  it('文字 + 相册 2 张（字在前）→ 2，caption 置顶（invertMedia: true）', async () => {
+    await sender.sendToTelegram(chat, {
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [
+        { type: 'text', data: { text: '图集' } },
+        { type: 'image', data: { file: pngBytes } },
+        { type: 'image', data: { file: pngBytes } },
+      ],
+    } as any, groupPair, undefined, mode)
+
+    expect(bubbles()).toBe(2)
+    expect(chat.client.sendMediaGroup).toHaveBeenCalledTimes(1)
+    expect(mediaCaption()).toBe('图集')
     expect(mediaParams().invertMedia).toBe(true)
   })
 
