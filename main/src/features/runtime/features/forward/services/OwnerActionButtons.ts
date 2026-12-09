@@ -233,25 +233,51 @@ function orDash(value?: string): string {
   return text || '（无）'
 }
 
-export function formatNewFriendNotice(params: { qqUserId: string, name?: string }): string {
+/** 格式化实例身份标签（多 QQ 账号场景下区分通知来源实例）。 */
+export function formatInstanceIdentityLabel(
+  instance?: { id?: number | string | null, qq?: { uin?: string | number | null, nickname?: string | null }, qqClient?: { uin?: string | number | null, nickname?: string | null } } | null,
+  qqClient?: { uin?: string | number | null, nickname?: string | null } | null,
+): string {
+  const id = instance?.id
+  const base = id !== undefined && id !== null && String(id).trim() !== ''
+    ? `实例 #${id}`
+    : '实例'
+  const rawNickname = qqClient?.nickname ?? instance?.qqClient?.nickname ?? instance?.qq?.nickname
+  const nickname = typeof rawNickname === 'string' ? rawNickname.trim() : ''
+  const rawUin = qqClient?.uin ?? instance?.qqClient?.uin ?? instance?.qq?.uin
+  const uinStr = rawUin !== undefined && rawUin !== null ? String(rawUin).trim() : ''
+  const uin = uinStr && uinStr !== '0' ? uinStr : ''
+  if (nickname && uin)
+    return `${base}（${nickname} / ${uin}）`
+  if (nickname)
+    return `${base}（${nickname}）`
+  if (uin)
+    return `${base}（${uin}）`
+  return base
+}
+
+export function formatNewFriendNotice(params: { qqUserId: string, name?: string, instanceLabel?: string }): string {
   return [
     '👤 【个人模式】发现新 QQ 好友：',
+    ...(params.instanceLabel ? [`实例: ${params.instanceLabel}`] : []),
     `QQ: ${params.qqUserId}`,
     `昵称: ${orDash(params.name)}`,
   ].join('\n')
 }
 
-export function formatNewGroupNotice(params: { qqGroupId: string, name?: string }): string {
+export function formatNewGroupNotice(params: { qqGroupId: string, name?: string, instanceLabel?: string }): string {
   return [
     '👥 【个人模式】发现新 QQ 群：',
+    ...(params.instanceLabel ? [`实例: ${params.instanceLabel}`] : []),
     `群号: ${params.qqGroupId}`,
     `群名: ${orDash(params.name)}`,
   ].join('\n')
 }
 
-export function formatFriendRequestNotice(params: { qqUserId: string, name?: string, comment?: string }): string {
+export function formatFriendRequestNotice(params: { qqUserId: string, name?: string, comment?: string, instanceLabel?: string }): string {
   return [
     '👤 收到好友申请',
+    ...(params.instanceLabel ? [`实例: ${params.instanceLabel}`] : []),
     `昵称: ${orDash(params.name)}`,
     `账号: ${params.qqUserId}`,
     `附言: ${orDash(params.comment)}`,
@@ -265,10 +291,12 @@ export function formatGroupRequestNotice(params: {
   groupName?: string
   comment?: string
   subType: 'add' | 'invite'
+  instanceLabel?: string
 }): string {
   const headline = params.subType === 'invite' ? '👥 收到入群邀请' : '👥 收到加群申请'
   return [
     headline,
+    ...(params.instanceLabel ? [`实例: ${params.instanceLabel}`] : []),
     `群号: ${params.qqGroupId}`,
     `群名: ${orDash(params.groupName)}`,
     `申请人: ${params.name ? `${params.name}（${params.qqUserId}）` : params.qqUserId}`,

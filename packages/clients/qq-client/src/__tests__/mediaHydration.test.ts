@@ -44,9 +44,13 @@ describe('needsMediaHydration', () => {
     })).toBe(false)
   })
 
-  it('只有 NapCat file id 的图片段需要补全', () => {
+  it('只有 NapCat file id 的图片段需要补全，非图片段（video/record/audio/file）不进水合', () => {
     expect(needsMediaHydration({ type: 'image', data: { file: 'ABC.image' } })).toBe(true)
-    expect(needsMediaHydration({ type: 'file', data: { file_id: '/app/napcat/tmp/a.pdf' } })).toBe(true)
+    expect(needsMediaHydration({ type: 'image', data: { file_id: 'ABC.image' } })).toBe(true)
+    expect(needsMediaHydration({ type: 'file', data: { file_id: '/app/napcat/tmp/a.pdf' } })).toBe(false)
+    expect(needsMediaHydration({ type: 'video', data: { file: 'v.mp4' } })).toBe(false)
+    expect(needsMediaHydration({ type: 'record', data: { file: 'r.amr' } })).toBe(false)
+    expect(needsMediaHydration({ type: 'audio', data: { file: 'a.mp3' } })).toBe(false)
   })
 
   it('非媒体段 / 空段直接跳过', () => {
@@ -148,5 +152,42 @@ describe('hydrateIncomingMedia', () => {
   it('segments 不是数组时不炸', () => {
     expect(segmentsNeedingHydration(undefined)).toEqual([])
     expect(normalizeSegmentMediaUrls(undefined)).toBe(0)
+  })
+
+  it('存在 apiClient.call 时优先用 get_file + retries:0 补全图片，超时后不写回迟到结果', async () => {
+    const call = mock().mockResolvedValue({
+      data: { url: 'https://gchat.qpic.cn/hydrated?a=1&amp;b=2', file: 'hydrated.jpg' },
+    })
+    const hydrateMessage = mock()
+    const seg: any = { type: 'image', data: { file: 'IMG_1.image' } }
+
+    const res = await hydrateIncomingMedia(
+      { apiClient: { call }, hydrateMessage } as any,
+      [seg],
+      loggerSpy(),
+      { timeoutMs: 2_000 },
+    )
+
+    expect(call).toHaveBeenCalledWith('get_file', { file: 'IMG_1.image' }, { timeout: 2_000, retries: 0 })
+    expect(hydrateMessage).not.toHaveBeenCalled()
+    expect(res.timedOut).toBe(false)
+    expect(seg.data.url).toBe('https://gchat.qpic.cn/hydrated?a=1&b=2')
+    expect(seg.data.file).toBe('hydrated.jpg')
+
+    // 超时后迟到回包不应覆盖原段数据
+    let resolveLate!: (v: any) => void
+    const lateCall = mock(() => new Promise(resolve => { resolveLate = resolve }))
+    const lateSeg: any = { type: 'image', data: { file: 'LATE.image' } }
+    const lateRes = await hydrateIncomingMedia(
+      { apiClient: { call: lateCall } } as any,
+      [lateSeg],
+      loggerSpy(),
+      { timeoutMs: 25 },
+    )
+    expect(lateRes.timedOut).toBe(true)
+    resolveLate({ url: 'https://gchat.qpic.cn/late.jpg', file: 'late.jpg' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(lateSeg.data.url).toBeUndefined()
+    expect(lateSeg.data.file).toBe('LATE.image')
   })
 })

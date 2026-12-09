@@ -67,13 +67,47 @@ describe('plugin-notifications', () => {
     expect(sent).toHaveLength(2)
     expect(sent[1].content).toContain('实例 #2')
 
-    // Restore on instance 2 -> sent; restore on instance 1 -> suppressed because latest loss on #1 was silent
+    // Restore on instance 2 -> sent; restore on instance 1 -> STILL sent because instance 1's initial disconnect was notified!
     await noticeHandler?.({ noticeType: 'connection-restored', instanceId: 2, timestamp: Date.now() })
     expect(sent).toHaveLength(3)
     expect(sent[2].content).toContain('实例 #2')
 
     await noticeHandler?.({ noticeType: 'connection-restored', instanceId: 1, timestamp: Date.now() })
-    expect(sent).toHaveLength(3)
+    expect(sent).toHaveLength(4)
+    expect(sent[3].content).toContain('实例 #1')
+    expect(sent[3].content).toContain('连接已恢复')
+  })
+
+  it('sends recovery alert even after repeated disconnects were suppressed by backoff', async () => {
+    const { ctx, sent, getNoticeHandler } = createMockContext()
+
+    await (plugin.install as any)(ctx, {
+      enabled: true,
+      adminTG: '999999',
+      cooldownMs: 60_000,
+    })
+
+    const noticeHandler = getNoticeHandler()
+    const now = Date.now()
+    // 1. Initial disconnect -> sent
+    await noticeHandler?.({ noticeType: 'connection-lost', instanceId: 10, timestamp: now })
+    expect(sent).toHaveLength(1)
+    expect(sent[0].content).toContain('连接已断开')
+
+    // 2. Repeated disconnects within backoff window -> suppressed, must NOT clear isNotifiedDown
+    await noticeHandler?.({ noticeType: 'connection-lost', instanceId: 10, timestamp: now + 100 })
+    await noticeHandler?.({ noticeType: 'connection-lost', instanceId: 10, timestamp: now + 200 })
+    expect(sent).toHaveLength(1)
+
+    // 3. Connection restored -> MUST still send recovery alert
+    await noticeHandler?.({ noticeType: 'connection-restored', instanceId: 10, timestamp: now + 300 })
+    expect(sent).toHaveLength(2)
+    expect(sent[1].content).toContain('✅')
+    expect(sent[1].content).toContain('连接已恢复')
+
+    // 4. Duplicate restore without a new disconnect -> suppressed
+    await noticeHandler?.({ noticeType: 'connection-restored', instanceId: 10, timestamp: now + 400 })
+    expect(sent).toHaveLength(2)
   })
 
   it('installs without global adminQQ/adminTG and notifies instance.owner via tgBot.sendText', async () => {

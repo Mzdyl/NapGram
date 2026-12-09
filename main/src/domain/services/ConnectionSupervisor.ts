@@ -134,6 +134,8 @@ export class ConnectionSupervisor {
     }
 
     this.initPromise = (async () => {
+      if (this.disposed)
+        return
       this.host.status = 'starting'
       this.host.log.debug('TG Bot 正在登录')
       const token = botToken ?? env.TG_BOT_TOKEN
@@ -145,6 +147,10 @@ export class ConnectionSupervisor {
           botToken: token,
           appName: 'NapGram',
         })
+        if (this.disposed) {
+          await (tgBot as any)?.disconnect?.().catch?.(() => {})
+          return
+        }
         this.host.tgBot = tgBot
       }
       else {
@@ -157,12 +163,20 @@ export class ConnectionSupervisor {
           botToken: token,
           appName: 'NapGram',
         })
+        if (this.disposed) {
+          await (tgBot as any)?.disconnect?.().catch?.(() => {})
+          return
+        }
         this.host.tgBot = tgBot
         this.host.botSessionId = tgBot.sessionId ?? 0
       }
       this.host.log.info('TG Bot ✓ 登录完成')
 
       await this.personalUserBotService.initIfNeeded()
+      if (this.disposed) {
+        await this.personalUserBotService.stop()
+        return
+      }
 
       // 并存模式：群聊 / 私聊走 NapCat（个人号协议），频道走 QQ 官方机器人 API。
       // 两者可同时存在，由 QQClientRouter 按聊天类型路由。
@@ -182,6 +196,10 @@ export class ConnectionSupervisor {
           // 不再把 backoff 压平成"每 5 秒刷一条 warn"。
           reconnect: { maxAttempts: 3, interval: RUNTIME_RECONNECT_BACKOFF.initialMs },
         })
+        if (this.disposed) {
+          await (napcatClient as any)?.logout?.().catch?.(() => {})
+          return
+        }
         this.napcatClient = napcatClient
       }
 
@@ -197,6 +215,12 @@ export class ConnectionSupervisor {
           sandbox: Boolean((env as any).QQ_OFFICIAL_SANDBOX),
           reconnect: { maxAttempts: 10, interval: 5000 },
         })
+        if (this.disposed) {
+          await (officialClient as any)?.logout?.().catch?.(() => {})
+          await (napcatClient as any)?.logout?.().catch?.(() => {})
+          this.napcatClient = undefined
+          return
+        }
       }
 
       if (!napcatClient && !officialClient) {
@@ -210,11 +234,23 @@ export class ConnectionSupervisor {
       this.host.qqClient = qqClient
 
       this.host.forwardPairs = await ForwardMapModel.load(this.host.id)
+      if (this.disposed) {
+        await (qqClient as any)?.logout?.().catch?.(() => {})
+        this.host.qqClient = undefined
+        this.napcatClient = undefined
+        return
+      }
       messageConverter.setInstance(this.host as any)
 
       try {
         const eventPublisher = getEventPublisher()
         await eventPublisher.publishInstanceStatus({ instanceId: this.host.id, status: 'starting' })
+        if (this.disposed) {
+          await (qqClient as any)?.logout?.().catch?.(() => {})
+          this.host.qqClient = undefined
+          this.napcatClient = undefined
+          return
+        }
         bridgeQQEvents(this.host.id, qqClient, eventPublisher, this.host.log, this.host as any)
       }
       catch (error) {
@@ -227,6 +263,12 @@ export class ConnectionSupervisor {
 
       if (officialClient) {
         await officialClient.login()
+        if (this.disposed) {
+          await (qqClient as any)?.logout?.().catch?.(() => {})
+          this.host.qqClient = undefined
+          this.napcatClient = undefined
+          return
+        }
         await this.syncQqBotSelfInfo(officialClient)
         this.host.log.info('QQ 官方机器人客户端 ✓ 初始化完成 (频道消息已启用)')
       }
@@ -234,21 +276,35 @@ export class ConnectionSupervisor {
       let napcatConnected = true
       if (napcatClient) {
         napcatConnected = await this.connectNapcat(napcatClient)
+        if (this.disposed) {
+          await (qqClient as any)?.logout?.().catch?.(() => {})
+          this.host.qqClient = undefined
+          this.napcatClient = undefined
+          return
+        }
         if (napcatConnected) {
           enableQQMediaDownloadDiagnostics(napcatClient, this.host.log)
           this.host.log.info('NapCat 客户端 ✓ 初始化完成')
         }
       }
 
+      if (this.disposed)
+        return
+
       if (napcatConnected) {
         await this.markRunning('startup')
       }
+
+      if (this.disposed)
+        return
 
       this.host.isInit = true
     })()
 
     this.initPromise
       .then(() => {
+        if (this.disposed)
+          return
         if (this.connectPhase === 'connected') {
           this.host.log.info('Instance ✓ 初始化完成')
         }
@@ -611,7 +667,7 @@ export class ConnectionSupervisor {
       }
     })
 
-    qqClient.on('connection:lost', async (event: any) => {
+    qqClient.on('connection:lost', async (event) => {
       this.lastRestoreNotice = undefined
       this.host.log.warn('NapCat connection lost:', event)
       this.host.isSetup = false
@@ -632,7 +688,7 @@ export class ConnectionSupervisor {
       }
     })
 
-    qqClient.on('connection:restored', async (event: any) => {
+    qqClient.on('connection:restored', async (event) => {
       this.host.log.info('NapCat connection restored:', event)
       this.host.isSetup = true
       await this.syncQqBotSelfInfo(qqClient)

@@ -146,6 +146,8 @@ export class QqLoginCommandHandler {
   private readonly loadQqBot: (qqBotId: number) => Promise<QqBotWebUiRow | undefined>
   private readonly saveQqBotToken: (qqBotId: number, token: string) => Promise<void>
   private readonly sessions = new Map<string, QqLoginSession>()
+  private readonly refreshingNonces = new Set<string>()
+  private reconnectInflight?: Promise<void>
 
   constructor(
     private readonly context: CommandContext,
@@ -165,6 +167,16 @@ export class QqLoginCommandHandler {
     const threadId = this.context.extractThreadId(msg, [])
     const rawArg = args[0]?.trim()
     const normalizedArg = rawArg?.toLowerCase()
+
+    if (normalizedArg === 'help' || normalizedArg === '-h' || normalizedArg === '--help') {
+      await this.sendPlainText(
+        msg.chat.id,
+        '用法：/qqlogin [WebUI_Token|refresh|status|force]\n- 无参数 / status：检查登录状态，未登录时发二维码\n- refresh：刷新登录二维码\n- force：强制获取新二维码\n- <WebUI_Token>：私聊 Bot 保存并验证 NapCat WebUI Token',
+        threadId,
+      )
+      return
+    }
+
     const isSubcommand = Boolean(normalizedArg && SUBCOMMANDS.has(normalizedArg))
     const argIsToken = Boolean(rawArg && !isSubcommand)
     const isPrivate = msg.chat.type === 'private'
@@ -198,36 +210,13 @@ export class QqLoginCommandHandler {
     const botRow = await this.resolveQqBotRow()
     const qqBotId = botRow?.id ?? this.context.instance.qqBotId ?? (this.context.instance as any).qq?.id
 
-    // Save token when provided in private Bot DM (never echo the token)
-    let token = botRow?.webuiToken?.trim() || ''
-    if (argIsToken && rawArg) {
-      if (qqBotId) {
-        try {
-          await this.saveQqBotToken(Number(qqBotId), rawArg)
-          const cachedQq = (this.context.instance as any).qq
-          if (cachedQq && typeof cachedQq === 'object') {
-            cachedQq.webuiToken = rawArg
-          }
-          token = rawArg
-          await this.sendPlainText(dmChatId, '✅ 已保存当前实例的 NapCat WebUI Token。')
-        }
-        catch (error) {
-          logger.warn(error, '[qqlogin] Failed to persist WebUI token')
-          token = rawArg
-          await this.sendPlainText(dmChatId, '⚠️ Token 保存到数据库失败，本次临时使用输入的 Token。')
-        }
-      }
-      else {
-        token = rawArg
-        await this.sendPlainText(dmChatId, '⚠️ 当前实例未关联 QqBot 记录，本次临时使用输入的 Token。')
-      }
+    const savedToken = botRow?.webuiToken?.trim() || ''
+    let candidateToken = argIsToken && rawArg ? rawArg : savedToken
+    if (!candidateToken && !qqBotId) {
+      candidateToken = process.env.NAPCAT_WEBUI_TOKEN?.trim() || ''
     }
 
-    if (!token) {
-      token = process.env.NAPCAT_WEBUI_TOKEN?.trim() || ''
-    }
-
-    if (!token) {
+    if (!candidateToken) {
       await this.sendPlainText(
         isPrivate ? dmChatId : msg.chat.id,
         '❌ 未配置当前实例的 NapCat WebUI Token，请私聊发送：/qqlogin <WebUI_Token>（首次输入后自动保存）',
@@ -239,7 +228,9 @@ export class QqLoginCommandHandler {
     const baseUrl
       = botRow?.webuiUrl?.trim()
         || deriveNapCatWebUiUrl(botRow?.wsUrl)
-        || process.env.NAPCAT_WEBUI_URL?.trim()
+        || (!qqBotId
+          ? (process.env.NAPCAT_WEBUI_URL?.trim() || deriveNapCatWebUiUrl(process.env.NAPCAT_WS_URL))
+          : undefined)
 
     if (!baseUrl) {
       await this.sendPlainText(
@@ -254,8 +245,30 @@ export class QqLoginCommandHandler {
     const name = String(botRow?.name || this.context.qqClient?.nickname || '').trim()
 
     try {
-      const status = await this.webUiClient.checkLoginStatus(baseUrl, token)
-      const session = this.createSession({ baseUrl, token, uin, name, dmChatId })
+      const status = await this.webUiClient.checkLoginStatus(baseUrl, candidateToken)
+
+      // Persist token ONLY AFTER checkLoginStatus succeeds (never echo the token)
+      if (argIsToken && rawArg) {
+        if (qqBotId) {
+          try {
+            await this.saveQqBotToken(Number(qqBotId), rawArg)
+            const cachedQq = (this.context.instance as any).qq
+            if (cachedQq && typeof cachedQq === 'object') {
+              cachedQq.webuiToken = rawArg
+            }
+            await this.sendPlainText(dmChatId, '✅ 已保存当前实例的 NapCat WebUI Token。')
+          }
+          catch (error) {
+            logger.warn(error, '[qqlogin] Failed to persist WebUI token')
+            await this.sendPlainText(dmChatId, '⚠️ Token 保存到数据库失败，本次临时使用输入的 Token。')
+          }
+        }
+        else {
+          await this.sendPlainText(dmChatId, '⚠️ 当前实例未关联 QqBot 记录，本次临时使用输入的 Token。')
+        }
+      }
+
+      const session = this.createSession({ baseUrl, token: candidateToken, uin, name, dmChatId })
 
       if (status.isLogin && status.coreReady !== false && normalizedArg !== 'force') {
         this.triggerReconnectIfNeeded()
@@ -269,7 +282,7 @@ export class QqLoginCommandHandler {
         let qrcodeurl = status.qrcodeurl || ''
         let restarting = false
         if (!qrcodeurl || normalizedArg === 'refresh' || normalizedArg === 'force') {
-          const refreshed = await this.webUiClient.refreshQrCode(baseUrl, token)
+          const refreshed = await this.webUiClient.refreshQrCode(baseUrl, candidateToken)
           qrcodeurl = refreshed.qrcodeurl || qrcodeurl
           restarting = Boolean(refreshed.restarting)
         }
@@ -296,9 +309,12 @@ export class QqLoginCommandHandler {
     catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       logger.warn(`[qqlogin] Failed to query NapCat WebUI: ${message}`)
+      const preservedNote = argIsToken && savedToken
+        ? '\nℹ️ 验证失败，原有已保存的 WebUI Token 未被覆盖。'
+        : ''
       await this.sendPlainText(
         isPrivate ? dmChatId : msg.chat.id,
-        `❌ 连接 NapCat WebUI 失败：${message}`,
+        `❌ 连接 NapCat WebUI 失败：${message}${preservedNote}`,
         isPrivate ? undefined : threadId,
       )
     }
@@ -345,17 +361,27 @@ export class QqLoginCommandHandler {
       }
 
       if (parsed.action === 'r') {
-        await this.safeAnswer(ctx, { text: '🔄 正在刷新二维码…' })
-        const refreshed = await this.webUiClient.refreshQrCode(session.baseUrl, session.token)
-        if (!refreshed.qrcodeurl) {
-          await this.sendPlainText(
-            session.dmChatId,
-            `❌ 刷新二维码失败${refreshed.restarting ? '（NapCat 正在重启中，请稍后重试）' : ''}。`,
-          )
+        if (this.refreshingNonces.has(session.nonce)) {
+          await this.safeAnswer(ctx, { text: '⏳ 正在刷新二维码，请勿重复点击…' })
           return true
         }
-        await this.sendQrPhoto(session, refreshed.qrcodeurl)
-        return true
+        this.refreshingNonces.add(session.nonce)
+        try {
+          await this.safeAnswer(ctx, { text: '🔄 正在刷新二维码…' })
+          const refreshed = await this.webUiClient.refreshQrCode(session.baseUrl, session.token)
+          if (!refreshed.qrcodeurl) {
+            await this.sendPlainText(
+              session.dmChatId,
+              `❌ 刷新二维码失败${refreshed.restarting ? '（NapCat 正在重启中，请稍后重试）' : ''}。`,
+            )
+            return true
+          }
+          await this.sendQrPhoto(session, refreshed.qrcodeurl)
+          return true
+        }
+        finally {
+          this.refreshingNonces.delete(session.nonce)
+        }
       }
 
       if (parsed.action === 'q' && parsed.uin) {
@@ -383,9 +409,14 @@ export class QqLoginCommandHandler {
 
   private async sendQrPhoto(session: QqLoginSession, qrcodeurl: string, loginError?: string): Promise<void> {
     const quickList = await this.webUiClient.getQuickLoginList(session.baseUrl, session.token)
-    const quickUin = session.uin
-      ? (quickList.includes(session.uin) ? session.uin : undefined)
-      : quickList[0]
+    let quickUin: string | undefined
+    if (session.uin) {
+      quickUin = quickList.includes(session.uin) ? session.uin : undefined
+    }
+    else {
+      const siblingUins = await this.getSiblingInstanceUins()
+      quickUin = quickList.find(u => !siblingUins.has(u))
+    }
     const pngBuffer = await this.renderQrPng(qrcodeurl)
 
     const buttons: AddTargetPickerButton[][] = [
@@ -513,13 +544,49 @@ export class QqLoginCommandHandler {
     await this.context.tgBot.sendText(normalizedChatId, text, params)
   }
 
+  private async getSiblingInstanceUins(): Promise<Set<string>> {
+    const uins = new Set<string>()
+    try {
+      const { instanceRegistry } = await import('../../../instance-registry.js')
+      const allInstances = instanceRegistry?.getAll?.() ?? []
+      for (const inst of allInstances) {
+        if (!inst || inst === this.context.instance || inst.id === this.context.instance.id)
+          continue
+        for (const raw of [(inst as any).qqClient?.uin, (inst as any).qq?.uin]) {
+          if (raw === undefined || raw === null)
+            continue
+          const str = String(raw).trim()
+          if (str && str !== '0')
+            uins.add(str)
+        }
+      }
+    }
+    catch {
+      // ignore if registry unavailable
+    }
+    return uins
+  }
+
   private triggerReconnectIfNeeded(): void {
-    const qqClient = this.context.qqClient
-    if (qqClient && typeof qqClient.login === 'function' && !qqClient.isConnected?.()) {
-      void qqClient.login().catch((err) => {
+    const qqClient = this.context.qqClient as any
+    if (!qqClient || qqClient.clientType !== 'napcat' || typeof qqClient.login !== 'function')
+      return
+    if (qqClient.isConnected?.())
+      return
+    if (this.reconnectInflight)
+      return
+
+    const pending = Promise.resolve()
+      .then(() => qqClient.login())
+      .catch((err) => {
         logger.debug(err, '[qqlogin] Immediate qqClient reconnect probe did not succeed yet')
       })
-    }
+      .finally(() => {
+        if (this.reconnectInflight === pending) {
+          this.reconnectInflight = undefined
+        }
+      })
+    this.reconnectInflight = pending
   }
 
   private async safeAnswer(

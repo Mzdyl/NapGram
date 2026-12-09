@@ -299,4 +299,75 @@ describe('instances API — webuiUrl / webuiToken persistence and secret masking
 
     await app.close()
   })
+
+  it('persists wsToken / officialAppId / officialAppSecret on POST/PUT without clobbering secrets when omitted, and returns 500 on unexpected PUT failure', async () => {
+    state.instanceRow = { id: 10, qqBotId: 55 }
+    const app = await buildApp()
+
+    const postRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/instances',
+      payload: {
+        owner: '12345',
+        qqBot: {
+          type: 'napcat',
+          wsUrl: 'ws://127.0.0.1:3001',
+          wsToken: 'ws-secret-1',
+          officialAppId: 'app-1',
+          officialAppSecret: 'app-sec-1',
+        },
+      },
+    })
+    expect(postRes.statusCode).toBe(200)
+    expect(state.insertedQqBots[0]).toMatchObject({
+      wsToken: 'ws-secret-1',
+      officialAppId: 'app-1',
+      officialAppSecret: 'app-sec-1',
+    })
+
+    const putWithSecrets = await app.inject({
+      method: 'PUT',
+      url: '/api/admin/instances/10',
+      payload: {
+        qqBot: {
+          type: 'qqofficial',
+          wsToken: 'ws-secret-2',
+          officialAppId: 'app-2',
+          officialAppSecret: 'app-sec-2',
+        },
+      },
+    })
+    expect(putWithSecrets.statusCode).toBe(200)
+    expect(state.updatedQqBots[0]).toMatchObject({
+      wsToken: 'ws-secret-2',
+      officialAppId: 'app-2',
+      officialAppSecret: 'app-sec-2',
+    })
+
+    const putOmitSecrets = await app.inject({
+      method: 'PUT',
+      url: '/api/admin/instances/10',
+      payload: {
+        qqBot: {
+          type: 'qqofficial',
+          wsToken: null,
+          officialAppSecret: '',
+        },
+      },
+    })
+    expect(putOmitSecrets.statusCode).toBe(200)
+    expect('wsToken' in state.updatedQqBots[1]).toBe(false)
+    expect('officialAppSecret' in state.updatedQqBots[1]).toBe(false)
+
+    // Unexpected error in PUT returns 500 (not 404)
+    logAuditMock.mockRejectedValueOnce(new Error('audit db down'))
+    const putErr = await app.inject({
+      method: 'PUT',
+      url: '/api/admin/instances/10',
+      payload: { workMode: 'group' },
+    })
+    expect(putErr.statusCode).toBe(500)
+
+    await app.close()
+  })
 })

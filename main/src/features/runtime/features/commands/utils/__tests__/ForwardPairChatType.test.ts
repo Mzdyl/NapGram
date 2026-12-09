@@ -163,6 +163,14 @@ describe('forwardPairChatType', () => {
     expect(forwardMap.findByTG).toHaveBeenCalledWith(-10040004, undefined, false)
   })
 
+  it('returns undefined safely when forwardMap is missing findByTG or findByQQ', async () => {
+    await expect(findPairByTGWithChatType(undefined as any, -10040004, undefined, false)).resolves.toBeUndefined()
+    await expect(findPairByTGWithChatType({} as any, -10040004, undefined, false)).resolves.toBeUndefined()
+    await expect(findPairByQQWithChatType(undefined as any, 7, 20002, 'group')).resolves.toBeUndefined()
+    await expect(findPairByQQWithChatType({} as any, 7, 20002, 'group')).resolves.toBeUndefined()
+    expect(db.execute).not.toHaveBeenCalled()
+  })
+
   it('returns undefined when no TG pair exists', async () => {
     const forwardMap = createForwardMap({ findByTG: mock().mockReturnValue(undefined) })
 
@@ -449,5 +457,17 @@ describe('applyTgChatMigration', () => {
 
     expect(db.execute).not.toHaveBeenCalled()
     expect(outcome).toEqual({ updated: [], failed: [] })
+  })
+
+  it('传 instanceId 时在 SELECT 中按 instanceId 过滤', async () => {
+    oldRows([{ id: 10, instanceId: 7, qqRoomId: '20002', qqChatType: 'group' }])
+    const updatePair = mock().mockResolvedValue({ id: 10 })
+
+    const outcome = await mod.applyTgChatMigration({} as any, '-123456', '-1001234567890', { updatePair, instanceId: 7 })
+
+    expect(outcome.updated).toHaveLength(1)
+    const sqlArg = db.execute.mock.calls[0][0]
+    expect(sqlArg.strings.join(' ')).toContain('"instanceId"')
+    expect(sqlArg.values).toEqual([-123456n, 7])
   })
 })

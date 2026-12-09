@@ -5,6 +5,8 @@ import path from 'node:path'
 import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { resolveSelfQqUin } from '../senders/TelegramSender.js'
+import { formatInstanceIdentityLabel } from './OwnerActionButtons.js'
+import { isPairInactive } from './PairLifecycleService.js'
 
 const logger = getLogger('UnboundGroupAlert')
 
@@ -332,6 +334,59 @@ export class UnboundGroupAlertService {
     return displayName
   }
 
+  private async getSiblingInstances(): Promise<any[]> {
+    try {
+      const { instanceRegistry } = await import('../../../instance-registry.js')
+      const all = instanceRegistry?.getAll?.() ?? []
+      const selfId = Number(this.instance.id)
+      return (all as any[]).filter(inst => inst && Number(inst.id) !== selfId && inst.status !== 'stopped')
+    }
+    catch {
+      return []
+    }
+  }
+
+  private isSiblingQqSender(senderId: string, siblings: any[]): boolean {
+    const normalized = senderId.trim()
+    if (!normalized || normalized === '0')
+      return false
+    for (const inst of siblings) {
+      const candidates = [inst?.qqClient?.uin, inst?.qq?.uin, inst?.qqUin]
+      for (const raw of candidates) {
+        const uin = raw !== undefined && raw !== null ? String(raw).trim() : ''
+        if (uin && uin !== '0' && uin === normalized)
+          return true
+      }
+    }
+    return false
+  }
+
+  private isGroupBoundBySibling(qqRoomId: string, siblings: any[]): boolean {
+    for (const inst of siblings) {
+      const map = inst?.forwardPairs
+      if (!map)
+        continue
+      let pair: any
+      if (typeof map.findByQQ === 'function') {
+        pair = map.findByQQ({ type: 'group', id: qqRoomId })
+          ?? map.findByQQ(qqRoomId)
+      }
+      if (!pair && typeof map.getAll === 'function') {
+        const all = map.getAll()
+        if (Array.isArray(all)) {
+          pair = all.find((p: any) =>
+            p
+            && String(p.qqRoomId) === qqRoomId
+            && (p.qqChatType === undefined || p.qqChatType === null || p.qqChatType === 'group'),
+          )
+        }
+      }
+      if (pair && !isPairInactive(pair))
+        return true
+    }
+    return false
+  }
+
   async evaluate(msg: UnifiedMessage): Promise<UnboundGroupAlert | null> {
     if (!msg || msg.chat?.type !== 'group')
       return null
@@ -340,12 +395,19 @@ export class UnboundGroupAlertService {
     if (!qqRoomId)
       return null
 
+    const siblings = await this.getSiblingInstances()
+    if (this.isSiblingQqSender(String(msg.sender?.id ?? ''), siblings))
+      return null
+
     await this.ensureLoaded()
     if (this.isIgnored(qqRoomId))
       return null
 
     const trigger = this.detectTrigger(msg)
     if (!trigger)
+      return null
+
+    if ((trigger.kind === 'at-all' || trigger.kind === 'keyword') && this.isGroupBoundBySibling(qqRoomId, siblings))
       return null
 
     const current = this.now()
@@ -373,8 +435,10 @@ export class UnboundGroupAlertService {
         ? '@全体成员'
         : `命中关键词「${trigger.keyword}」`
 
+    const instanceLabel = formatInstanceIdentityLabel(this.instance as any, this.qqClient as any)
     const text = [
       `🔔 未绑定 QQ 群提醒（${reasonLabel}）`,
+      `🤖 账号：${instanceLabel}`,
       `📍 群聊：${groupName} (${qqRoomId})`,
       `👤 发送者：${senderName} (${senderId})`,
       `💬 内容：${preview}`,

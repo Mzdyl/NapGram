@@ -40,6 +40,7 @@ export type RichHeaderChatType = 'group' | 'private' | 'channel' | 'stranger'
  * 错误码，日志里才说得清是"没这个人"还是"RPC 挂了"。
  */
 export interface RichHeaderProfileClient {
+  uin?: string | number | bigint
   getGroupMemberInfo?: (groupId: string, userId: string) => Promise<any>
   getFriendInfo?: (uin: string) => Promise<{ id: string, name: string, remark?: string } | null>
   getUserInfo?: (userId: string) => Promise<any>
@@ -53,6 +54,10 @@ export interface RichHeaderProfileInput {
   roomId?: string | null
   /** 目标用户 QQ 号。 */
   userId: string
+  /** 所属实例 ID（多实例缓存隔离前缀）。 */
+  instanceId?: string | number
+  /** 配对 apiKey（多实例缓存隔离前缀兜底）。 */
+  apiKey?: string
 }
 
 export interface RichHeaderView {
@@ -205,8 +210,25 @@ const viewCache = new TTLCache<string, Promise<RichHeaderView>>(VIEW_TTL_MS)
 const memberInfoCache = new TTLCache<string, any>(PROFILE_TTL_MS)
 const strangerInfoCache = new TTLCache<string, any>(PROFILE_TTL_MS)
 
-function richHeaderCacheKey(chatType: RichHeaderChatType, roomId: string, userId: string): string {
-  return `${chatType}:${roomId}:${userId}`
+function resolveCacheScope(
+  client: RichHeaderProfileClient,
+  input?: Pick<RichHeaderProfileInput, 'instanceId' | 'apiKey'>,
+): string {
+  if (input?.instanceId !== undefined && input.instanceId !== null && String(input.instanceId).trim() !== '')
+    return `inst:${String(input.instanceId).trim()}`
+  if (input?.apiKey && input.apiKey.trim() !== '')
+    return `key:${input.apiKey.trim().toLowerCase()}`
+  const clientUin = (client as any)?.uin
+  if (clientUin !== undefined && clientUin !== null) {
+    const normalized = String(clientUin).trim()
+    if (normalized && normalized !== '0')
+      return `uin:${normalized}`
+  }
+  return 'default'
+}
+
+function richHeaderCacheKey(scope: string, chatType: RichHeaderChatType, roomId: string, userId: string): string {
+  return `${scope}:${chatType}:${roomId}:${userId}`
 }
 
 /** 测试 / 手动刷新用：清空三张缓存。 */
@@ -217,8 +239,13 @@ export function clearRichHeaderCaches(): void {
 }
 
 /** 群成员资料：1 小时缓存。空结果（不是群成员）不进缓存，避免新成员进群后看不到资料。 */
-async function getCachedMemberInfo(client: RichHeaderProfileClient, roomId: string, userId: string): Promise<any> {
-  const key = `${roomId}:${userId}`
+async function getCachedMemberInfo(
+  client: RichHeaderProfileClient,
+  scope: string,
+  roomId: string,
+  userId: string,
+): Promise<any> {
+  const key = `${scope}:${roomId}:${userId}`
   const cached = memberInfoCache.get(key)
   if (cached !== undefined)
     return cached
@@ -235,8 +262,13 @@ async function getCachedMemberInfo(client: RichHeaderProfileClient, roomId: stri
 }
 
 /** 陌生人资料：1 小时缓存，失败照旧降级成 `null`（与旧行为一致，只是不再每条消息问一次）。 */
-async function getCachedStrangerInfo(client: RichHeaderProfileClient, userId: string): Promise<any> {
-  const cached = strangerInfoCache.get(userId)
+async function getCachedStrangerInfo(
+  client: RichHeaderProfileClient,
+  scope: string,
+  userId: string,
+): Promise<any> {
+  const key = `${scope}:${userId}`
+  const cached = strangerInfoCache.get(key)
   if (cached !== undefined)
     return cached
 
@@ -246,7 +278,7 @@ async function getCachedStrangerInfo(client: RichHeaderProfileClient, userId: st
   try {
     const info = await client.getUserInfo(userId)
     if (info)
-      strangerInfoCache.set(userId, info)
+      strangerInfoCache.set(key, info)
     return info
   }
   catch (error) {
@@ -283,13 +315,14 @@ export async function loadRichHeaderView(
   const rawChatType = normalizeRichHeaderChatType(input.chatType)
   // 没有会话 id 就没有群/好友可查，只能走陌生人资料。
   const chatType: RichHeaderChatType = roomId ? rawChatType : 'stranger'
-  const key = richHeaderCacheKey(chatType, roomId, input.userId)
+  const scope = resolveCacheScope(client, input)
+  const key = richHeaderCacheKey(scope, chatType, roomId, input.userId)
 
   const cached = viewCache.get(key)
   if (cached)
     return cached
 
-  const pending = fetchRichHeaderView(client, { ...input, roomId }, chatType).catch((error) => {
+  const pending = fetchRichHeaderView(client, { ...input, roomId }, chatType, scope).catch((error) => {
     viewCache.delete(key)
     throw error
   })
@@ -306,8 +339,9 @@ export async function loadRichHeaderView(
 export async function loadRichHeaderStrangerView(
   client: RichHeaderProfileClient,
   userId: string,
+  options?: Pick<RichHeaderProfileInput, 'instanceId' | 'apiKey'>,
 ): Promise<RichHeaderView> {
-  return loadRichHeaderView(client, { chatType: 'stranger', roomId: '', userId })
+  return loadRichHeaderView(client, { chatType: 'stranger', roomId: '', userId, ...options })
 }
 
 /**
@@ -324,6 +358,7 @@ async function fetchRichHeaderView(
   client: RichHeaderProfileClient,
   input: RichHeaderProfileInput,
   chatType: RichHeaderChatType,
+  scope: string,
 ): Promise<RichHeaderView> {
   const isPrivate = chatType === 'private'
   const isStrangerOnly = chatType === 'stranger'
@@ -334,7 +369,7 @@ async function fetchRichHeaderView(
   let degraded = false
   if (!isPrivate && !isStrangerOnly) {
     try {
-      memberInfo = await getCachedMemberInfo(client, roomId, userId)
+      memberInfo = await getCachedMemberInfo(client, scope, roomId, userId)
     }
     catch (error) {
       // 适配器把 retcode 吞成 null 是一种失败，抛出来是另一种，两种都只降级不致命。
@@ -355,7 +390,7 @@ async function fetchRichHeaderView(
   // 私聊：好友没有群成员信息，改用好友资料；好友资料拿不到时才补陌生人信息。
   const friendInfo = isPrivate ? await getFriendInfoSafe(client, userId) : null
 
-  const strangerInfo = await getCachedStrangerInfo(client, userId)
+  const strangerInfo = await getCachedStrangerInfo(client, scope, userId)
 
   const card = pickText(memberInfo?.card)
   const remark = pickText(friendInfo?.remark, strangerInfo?.remark)

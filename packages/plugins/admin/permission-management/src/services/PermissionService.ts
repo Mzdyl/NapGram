@@ -87,18 +87,11 @@ export class PermissionService {
       return PermissionLevel.ADMIN
     }
 
-    // 3. 检查缓存
+    // 3. 检查缓存（只查当前目标作用域，避免全局缓存提前短路实例级覆盖）
     const cacheKey = `${userId}:${targetInstanceId}`
     const cached = this.getCached(cacheKey)
     if (cached) {
       return cached.permissionLevel
-    }
-
-    if (targetInstanceId !== GLOBAL_INSTANCE_ID) {
-      const globalCached = this.getCached(`${userId}:${GLOBAL_INSTANCE_ID}`)
-      if (globalCached) {
-        return globalCached.permissionLevel
-      }
     }
 
     // 4. 从数据库查询（优先实例权限，其次全局权限）
@@ -137,6 +130,11 @@ export class PermissionService {
       }
 
       if (targetInstanceId !== GLOBAL_INSTANCE_ID) {
+        const globalCached = this.getCached(`${userId}:${GLOBAL_INSTANCE_ID}`)
+        if (globalCached) {
+          return globalCached.permissionLevel
+        }
+
         const globalResult = await db
           .select()
           .from(userPermissions)
@@ -314,6 +312,25 @@ export class PermissionService {
     instanceId?: number
   ): Promise<boolean> {
     const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
+
+    // 检查操作者与目标用户权限层级（与 grantPermission 保持一致）
+    const operatorLevel = await this.getPermissionLevel(operatorId, targetInstanceId)
+    const targetLevel = await this.getPermissionLevel(targetUserId, targetInstanceId)
+
+    if (operatorLevel > PermissionLevel.ADMIN) {
+      this.logger.warn(`User ${operatorId} with level ${operatorLevel} tried to revoke permission`)
+      return false
+    }
+
+    if (operatorLevel > targetLevel) {
+      this.logger.warn(`User ${operatorId} tried to revoke higher permission than they have`)
+      return false
+    }
+
+    if (targetLevel === PermissionLevel.SUPER_ADMIN && !this.isSystemOwner(operatorId)) {
+      this.logger.warn(`Non-owner ${operatorId} tried to revoke SUPER_ADMIN permission`)
+      return false
+    }
 
     try {
       const db = this.db

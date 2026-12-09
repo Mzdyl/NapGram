@@ -1,7 +1,7 @@
 import type { InputPeerLike, InputText, User } from '@mtcute/core'
 import { getMarkedPeerId, Message } from '@mtcute/core'
 import { Dispatcher } from '@mtcute/dispatcher'
-import { HttpProxyTcpTransport, SocksProxyTcpTransport, TelegramClient } from '@mtcute/bun'
+import { HttpProxyTcpTransport, SocksProxyTcpTransport, SqliteStorage, TelegramClient } from '@mtcute/bun'
 import { runtimeFileIO } from '@napgram/runtime-kit'
 import {
   getTelegramClientDependencies,
@@ -256,7 +256,20 @@ export default class Telegram {
     // inside this database, so a shared file makes every instance collapse onto
     // the same account (last writer wins).
     const defaultStorage = joinPath(dataDir, `session-${this.session.dbId ?? 'new'}.db`)
-    const finalStorage = storage || defaultStorage
+    const rawStorage = storage || defaultStorage
+    let finalStorage: any = rawStorage
+    if (typeof rawStorage === 'string' && typeof SqliteStorage === 'function') {
+      const sqliteStorage = new SqliteStorage(rawStorage)
+      ;(sqliteStorage as any).driver?.onLoad?.((db: any) => {
+        try {
+          db?.exec?.('PRAGMA journal_size_limit = 4194304; PRAGMA wal_autocheckpoint = 1000;')
+        }
+        catch (pragmaErr) {
+          this.logger.warn('Failed to configure SQLite WAL pragmas:', pragmaErr)
+        }
+      })
+      finalStorage = sqliteStorage
+    }
     const proxyTransport = this.createProxyTransport()
 
     try {
@@ -305,6 +318,7 @@ export default class Telegram {
     }
     catch (err) {
       bot.logger.error(authMode === 'user' ? 'TG User 登录失败' : 'TG Bot 登录失败', err)
+      await (bot.client as any).destroy?.().catch?.(() => {})
       throw err
     }
 
@@ -325,12 +339,11 @@ export default class Telegram {
 
     if (this.existedBots[sessionId]) {
       const cached = this.existedBots[sessionId]
-      // QR 登录意味着要重新走一遍授权：只有已经真正登录成功的缓存实例才可以直接复用,
-      // 否则上一次失败/中断的实例会让重试永远拿不到新的二维码。
-      if (!qrCodeHandler || cached.isOnline) {
+      if (!qrCodeHandler) {
         return cached
       }
       delete this.existedBots[sessionId]
+      await cached.disconnect().catch(() => {})
     }
 
     if (!qrCodeHandler) {
@@ -360,14 +373,24 @@ export default class Telegram {
       const phoneOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.phone : undefined
       const codeOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.code : undefined
       const passwordOpt = typeof botTokenOrOptions === 'object' ? botTokenOrOptions.password : undefined
+      const isHeadlessUser = authMode === 'user' && !phoneOpt && !qrCodeHandler
+      const effectivePhone = phoneOpt ?? (isHeadlessUser
+        ? () => Promise.reject(new Error('Telegram UserBot session invalid or expired (interactive phone login disabled)'))
+        : undefined)
+      const effectiveCode = codeOpt ?? (isHeadlessUser
+        ? () => Promise.reject(new Error('Telegram UserBot session invalid or expired (interactive code login disabled)'))
+        : undefined)
+      const effectivePassword = passwordOpt ?? ((isHeadlessUser || Boolean(qrCodeHandler))
+        ? () => Promise.reject(new Error('2FA password required'))
+        : undefined)
 
       try {
         bot.logger.info(authMode === 'user' ? '开始登录 TG User（已有 session）' : '开始登录 TG Bot（已有 session）')
         await bot.client.start({
           ...(effectiveBotToken ? { botToken: effectiveBotToken } : {}),
-          ...(phoneOpt ? { phone: phoneOpt } : {}),
-          ...(codeOpt ? { code: codeOpt } : {}),
-          ...(passwordOpt ? { password: passwordOpt } : {}),
+          ...(effectivePhone ? { phone: effectivePhone } : {}),
+          ...(effectiveCode ? { code: effectiveCode } : {}),
+          ...(effectivePassword ? { password: effectivePassword } : {}),
           ...(qrCodeHandler ? { qrCodeHandler } : {}),
           ...(abortSignal ? { abortSignal } : {}),
         })
@@ -380,11 +403,7 @@ export default class Telegram {
         if (Telegram.existedBots[resolvedSessionId] === bot) {
           delete Telegram.existedBots[resolvedSessionId]
         }
-        if (qrCodeHandler) {
-          // 二维码流程失败/中断时释放掉这个半登录实例，避免它占着 sqlite 句柄、
-          // 也避免下一次 QR 登录命中一个尚未授权的缓存实例。
-          await bot.client.destroy().catch(() => {})
-        }
+        await (bot.client as any).destroy?.().catch?.(() => {})
         throw err
       }
       await bot.config()
@@ -581,9 +600,10 @@ export default class Telegram {
 
     const key = `${chatId}:${messageId}`
     const prev = this.userReactionState.get(key) ?? new Set<string>()
+    const nextState = isMin ? new Set<string>([...prev, ...current]) : current
     this.userReactionState.delete(key)
-    if (current.size > 0) {
-      this.userReactionState.set(key, current)
+    if (nextState.size > 0) {
+      this.userReactionState.set(key, nextState)
       while (this.userReactionState.size > USER_REACTION_CACHE_MAX) {
         const oldest = this.userReactionState.keys().next()
         if (oldest.done)
@@ -593,7 +613,7 @@ export default class Telegram {
     }
 
     const added = Array.from(current).filter(emoji => !prev.has(emoji))
-    const removed = Array.from(prev).filter(emoji => !current.has(emoji))
+    const removed: string[] = isMin ? [] : Array.from(prev).filter(emoji => !current.has(emoji))
     if (added.length === 0 && removed.length === 0)
       return
 
@@ -675,6 +695,18 @@ export default class Telegram {
     return await this.client.sendText(chatId as any, text, params)
   }
 
+  public async getMessages(chatId: number | string, messageIds: number | number[]) {
+    return await this.client.getMessages(chatId as any, messageIds as any)
+  }
+
+  public async editMessage(params: { chatId: number | string, message: number, text: any }) {
+    return await this.client.editMessage({
+      chatId: params.chatId as any,
+      message: params.message,
+      text: params.text,
+    })
+  }
+
   /**
    * 下载媒体文件
    * @param media 媒体对象或 Message
@@ -749,11 +781,13 @@ export default class Telegram {
    */
   public async downloadProfilePhoto(userId: InputPeerLike): Promise<Uint8Array | null> {
     try {
-      const chat = await this.client.getChat(userId)
-      if (!chat.photo) {
+      const peer = typeof (this.client as any).getPeer === 'function'
+        ? await (this.client as any).getPeer(userId)
+        : await this.client.getChat(userId)
+      if (!peer?.photo) {
         return null
       }
-      const result = await this.client.downloadAsBuffer(chat.photo.big as any)
+      const result = await this.client.downloadAsBuffer(peer.photo.big as any)
       return result
     }
     catch (error) {
@@ -768,7 +802,12 @@ export default class Telegram {
   public async disconnect() {
     this.logger.info('Disconnecting from Telegram...')
     try {
-      await this.client.disconnect()
+      if (typeof (this.client as any).destroy === 'function') {
+        await (this.client as any).destroy()
+      }
+      else {
+        await this.client.disconnect()
+      }
       this.me = undefined
       this.userReactionState.clear()
       this.logger.info('Disconnected successfully')

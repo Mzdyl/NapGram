@@ -148,7 +148,6 @@ const plugin = definePlugin({
 
                 if (now - state.lastNotifyTime < requiredWait) {
                     ctx.logger.debug(`Notification suppressed for instance #${instanceId} (Backoff: Level ${state.backoffLevel}, Wait ${requiredWait}ms)`);
-                    state.isNotifiedDown = false;
                     return;
                 }
 

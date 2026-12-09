@@ -21,14 +21,14 @@
 /** 补全预算：8s（NapCat get_file 单次就够久，不要 30s×4）。 */
 export const MEDIA_HYDRATION_TIMEOUT_MS = 8_000
 
-const HYDRATABLE_TYPES = new Set(['image', 'video', 'record', 'audio', 'file'])
+const HYDRATABLE_TYPES = new Set(['image'])
 
 export interface MediaHydrationLogger {
   debug?(message: any, ...args: any[]): void
   warn?(message: any, ...args: any[]): void
 }
 
-/** 只依赖 NapLink 的 hydrateMessage，便于单测注入。 */
+/** 只依赖 NapLink 的 hydrateMessage（运行时可选探测 apiClient.call），便于单测注入。 */
 export interface MediaHydrationClient {
   hydrateMessage?: (message: any[]) => Promise<unknown> | unknown
 }
@@ -121,12 +121,59 @@ export async function hydrateIncomingMedia(
   if (pending.length === 0)
     return result
 
+  const timeoutMs = options.timeoutMs ?? MEDIA_HYDRATION_TIMEOUT_MS
+  const apiCall = (client as any)?.apiClient?.call
+
+  if (typeof apiCall === 'function') {
+    let timedOut = false
+    const hydrateViaApiClient = Promise.all(pending.map(async (seg) => {
+      const file = String(seg?.data?.file ?? seg?.data?.file_id ?? '').trim()
+      if (!file)
+        return
+      const res = await apiCall.call((client as any).apiClient, 'get_file', { file }, {
+        timeout: timeoutMs,
+        retries: 0,
+      })
+      if (timedOut)
+        return
+      const payload = (res && typeof res === 'object' && res.data && typeof res.data === 'object')
+        ? res.data
+        : res
+      if (!payload || typeof payload !== 'object')
+        return
+      if (typeof payload.url === 'string' && payload.url.trim()) {
+        seg.data.url = payload.url.trim().replace(/&amp;/g, '&')
+      }
+      if (typeof payload.file === 'string' && payload.file.trim()) {
+        seg.data.file = payload.file.trim().replace(/&amp;/g, '&')
+      }
+    }))
+    void hydrateViaApiClient.catch(() => {})
+
+    try {
+      await withTimeout(
+        hydrateViaApiClient,
+        timeoutMs,
+        `hydrateMedia(${pending.length} segment(s))`,
+      )
+    }
+    catch (error: any) {
+      result.timedOut = /timed out/i.test(String(error?.message ?? ''))
+      if (result.timedOut)
+        timedOut = true
+      logger?.warn?.(
+        `[qq-hydration] skipped media hydration for ${pending.length} segment(s) after ${timeoutMs}ms: `
+        + `${error?.message ?? error}`,
+      )
+    }
+    return result
+  }
+
   if (!client || typeof client.hydrateMessage !== 'function') {
     logger?.debug?.('[qq-hydration] client has no hydrateMessage, keeping event urls as-is')
     return result
   }
 
-  const timeoutMs = options.timeoutMs ?? MEDIA_HYDRATION_TIMEOUT_MS
   try {
     await withTimeout(
       Promise.resolve(client.hydrateMessage(pending)),

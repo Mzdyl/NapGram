@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import * as pathUtils from '../../../shared/utils/path.js'
+import { bunEnv } from '../../../shared/utils/runtime.js'
 import Fastify from 'fastify'
 import { registerFileManagerRoutes } from '../fileManager.js'
 
@@ -449,5 +453,81 @@ describe('fileManager Routes', () => {
 
     expect(response.statusCode).toBe(500)
     expect(JSON.parse(response.payload).error).toBe('quota')
+  })
+
+  it('blocks protected session-<id>.db files across list, read, download, delete, and upload', async () => {
+    ioMocks.readdir.mockResolvedValue(['notes.txt', 'session-1.db', 'session-2.db-wal'])
+    ioMocks.stat.mockResolvedValue(fakeStats({ size: 5 }))
+
+    const listRes = await app.inject({ method: 'GET', url: '/api/files/list?path=/' })
+    expect(listRes.statusCode).toBe(200)
+    const listedNames = JSON.parse(listRes.payload).files.map((f: any) => f.name)
+    expect(listedNames).toEqual(['notes.txt'])
+
+    const readRes = await app.inject({ method: 'GET', url: '/api/files/read?path=session-1.db' })
+    expect(readRes.statusCode).toBe(403)
+
+    const dlRes = await app.inject({ method: 'GET', url: '/api/files/download?path=session-12.db-wal' })
+    expect(dlRes.statusCode).toBe(403)
+
+    const delRes = await app.inject({ method: 'DELETE', url: '/api/files/delete', payload: { path: 'session-3.db' } })
+    expect(delRes.statusCode).toBe(403)
+
+    const boundary = '----napgramtest'
+    const body = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="file"; filename="session-9.db"',
+      'Content-Type: application/octet-stream',
+      '',
+      'sqlite',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n')
+    const upRes = await app.inject({
+      method: 'POST',
+      url: '/api/files/upload?path=/',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: body,
+    })
+    expect(upRes.statusCode).toBe(403)
+  })
+
+  it('rejects symlinks resolving outside DATA_ROOT, sanitizes Content-Disposition, rejects oversized downloads, and streams real files', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fm-root-'))
+    const outsideDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fm-outside-'))
+    const prevRoot = bunEnv.FILE_MANAGER_ROOT
+    bunEnv.FILE_MANAGER_ROOT = tmpRoot
+
+    try {
+      const secretOutside = path.join(outsideDir, 'secret.txt')
+      await fs.promises.writeFile(secretOutside, 'top-secret')
+      await fs.promises.symlink(secretOutside, path.join(tmpRoot, 'escape-link.txt'))
+
+      const realFile = path.join(tmpRoot, 'real"file.bin')
+      await fs.promises.writeFile(realFile, 'streamed-payload')
+
+      // Symlink escaping DATA_ROOT must be denied via realpath check
+      const escapeRes = await app.inject({ method: 'GET', url: '/api/files/read?path=escape-link.txt' })
+      expect(escapeRes.statusCode).toBe(403)
+      expect(JSON.parse(escapeRes.payload).error).toContain('symlink')
+
+      // Oversized download -> 413
+      ioMocks.stat.mockResolvedValueOnce(fakeStats({ size: 250 * 1024 * 1024 }))
+      const hugeRes = await app.inject({ method: 'GET', url: '/api/files/download?path=real%22file.bin' })
+      expect(hugeRes.statusCode).toBe(413)
+
+      // Streaming real file with sanitized Content-Disposition header
+      ioMocks.stat.mockResolvedValueOnce(fakeStats({ size: 16 }))
+      const dlRes = await app.inject({ method: 'GET', url: '/api/files/download?path=real%22file.bin' })
+      expect(dlRes.statusCode).toBe(200)
+      expect(dlRes.headers['content-disposition']).toContain('attachment; filename="real_file.bin"')
+      expect(dlRes.payload).toBe('streamed-payload')
+      expect(ioMocks.readBytes).not.toHaveBeenCalled()
+    }
+    finally {
+      bunEnv.FILE_MANAGER_ROOT = prevRoot
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true })
+      await fs.promises.rm(outsideDir, { recursive: true, force: true })
+    }
   })
 })

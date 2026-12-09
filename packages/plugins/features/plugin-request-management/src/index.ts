@@ -105,10 +105,14 @@ const plugin = definePlugin({
                     return;
                 }
 
+                const instanceId = getInstanceId(event);
                 const request = await db.query.qqRequest.findFirst({
-                    where: eq(schema.qqRequest.flag, flag),
+                    where: and(
+                        eq(schema.qqRequest.instanceId, instanceId),
+                        eq(schema.qqRequest.flag, flag),
+                    ),
                 });
-                if (!request || request.instanceId !== getInstanceId(event)) {
+                if (!request || request.instanceId !== instanceId) {
                     await event.reply(`❌ 未找到请求：${flag}`);
                     return;
                 }
@@ -157,10 +161,14 @@ const plugin = definePlugin({
                     return;
                 }
 
+                const instanceId = getInstanceId(event);
                 const request = await db.query.qqRequest.findFirst({
-                    where: eq(schema.qqRequest.flag, flag),
+                    where: and(
+                        eq(schema.qqRequest.instanceId, instanceId),
+                        eq(schema.qqRequest.flag, flag),
+                    ),
                 });
-                if (!request || request.instanceId !== getInstanceId(event)) {
+                if (!request || request.instanceId !== instanceId) {
                     await event.reply(`❌ 未找到请求：${flag}`);
                     return;
                 }
@@ -244,8 +252,9 @@ const plugin = definePlugin({
                 };
 
                 for (const stat of stats) {
-                    const count = stat.count;
-                    const type = stat.type as 'friend' | 'group';
+                    const type = stat.type;
+                    if (type !== 'friend' && type !== 'group') continue;
+                    const count = Number(stat.count) || 0;
                     summary[type].total += count;
                     if (stat.status === 'pending') summary[type].pending = count;
                     if (stat.status === 'approved') summary[type].approved = count;
@@ -353,8 +362,9 @@ const plugin = definePlugin({
 
         const handleRejectAll = async (event: MessageEvent, args: string[]) => {
             try {
-                const filter = args[0];
-                const reason = args.slice(1).join(' ') || '批量拒绝';
+                const hasTypeFilter = args[0] === 'friend' || args[0] === 'group';
+                const filter = hasTypeFilter ? args[0] : undefined;
+                const reason = (hasTypeFilter ? args.slice(1) : args).join(' ') || '批量拒绝';
                 const instanceId = getInstanceId(event);
 
                 const conditions = [

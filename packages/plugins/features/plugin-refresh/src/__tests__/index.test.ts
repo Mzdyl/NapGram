@@ -154,6 +154,15 @@ describe('plugin-refresh', () => {
     const evt = harness.event()
     await harness.run('refresh', evt)
     expect(evt.replies[0]).toContain('未绑定任何 QQ 群或好友')
+    expect(harness.instance.forwardPairs.findByTG).toHaveBeenCalledWith('-1001234567890', undefined, true)
+  })
+
+  it('passes allowFallback = false to findByTG when invoked inside a Forum Topic', async () => {
+    const harness = await createHarness({ pair: undefined })
+    const evt = harness.event({ threadId: 77 })
+    await harness.run('refresh', evt)
+    expect(harness.instance.forwardPairs.findByTG).toHaveBeenCalledWith('-1001234567890', 77, false)
+    expect(evt.replies[0]).toContain('未绑定任何 QQ 群或好友')
   })
 
   it('syncs a QQ friend pair: title "QQ 好友 <name>" + friend avatar, no about', async () => {

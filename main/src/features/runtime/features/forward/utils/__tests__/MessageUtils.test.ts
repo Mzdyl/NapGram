@@ -68,7 +68,8 @@ mock.module('@napgram/db-kit', () => ({
       instanceId: 'instanceId',
     },
   },
-  eq: (a: unknown, b: unknown) => ({ a, b }),
+  eq: (a: unknown, b: unknown) => ({ op: 'eq', a, b }),
+  and: (...conditions: unknown[]) => ({ op: 'and', conditions }),
   sql: (...args: unknown[]) => ({ args }),
 }))
 
@@ -247,6 +248,24 @@ describe('messageUtils', () => {
       await MessageUtils.replyTG(mockTgBot, '-1006010789213', '第二句')
       expect(mockTgBot.sendText).toHaveBeenCalledTimes(1)
       expect(dbCalls.executed).toBe(1)
+    })
+
+    it('scopes pair invalidation by instanceId when provided to replyTG', async () => {
+      const error: any = new Error('Telegram API error 400: CHANNEL_PRIVATE')
+      error.code = 400
+      error.text = 'CHANNEL_PRIVATE'
+      const mockTgBot: any = { sendText: mock().mockRejectedValue(error) }
+
+      await MessageUtils.replyTG(mockTgBot, '-1006010789214', 'scoped', undefined, 42)
+
+      expect(dbCalls.selected).toBe(1)
+      expect(dbCalls.lastWhere).toEqual({
+        op: 'and',
+        conditions: [
+          { op: 'eq', a: 'tgChatId', b: -1006010789214n },
+          { op: 'eq', a: 'instanceId', b: 42 },
+        ],
+      })
     })
 
     it('keeps a transient failure retryable and does not touch the pair', async () => {

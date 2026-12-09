@@ -1,6 +1,6 @@
 import type { Chat, MessageReceipt, RecallEvent, Sender, UnifiedMessage } from './message.js'
 import type { ForwardMessage } from './types/index.js'
-import type { QQOfficialCreateParams } from './interface.js'
+import type { ConnectionLostEvent, QQOfficialCreateParams } from './interface.js'
 import { EventEmitter } from './events.js'
 import { getQQClientDependencies, resolveLoggerFactory } from './deps.js'
 
@@ -43,6 +43,7 @@ export class QQOfficialAdapter extends EventEmitter {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempts = 0
+  private reconnectExhaustedNotified = false
   private isIntentionalClose = false
   private identified = false
 
@@ -218,8 +219,12 @@ export class QQOfficialAdapter extends EventEmitter {
 
   // ============ IQQClient 基础 ============
 
-  async isOnline(): Promise<boolean> {
+  isConnected(): boolean {
     return this.identified && this.ws?.readyState === WebSocket.OPEN
+  }
+
+  async isOnline(): Promise<boolean> {
+    return this.isConnected()
   }
 
   async sendMessage(chatId: string, message: UnifiedMessage): Promise<MessageReceipt> {
@@ -491,6 +496,7 @@ export class QQOfficialAdapter extends EventEmitter {
       this._nickname = this.params.appId
     }
     this.isIntentionalClose = false
+    this.reconnectExhaustedNotified = false
     await this.connectGateway()
   }
 
@@ -501,6 +507,7 @@ export class QQOfficialAdapter extends EventEmitter {
 
   async destroy(): Promise<void> {
     await this.logout()
+    this.removeAllListeners()
   }
 
   /** 插件可用的通用 API 通道 */
@@ -523,9 +530,11 @@ export class QQOfficialAdapter extends EventEmitter {
   // ============ WS 网关 ============
 
   private async connectGateway(): Promise<void> {
+    this.cleanupGateway()
+    let url: string
     try {
       const gw = await this.apiRequest('GET', '/gateway/bot')
-      const url = String(gw?.url ?? '')
+      url = String(gw?.url ?? '')
       if (!url)
         throw new Error('gateway url empty')
     }
@@ -535,10 +544,12 @@ export class QQOfficialAdapter extends EventEmitter {
       return
     }
 
+    if (this.isIntentionalClose)
+      return
+
     this.identified = false
     try {
-      const gw = await this.apiRequest('GET', '/gateway/bot')
-      this.ws = new WebSocket(String(gw?.url ?? ''))
+      this.ws = new WebSocket(url)
     }
     catch (e) {
       this.logger.error('Failed to create gateway WebSocket', e)
@@ -549,6 +560,7 @@ export class QQOfficialAdapter extends EventEmitter {
     this.ws.onopen = () => {
       this.logger.info('QQOfficial gateway connected')
       this.reconnectAttempts = 0
+      this.reconnectExhaustedNotified = false
     }
 
     this.ws.onmessage = (event) => {
@@ -876,20 +888,40 @@ export class QQOfficialAdapter extends EventEmitter {
     if (reconnectOpt === false)
       return
     const maxAttempts = (typeof reconnectOpt === 'object' ? reconnectOpt.maxAttempts : undefined) ?? Infinity
+    const base = (typeof reconnectOpt === 'object' ? reconnectOpt.interval : undefined) ?? 5000
     if (this.reconnectAttempts >= maxAttempts) {
-      this.logger.error(`QQOfficial reconnect attempts exceeded (${maxAttempts})`)
-      this.emit('connection:lost', { timestamp: Date.now(), reason: 'Reconnect attempts exceeded' })
+      const sustainedDelay = Math.max(base, 60_000)
+      if (!this.reconnectExhaustedNotified) {
+        this.reconnectExhaustedNotified = true
+        this.logger.error(`QQOfficial reconnect attempts exceeded (${maxAttempts}), entering sustained reconnect`)
+        this.emit('connection:lost', {
+          timestamp: Date.now(),
+          reason: `Reconnect attempts exceeded (${maxAttempts})`,
+          attempts: this.reconnectAttempts,
+          delayMs: sustainedDelay,
+        } satisfies ConnectionLostEvent)
+      }
+      if (this.reconnectTimer)
+        clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null
+        if (!this.isIntentionalClose)
+          void this.connectGateway()
+      }, sustainedDelay)
+      ;(this.reconnectTimer as any)?.unref?.()
       return
     }
-    const base = (typeof reconnectOpt === 'object' ? reconnectOpt.interval : undefined) ?? 5000
     const delay = Math.min(base * 1.5 ** this.reconnectAttempts, 60_000)
     this.reconnectAttempts++
     this.logger.warn(`QQOfficial reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`)
     if (this.reconnectTimer)
       clearTimeout(this.reconnectTimer)
     this.reconnectTimer = setTimeout(() => {
-      void this.connectGateway()
+      this.reconnectTimer = null
+      if (!this.isIntentionalClose)
+        void this.connectGateway()
     }, delay)
+    ;(this.reconnectTimer as any)?.unref?.()
   }
 
   private cleanupGateway(): void {

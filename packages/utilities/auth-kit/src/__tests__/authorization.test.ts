@@ -2,8 +2,11 @@ import { describe, expect, it } from 'bun:test'
 import { hasAdminPermission } from '../authorization.js'
 
 describe('admin authorization', () => {
-  it('allows viewers to read files but not modify or delete them', () => {
-    expect(hasAdminPermission('viewer', 'files:read')).toBe(true)
+  it('restricts files:read to admins and blocks viewers/moderators from reading files', () => {
+    expect(hasAdminPermission('viewer', 'files:read')).toBe(false)
+    expect(hasAdminPermission('moderator', 'files:read')).toBe(false)
+    expect(hasAdminPermission('admin', 'files:read')).toBe(true)
+    expect(hasAdminPermission('super_admin', 'files:read')).toBe(true)
     expect(hasAdminPermission('viewer', 'files:write')).toBe(false)
     expect(hasAdminPermission('viewer', 'files:delete')).toBe(false)
   })

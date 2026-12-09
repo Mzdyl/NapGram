@@ -70,4 +70,37 @@ describe('qqMediaFetch', () => {
     await expect(fetchQqMedia(mface, { fetchImpl: fetchImpl as any })).rejects.toBeInstanceOf(MediaFetchError)
     expect(requestedUrls).toHaveLength(3)
   })
+
+  it('cancels body on non-ok response and enforces remaining deadline while reading body', async () => {
+    const cancelNonOk = mock().mockResolvedValue(undefined)
+    const fetchNonOk = mock(async () => ({
+      ok: false,
+      status: 500,
+      statusText: 'Internal Server Error',
+      body: { cancel: cancelNonOk },
+    }))
+    await expect(fetchQqMedia('https://gchat.qpic.cn/a.jpg', { fetchImpl: fetchNonOk as any })).rejects.toBeInstanceOf(MediaFetchError)
+    expect(cancelNonOk).toHaveBeenCalledTimes(1)
+
+    const cancelStalled = mock().mockResolvedValue(undefined)
+    const fetchStalledBody = mock(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: () => new Promise(() => {}),
+          cancel: mock().mockResolvedValue(undefined),
+          releaseLock: () => {},
+        }),
+        cancel: cancelStalled,
+      },
+    }))
+    await expect(fetchQqMedia('https://gchat.qpic.cn/stalled.jpg', {
+      fetchImpl: fetchStalledBody as any,
+      timeoutMs: 30,
+    })).rejects.toThrow(/timed out/i)
+    expect(cancelStalled).toHaveBeenCalledTimes(1)
+  })
 })

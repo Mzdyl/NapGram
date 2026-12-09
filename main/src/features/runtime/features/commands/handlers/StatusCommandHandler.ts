@@ -48,11 +48,14 @@ export class StatusCommandHandler {
           ...(personalMode.error ? [`- UserBot 错误: ${personalMode.error}`] : []),
         ].join('\n')
       : ''
+    const displayNickname = (typeof qqClient?.nickname === 'string' && qqClient.nickname.trim())
+      || (typeof (this.context.instance as any)?.qq?.name === 'string' && (this.context.instance as any).qq.name.trim())
+      || '未知'
     const status = `
 机器人状态:
 - QQ: ${isOnline ? '在线' : '离线'}
 - QQ 号: ${displayUin}
-- 昵称: ${qqClient?.nickname}
+- 昵称: ${displayNickname}
 - 客户端类型: ${qqClient?.clientType}
 ${permissionLine}
 ${personalModeLines}

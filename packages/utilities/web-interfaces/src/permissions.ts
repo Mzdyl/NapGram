@@ -6,6 +6,23 @@ import { ApiResponse, drizzleDb, getLogger, sql } from './web-deps.js'
 
 const logger = getLogger('PermissionAdmin')
 
+const GLOBAL_INSTANCE_ID = -1
+
+function parseInstanceIdQuery(raw: string | undefined): { valid: true, value: number } | { valid: false } {
+    if (raw === undefined || raw === '') {
+        return { valid: true, value: GLOBAL_INSTANCE_ID }
+    }
+    const trimmed = String(raw).trim()
+    if (!/^-?\d+$/.test(trimmed)) {
+        return { valid: false }
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isSafeInteger(parsed)) {
+        return { valid: false }
+    }
+    return { valid: true, value: parsed }
+}
+
 /**
  * 解析 `PLUGIN_ADMIN_TOKEN` 旁路 token。
  *
@@ -61,7 +78,11 @@ export default async function permissionsRoutes(fastify: FastifyInstance) {
     fastify.get('/api/admin/permissions/users', { preHandler: requirePluginAdmin }, async (request, reply) => {
         try {
             const { instanceId } = request.query as { instanceId?: string }
-            const targetInstanceId = instanceId !== undefined ? parseInt(instanceId) : 0
+            const parsedInstanceId = parseInstanceIdQuery(instanceId)
+            if (!parsedInstanceId.valid) {
+                return reply.code(400).send(ApiResponse.error('Invalid instanceId'))
+            }
+            const targetInstanceId = parsedInstanceId.value
 
             const db = drizzleDb
             const results = await db.execute(sql`
@@ -105,7 +126,7 @@ export default async function permissionsRoutes(fastify: FastifyInstance) {
             }
 
             const { userId, permissionLevel, instanceId, expiresInDays, note } = body.data
-            const targetInstanceId = instanceId ?? 0
+            const targetInstanceId = instanceId ?? GLOBAL_INSTANCE_ID
             const operatorId = (request as any).auth?.userId || 'system'
 
             const db = drizzleDb
@@ -148,7 +169,11 @@ export default async function permissionsRoutes(fastify: FastifyInstance) {
         try {
             const userId = String((request.params as any).userId || '').trim()
             const { instanceId } = request.query as { instanceId?: string }
-            const targetInstanceId = instanceId !== undefined ? parseInt(instanceId) : 0
+            const parsedInstanceId = parseInstanceIdQuery(instanceId)
+            if (!parsedInstanceId.valid) {
+                return reply.code(400).send(ApiResponse.error('Invalid instanceId'))
+            }
+            const targetInstanceId = parsedInstanceId.value
             const operatorId = (request as any).auth?.userId || 'system'
 
             if (!userId) {
@@ -181,7 +206,11 @@ export default async function permissionsRoutes(fastify: FastifyInstance) {
     fastify.get('/api/admin/permissions/commands', { preHandler: requirePluginAdmin }, async (request, reply) => {
         try {
             const { instanceId } = request.query as { instanceId?: string }
-            const targetInstanceId = instanceId !== undefined ? parseInt(instanceId) : 0
+            const parsedInstanceId = parseInstanceIdQuery(instanceId)
+            if (!parsedInstanceId.valid) {
+                return reply.code(400).send(ApiResponse.error('Invalid instanceId'))
+            }
+            const targetInstanceId = parsedInstanceId.value
 
             const db = drizzleDb
             const results = await db.execute(sql`
@@ -218,7 +247,11 @@ export default async function permissionsRoutes(fastify: FastifyInstance) {
         try {
             const commandName = String((request.params as any).commandName || '').trim()
             const { instanceId } = request.query as { instanceId?: string }
-            const targetInstanceId = instanceId !== undefined ? parseInt(instanceId) : 0
+            const parsedInstanceId = parseInstanceIdQuery(instanceId)
+            if (!parsedInstanceId.valid) {
+                return reply.code(400).send(ApiResponse.error('Invalid instanceId'))
+            }
+            const targetInstanceId = parsedInstanceId.value
 
             const body = updateCommandPermissionSchema.safeParse(request.body ?? {})
             if (!body.success) {

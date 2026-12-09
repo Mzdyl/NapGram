@@ -268,6 +268,8 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
             chatType: record.qqChatType,
             roomId: record.qqRoomId === undefined || record.qqRoomId === null ? '' : String(record.qqRoomId),
             userId,
+            instanceId: instance.id,
+            apiKey: String(params.apiKey ?? ''),
           })
         }
         catch (error) {
@@ -288,7 +290,10 @@ async function handler(adminContext: ReturnType<typeof createAdminQueryContext>,
       const instance = instances.find((it: any) => it?.qqClient)
       if (instance?.qqClient) {
         try {
-          view = await loadRichHeaderStrangerView(instance.qqClient, userId)
+          view = await loadRichHeaderStrangerView(instance.qqClient, userId, {
+            instanceId: instance.id,
+            apiKey: String(params.apiKey ?? ''),
+          })
         }
         catch (error) {
           logger.warn(`[richHeader] Stranger fallback failed for userId=${userId}: ${error}`)

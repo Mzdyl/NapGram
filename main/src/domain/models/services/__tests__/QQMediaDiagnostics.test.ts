@@ -83,44 +83,20 @@ describe('enableQQMediaDownloadDiagnostics', () => {
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('returned without local path'))
   })
 
-  it('uses stream-first strategy in getFile', async () => {
+  it('forwards getFile directly with normalized id and options without stream-first hijack', async () => {
     const log = createMockLog()
-    const rawGetFile = mock()
+    const rawGetFile = mock().mockResolvedValue({ url: 'http://cdn/file' })
     const rawStream = mock().mockResolvedValue({ path: '/tmp/file.jpg', info: { size: 100 } })
     const qq = createMockQQClient({ getFile: rawGetFile, downloadFileStreamToFile: rawStream })
 
     enableQQMediaDownloadDiagnostics(qq, log)
 
-    const result = await qq.getFile('fileId456')
-    expect(result).toEqual({ info: { size: 100 }, file: '/tmp/file.jpg', path: '/tmp/file.jpg' })
-    expect(rawGetFile).not.toHaveBeenCalled()
-    expect(log.debug).toHaveBeenCalledWith(expect.stringContaining('stream-first getFile success'))
-  })
-
-  it('falls back to rawGetFile when stream returns no local path', async () => {
-    const log = createMockLog()
-    const rawGetFile = mock().mockResolvedValue({ url: 'http://cdn/file' })
-    const rawStream = mock().mockResolvedValue({ path: null })
-    const qq = createMockQQClient({ getFile: rawGetFile, downloadFileStreamToFile: rawStream })
-
-    enableQQMediaDownloadDiagnostics(qq, log)
-
-    const result = await qq.getFile('fileId789')
+    const options = { timeoutMs: 8000, retries: 0 }
+    const result = await qq.getFile('/fileId456', options)
     expect(result).toEqual({ url: 'http://cdn/file' })
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('stream-first getFile no local path'))
-  })
-
-  it('falls back to rawGetFile when stream throws', async () => {
-    const log = createMockLog()
-    const rawGetFile = mock().mockResolvedValue({ url: 'http://cdn/file' })
-    const rawStream = mock().mockRejectedValue(new Error('stream broken'))
-    const qq = createMockQQClient({ getFile: rawGetFile, downloadFileStreamToFile: rawStream })
-
-    enableQQMediaDownloadDiagnostics(qq, log)
-
-    const result = await qq.getFile('fileId000')
-    expect(result).toEqual({ url: 'http://cdn/file' })
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('stream-first getFile failed'))
+    expect(rawGetFile).toHaveBeenCalledWith('fileId456', options)
+    expect(rawStream).not.toHaveBeenCalled()
+    expect(log.warn).not.toHaveBeenCalled()
   })
 
   it('warns when rawGetFile returns empty', async () => {

@@ -596,7 +596,7 @@ const plugin = definePlugin({
         }
 
         const instance = (event as { instance?: { forwardPairs?: { findByTG?: (...args: any[]) => unknown } } }).instance
-        const pair = instance?.forwardPairs?.findByTG?.(event.channelId, event.threadId, true) as RefreshPairLike | undefined
+        const pair = instance?.forwardPairs?.findByTG?.(event.channelId, event.threadId, !event.threadId) as RefreshPairLike | undefined
 
         if (!pair) {
           await event.reply('❌ 当前聊天未绑定任何 QQ 群或好友')

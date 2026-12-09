@@ -139,11 +139,16 @@ export class InstanceAPIImpl implements InstanceAPI {
 
   private extractOwnerTgId(instance: PluginRuntimeInstance): string | undefined {
     const rawOwner = instance.ownerTgId ?? instance.owner
-    if (rawOwner === undefined || rawOwner === null || rawOwner === '') {
+    if (rawOwner === undefined || rawOwner === null || rawOwner === '' || rawOwner === 0 || rawOwner === '0') {
       return undefined
     }
 
-    return String(rawOwner)
+    const normalized = String(rawOwner).trim()
+    if (!normalized || normalized === '0') {
+      return undefined
+    }
+
+    return normalized
   }
 
   private extractPersonalModeDiagnostics(instance: PluginRuntimeInstance): InstanceInfo['personalMode'] {

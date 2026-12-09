@@ -18,7 +18,8 @@ const fileIOMocks = {
   remove: mock(),
 }
 
-mock.module('@napgram/runtime-kit', () => ({ runtimeFileIO: fileIOMocks }))
+const actualRuntimeKit = await import('@napgram/runtime-kit')
+mock.module('@napgram/runtime-kit', () => ({ ...actualRuntimeKit, runtimeFileIO: fileIOMocks }))
 mock.module('file-type', () => ({ fileTypeFromBuffer: mock() }))
 mock.module('../../utils/napcatMedia.js', () => ({
   napCatMediaPathCandidates: (p: string) => [p, `/app/napcat-data${p.replace(/^.*\/nt_data/, '')}`],
@@ -406,5 +407,23 @@ describe('resolveQqMedia（QQ → TG 唯一入口）', () => {
     const res = await fetchMediaByCode(client, 'video', 'a.mp4', failures, { fileIO: fileIOMocks as any, logger })
     expect(res).toEqual(new Uint8Array([1, 2, 3, 4]))
     expect(client.downloadFileStreamToFile).toHaveBeenCalledWith('a.mp4', { chunkSize: 64 * 1024 })
+  })
+
+  it('fetchNapCatFileById 拒绝超过 60MB 的本地流文件并在 finally 清理 /tmp/*-naplink.download', async () => {
+    const tmpPath = '/tmp/abc-naplink.download'
+    fileIOMocks.access.mockImplementation(async (p: string) => {
+      if (p !== tmpPath)
+        throw new Error('ENOENT')
+    })
+    fileIOMocks.stat.mockResolvedValueOnce({ size: 70 * 1024 * 1024 })
+    fileIOMocks.remove.mockResolvedValue(undefined)
+    const client = {
+      getFile: mock().mockResolvedValue(null),
+      downloadFileStreamToFile: mock().mockResolvedValue({ path: tmpPath }),
+    }
+    const res = await fetchNapCatFileById(client, 'huge.bin', { fileIO: fileIOMocks as any, logger })
+    expect(res).toEqual({})
+    expect(fileIOMocks.readBytes).not.toHaveBeenCalled()
+    expect(fileIOMocks.remove).toHaveBeenCalledWith(tmpPath, { force: true })
   })
 })

@@ -24,6 +24,8 @@ let lastNapLinkInstance: MockNapLink | undefined
 let statusPayload: any = { online: true, good: true }
 let statusError: Error | undefined
 let connectError: Error | undefined
+let connectImpl: (() => Promise<void>) | undefined
+let connectCallCount = 0
 /** 传输层的真实连接状态（NapLink `isConnected()` 的返回值）。 */
 let transportConnected = false
 
@@ -65,6 +67,10 @@ class MockNapLink {
   }
 
   async connect() {
+    connectCallCount++
+    if (connectImpl) {
+      return await connectImpl()
+    }
     if (connectError) {
       throw connectError
     }
@@ -281,5 +287,91 @@ describe('napCatAdapter 持续重连日志降噪', () => {
     silentLogger.error.mockClear()
     log.error('连接错误: WebSocket 错误 undefined', undefined)
     expect(silentLogger.error).toHaveBeenCalledTimes(1)
+  })
+
+  it('收到未知请求的响应: naplink_ 降级为 debug，不刷 warn', () => {
+    makeAdapter({ maxAttempts: 3, interval: 5_000 })
+    const log = napLinkConfig.logging.logger
+
+    silentLogger.warn.mockClear()
+    silentLogger.debug.mockClear()
+
+    log.warn('收到未知请求的响应: naplink_123456', { extra: 1 })
+    expect(silentLogger.warn).not.toHaveBeenCalled()
+    expect(silentLogger.debug).toHaveBeenCalledWith('收到未知请求的响应: naplink_123456', { extra: 1 })
+
+    log.warn('其他正常告警')
+    expect(silentLogger.warn).toHaveBeenCalledWith('其他正常告警')
+  })
+
+  it('login() 并发单飞：同时发起两次 login() 只触发一次底层 connect()', async () => {
+    connectCallCount = 0
+    connectError = undefined
+    let releaseConnect!: () => void
+    connectImpl = () => new Promise<void>((resolve) => {
+      releaseConnect = () => {
+        lastNapLinkInstance?.emit('connect')
+        resolve()
+      }
+    })
+
+    const adapter = makeAdapter({ maxAttempts: 3, interval: 5_000 })
+    const p1 = adapter.login()
+    const p2 = adapter.login()
+
+    expect(connectCallCount).toBe(1)
+    releaseConnect()
+    await Promise.all([p1, p2])
+    expect(connectCallCount).toBe(1)
+
+    connectImpl = undefined
+  })
+
+  it('服务端干净关闭（code 1000）未触发 NapLink 重连时，兜底定时器自动发起重连并在 teardownClient 时清理', async () => {
+    connectCallCount = 0
+    connectError = undefined
+    connectImpl = undefined
+    transportConnected = false
+
+    const adapter = makeAdapter({ maxAttempts: 3, interval: 5_000 })
+    const scheduledDelays: number[] = []
+    let capturedCallback: (() => void) | undefined
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    let clearedCount = 0
+
+    ;(globalThis as any).setTimeout = (fn: any, delay: number) => {
+      scheduledDelays.push(delay)
+      capturedCallback = fn
+      return { unref: () => {} }
+    }
+    ;(globalThis as any).clearTimeout = () => {
+      clearedCount++
+    }
+
+    try {
+      // 模拟服务器关闭连接且 NapLink 没起 reconnectService
+      lastNapLinkInstance?.emit('disconnect')
+      expect(scheduledDelays).toEqual([5_000])
+      expect(typeof capturedCallback).toBe('function')
+
+      // 触发兜底回调 → 调用 client.connect()，连接成功后重置计数
+      await capturedCallback!()
+      expect(connectCallCount).toBe(1)
+
+      // 再次断开，应从 5s 重新退避；主动 destroy 后清理定时器并不再重连
+      lastNapLinkInstance?.emit('disconnect')
+      expect(scheduledDelays).toEqual([5_000, 5_000])
+      await adapter.destroy()
+      expect(clearedCount).toBeGreaterThanOrEqual(1)
+
+      // 主动关闭后再收到 disconnect 不再排期
+      lastNapLinkInstance?.emit('disconnect')
+      expect(scheduledDelays).toEqual([5_000, 5_000])
+    }
+    finally {
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
+    }
   })
 })

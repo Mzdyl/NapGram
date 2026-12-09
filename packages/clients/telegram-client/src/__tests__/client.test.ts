@@ -9,18 +9,35 @@ const logger = {
   trace: mock(),
 }
 
-let startImpl: () => Promise<void> = async () => {}
+let startImpl: (params?: any) => Promise<void> = async () => {}
 let startCalls = 0
+let lastStartParams: any = undefined
 let disconnectCalls = 0
+let destroyCalls = 0
 let mockMe: any = { id: 1001, username: 'mock_bot', isBot: true }
 let botReactionHandlers: Array<(upd: any) => any> = []
 let rawUpdateHandlers: Array<(upd: any) => any> = []
 const sendReactionMock = mock(async (_params: any) => null)
+const getPeerMock = mock(async (_id: any) => ({ photo: { big: 'big-photo' } }))
+const getChatMock = mock(async (_id: any) => ({ photo: { big: 'chat-photo' } }))
+const downloadAsBufferMock = mock(async (_loc: any) => new Uint8Array([1, 2, 3]))
+const getMessagesMock = mock(async (_chatId: any, _ids: any) => [])
+const editMessageMock = mock(async (_params: any) => ({ id: 1 }))
+const sqliteExecCalls: string[] = []
 let dispatcherHandlers: {
   onNewMessage?: (msg: any) => Promise<void>
   onEditMessage?: (msg: any) => Promise<void>
   onDeleteMessage?: (update: any) => Promise<void>
 } = {}
+
+class MockSqliteStorage {
+  driver = {
+    onLoad: (cb: (db: any) => void) => {
+      cb({ exec: (sql: string) => { sqliteExecCalls.push(sql) } })
+    },
+  }
+  constructor(public filename: string) {}
+}
 
 class MockTelegramClient {
   onBotReactionUpdate = {
@@ -30,9 +47,10 @@ class MockTelegramClient {
     add: (fn: any) => { rawUpdateHandlers.push(fn) },
   }
   async importSession() {}
-  async start() {
+  async start(params?: any) {
     startCalls++
-    await startImpl()
+    lastStartParams = params
+    await startImpl(params)
   }
   async exportSession() {
     return 'mock-session-string'
@@ -43,14 +61,32 @@ class MockTelegramClient {
   async sendReaction(params: any) {
     return sendReactionMock(params)
   }
+  async getPeer(id: any) {
+    return getPeerMock(id)
+  }
+  async getChat(id: any) {
+    return getChatMock(id)
+  }
+  async downloadAsBuffer(loc: any) {
+    return downloadAsBufferMock(loc)
+  }
+  async getMessages(chatId: any, ids: any) {
+    return getMessagesMock(chatId, ids)
+  }
+  async editMessage(params: any) {
+    return editMessageMock(params)
+  }
   async disconnect() {
     disconnectCalls++
   }
-  async destroy() {}
+  async destroy() {
+    destroyCalls++
+  }
 }
 
 mock.module('@mtcute/bun', () => ({
   TelegramClient: MockTelegramClient,
+  SqliteStorage: MockSqliteStorage,
   HttpProxyTcpTransport: class {},
   SocksProxyTcpTransport: class {},
 }))
@@ -90,11 +126,19 @@ describe('Telegram client connect/disconnect & logging', () => {
     logger.warn.mockClear()
     logger.error.mockClear()
     startCalls = 0
+    lastStartParams = undefined
     disconnectCalls = 0
+    destroyCalls = 0
     mockMe = { id: 1001, username: 'mock_bot', isBot: true }
     botReactionHandlers = []
     rawUpdateHandlers = []
     sendReactionMock.mockClear()
+    getPeerMock.mockClear()
+    getChatMock.mockClear()
+    downloadAsBufferMock.mockClear()
+    getMessagesMock.mockClear()
+    editMessageMock.mockClear()
+    sqliteExecCalls.length = 0
     dispatcherHandlers = {}
     startImpl = async () => {}
   })
@@ -117,7 +161,7 @@ describe('Telegram client connect/disconnect & logging', () => {
     expect(startCalls).toBe(1)
 
     await bot1.disconnect()
-    expect(disconnectCalls).toBe(1)
+    expect(destroyCalls).toBe(1)
 
     // After disconnect(), connecting again creates/starts a fresh client instead of returning stale cache
     startImpl = async () => {}
@@ -350,5 +394,97 @@ describe('Telegram client connect/disconnect & logging', () => {
     expect(received.length).toBe(4)
 
     await userbot.disconnect()
+  })
+
+  it('merges min:true user reaction updates into prev state without emitting false removals', async () => {
+    mockMe = { id: 5555, username: 'mock_user', isBot: false }
+    const userbot = await Telegram.connect(7006, 'NapGram User', { authMode: 'user' })
+    const received: any[] = []
+    userbot.addReactionEventHandler((ev) => { received.push(ev) })
+
+    // Initial authoritative state: self has '🎉'
+    await rawUpdateHandlers[0]({
+      update: {
+        _: 'updateMessageReactions',
+        peer: { _: 'peerChannel', channelId: 600 },
+        msgId: 20,
+        reactions: {
+          results: [{ chosenOrder: 0, count: 1, reaction: { _: 'reactionEmoji', emoticon: '🎉' } }],
+        },
+      },
+    })
+    expect(received).toHaveLength(1)
+
+    // Min broadcast includes self with '🔥' (capped so '🎉' omitted): must merge & emit removed: []
+    await rawUpdateHandlers[0]({
+      update: {
+        _: 'updateMessageReactions',
+        peer: { _: 'peerChannel', channelId: 600 },
+        msgId: 20,
+        reactions: {
+          min: true,
+          recentReactions: [
+            { peerId: { _: 'peerUser', userId: 5555 }, reaction: { _: 'reactionEmoji', emoticon: '🔥' } },
+          ],
+        },
+      },
+    })
+    expect(received[1]).toEqual({
+      chatId: -1000000000600n,
+      messageId: 20,
+      actorId: 5555n,
+      added: ['🔥'],
+      removed: [],
+      source: 'user',
+    })
+
+    await userbot.disconnect()
+  })
+
+  it('guards headless UserBot & QR login against interactive stdin deadlock, destroys on failure, and configures WAL pragmas', async () => {
+    mockMe = { id: 5555, username: 'mock_user', isBot: false }
+    const userbot = await Telegram.connect(7007, 'NapGram User', { authMode: 'user' })
+
+    expect(sqliteExecCalls.some(sql => sql.includes('journal_size_limit = 4194304') && sql.includes('wal_autocheckpoint = 1000'))).toBe(true)
+    expect(typeof lastStartParams.phone).toBe('function')
+    expect(typeof lastStartParams.code).toBe('function')
+    expect(typeof lastStartParams.password).toBe('function')
+    await expect(lastStartParams.phone()).rejects.toThrow()
+    await expect(lastStartParams.code()).rejects.toThrow()
+    await expect(lastStartParams.password()).rejects.toThrow('2FA password required')
+
+    // Fresh QR login disconnects existing cached bot first and guards password
+    const qrBot = await Telegram.connect(7007, 'NapGram User', {
+      authMode: 'user',
+      qrCodeHandler: () => {},
+    })
+    expect(destroyCalls).toBe(1)
+    expect(qrBot).not.toBe(userbot)
+    expect(typeof lastStartParams.password).toBe('function')
+    await expect(lastStartParams.password()).rejects.toThrow('2FA password required')
+    await qrBot.disconnect()
+
+    // Failed start() unconditionally destroys client
+    destroyCalls = 0
+    startImpl = async () => { throw new Error('auth failed') }
+    await expect(Telegram.connect(7008, 'NapGram', 'token-fail')).rejects.toThrow('auth failed')
+    expect(destroyCalls).toBe(1)
+  })
+
+  it('exposes getMessages, editMessage, and uses getPeer in downloadProfilePhoto', async () => {
+    const bot = await Telegram.connect(7009, 'NapGram', 'token-e')
+
+    await bot.getMessages(-100123, [1, 2])
+    expect(getMessagesMock).toHaveBeenCalledWith(-100123, [1, 2])
+
+    await bot.editMessage({ chatId: -100123, message: 5, text: 'edited' })
+    expect(editMessageMock).toHaveBeenCalledWith({ chatId: -100123, message: 5, text: 'edited' })
+
+    const photo = await bot.downloadProfilePhoto(12345)
+    expect(getPeerMock).toHaveBeenCalledWith(12345)
+    expect(getChatMock).not.toHaveBeenCalled()
+    expect(photo).toBeInstanceOf(Uint8Array)
+
+    await bot.disconnect()
   })
 })

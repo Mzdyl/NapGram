@@ -158,6 +158,20 @@ export default async function (fastify: FastifyInstance) {
     ignoreSenders: optionalText.optional(),
   })
 
+  const QQ_BOT_SECRET_FIELDS = ['password', 'wsToken', 'officialAppSecret', 'webuiToken'] as const
+
+  const hasSecret = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0
+
+  const maskQqBotSecrets = <T extends Record<string, any>>(qqBot: T): T & Record<string, boolean | null> => {
+    const masked: Record<string, any> = { ...qqBot }
+    for (const field of QQ_BOT_SECRET_FIELDS) {
+      const flag = `has${field.charAt(0).toUpperCase()}${field.slice(1)}`
+      masked[flag] = hasSecret(masked[field])
+      masked[field] = null
+    }
+    return masked as T & Record<string, boolean | null>
+  }
+
   const serializePairQqBot = (qqBot: any, instanceId: number) => {
     if (!qqBot)
       return null
@@ -167,11 +181,11 @@ export default async function (fastify: FastifyInstance) {
     const liveUin = Number.isFinite(uinNum) && uinNum > 0 ? String(rawUin).trim() : null
     const rawNick = runtimeInstance?.qqClient?.nickname
     const liveNickname = typeof rawNick === 'string' && rawNick.trim().length > 0 ? rawNick.trim() : null
-    return {
+    return maskQqBotSecrets({
       ...qqBot,
       uin: liveUin ?? qqBot.uin?.toString() ?? null,
       ...(liveNickname ? { nickname: liveNickname } : {}),
-    }
+    })
   }
 
   const refreshInstanceForwardMap = async (instanceId: number) => {

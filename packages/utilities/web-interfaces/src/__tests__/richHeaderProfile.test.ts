@@ -124,6 +124,29 @@ describe('loadRichHeaderView 缓存', () => {
     const groupView = await loadRichHeaderView(groupClient, { chatType: 'group', roomId: '2', userId: '2' })
     expect(groupView.displayName).toBe('陌生人备注')
   })
+
+  it('isolates viewCache, memberInfoCache, and strangerInfoCache across instances/apiKeys/UINs', async () => {
+    const clientA = createClient({
+      uin: '10001',
+      getGroupMemberInfo: mock(async () => ({ nickname: 'NickA', card: 'CardA', role: 'member' })),
+      getUserInfo: mock(async () => ({ nickname: 'StrangerA' })),
+    })
+    const clientB = createClient({
+      uin: '10002',
+      getGroupMemberInfo: mock(async () => ({ nickname: 'NickB', card: 'CardB', role: 'admin' })),
+      getUserInfo: mock(async () => ({ nickname: 'StrangerB' })),
+    })
+
+    const viewA = await loadRichHeaderView(clientA, { instanceId: 1, chatType: 'group', roomId: '123456', userId: '789' })
+    const viewB = await loadRichHeaderView(clientB, { instanceId: 2, chatType: 'group', roomId: '123456', userId: '789' })
+
+    expect(viewA.displayName).toBe('CardA')
+    expect(viewB.displayName).toBe('CardB')
+    expect(clientA.getGroupMemberInfo).toHaveBeenCalledTimes(1)
+    expect(clientB.getGroupMemberInfo).toHaveBeenCalledTimes(1)
+    expect(clientA.getUserInfo).toHaveBeenCalledTimes(1)
+    expect(clientB.getUserInfo).toHaveBeenCalledTimes(1)
+  })
 })
 
 /**

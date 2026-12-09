@@ -96,4 +96,82 @@ describe('PermissionService', () => {
     await expect(svc.getPermissionLevel('tg:u:555', 1)).resolves.toBe(PermissionLevel.USER)
     await expect(svc.getPermissionLevel('tg:u:777', 1)).resolves.toBe(PermissionLevel.ADMIN)
   })
+
+  it('does not let cached global permission shadow an instance-level DB override', async () => {
+    const { GLOBAL_INSTANCE_ID } = await import('../PermissionService.js')
+    const permRows = [
+      { userId: 'tg:u:888', instanceId: GLOBAL_INSTANCE_ID, permissionLevel: PermissionLevel.ADMIN, customPermissions: {}, expiresAt: null },
+      { userId: 'tg:u:888', instanceId: 2, permissionLevel: PermissionLevel.USER, customPermissions: {}, expiresAt: null },
+    ]
+    const collectValues = (node: any, out: unknown[] = []): unknown[] => {
+      if (node === null || node === undefined || typeof node !== 'object')
+        return out
+      if ('value' in node && node.value !== undefined)
+        out.push(node.value)
+      if (Array.isArray(node.queryChunks)) {
+        for (const chunk of node.queryChunks)
+          collectValues(chunk, out)
+      }
+      return out
+    }
+    const dbMock: any = {
+      select: mock(() => ({
+        from: mock(() => ({
+          where: mock((clause: any) => ({
+            limit: mock(async () => {
+              const vals = collectValues(clause)
+              return permRows.filter(r => vals.includes(r.userId) && vals.includes(r.instanceId))
+            }),
+          })),
+        })),
+      })),
+      insert: mock(),
+      delete: mock(),
+      execute: mock(),
+    }
+
+    const svc = new PermissionService(dbMock, { debug: mock(), info: mock(), warn: mock(), error: mock() })
+    // Populate global cache first via instance 1 (no instance-1 override -> falls back to global ADMIN)
+    await expect(svc.getPermissionLevel('tg:u:888', 1)).resolves.toBe(PermissionLevel.ADMIN)
+    // Instance 2 has a DB override of USER -> MUST NOT be shadowed by globalCached ADMIN
+    await expect(svc.getPermissionLevel('tg:u:888', 2)).resolves.toBe(PermissionLevel.USER)
+  })
+
+  it('enforces operator RBAC hierarchy in revokePermission', async () => {
+    const deleteWhere = mock(async () => {})
+    const dbMock: any = {
+      select: mock(() => ({
+        from: mock(() => ({
+          where: mock(() => ({
+            limit: mock(async () => []),
+          })),
+        })),
+      })),
+      insert: mock(() => ({ values: mock(async () => {}) })),
+      delete: mock(() => ({ where: deleteWhere })),
+      execute: mock(),
+    }
+    const svc = new PermissionService(
+      dbMock,
+      { debug: mock(), info: mock(), warn: mock(), error: mock() },
+      async (id) => (id === 1 ? { owner: '333' } : null),
+      { systemOwners: { tg: '222' } },
+    )
+
+    // Regular user cannot revoke anyone
+    await expect(svc.revokePermission('tg:u:999', 'tg:u:888', 1)).resolves.toBe(false)
+    expect(deleteWhere).not.toHaveBeenCalled()
+
+    // Instance admin (owner 333) cannot revoke system owner (SUPER_ADMIN 222)
+    await expect(svc.revokePermission('tg:u:222', 'tg:u:333', 1)).resolves.toBe(false)
+    expect(deleteWhere).not.toHaveBeenCalled()
+
+    // Instance admin (owner 333) CAN revoke a normal user on instance 1
+    await expect(svc.revokePermission('tg:u:999', 'tg:u:333', 1)).resolves.toBe(true)
+    expect(deleteWhere).toHaveBeenCalledTimes(1)
+
+    // System owner (222) CAN revoke SUPER_ADMIN / anyone
+    await expect(svc.revokePermission('tg:u:333', 'tg:u:222', 1)).resolves.toBe(true)
+    expect(deleteWhere).toHaveBeenCalledTimes(2)
+  })
 })

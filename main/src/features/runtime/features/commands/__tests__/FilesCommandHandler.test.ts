@@ -334,4 +334,93 @@ describe('FilesCommandHandler', () => {
     expect(answerHuge).toHaveBeenCalledWith({ text: '❌ 文件超过 1.5GB 上限，无法通过 Bot 发送', alert: true })
     expect(ctx.tgBot.client.sendMedia).not.toHaveBeenCalled()
   })
+
+  it('releases activeDownloads when createTempFile throws, skips get_file for >32MB without local mount, handles stream error packets and preserves stack on failed up navigation', async () => {
+    const ctx = makeContext()
+    let failNextFolderFetch = false
+    ;(ctx.qqClient.callApiWithOptions as any).mockImplementation(async (method: string) => {
+      if (method === 'get_group_root_files') {
+        if (failNextFolderFetch)
+          throw new Error('temporary network error')
+        return {
+          data: {
+            folders: [{ folder_id: '/sub', folder_name: 'Sub' }],
+            files: [{ file_id: '/big40m', file_name: 'big.bin', file_size: 40 * 1024 * 1024, busid: 102 }],
+          },
+        }
+      }
+      if (method === 'get_group_files_by_folder') {
+        return { data: { folders: [], files: [] } }
+      }
+      if (method === 'get_group_file_url') {
+        return { data: { url: '' } }
+      }
+      return {}
+    })
+
+    let closeCalled = false
+    let resultRejectedCaught = false
+    ;(ctx.qqClient as any).client = {
+      callStream: mock(() => {
+        const resultPromise = Promise.reject(new Error('stream aborted'))
+        // verify catch is attached synchronously (no unhandled rejection)
+        const originalCatch = resultPromise.catch.bind(resultPromise)
+        ;(resultPromise as any).catch = (fn: any) => {
+          resultRejectedCaught = true
+          return originalCatch(fn)
+        }
+        const iterable: any = {
+          close: () => { closeCalled = true },
+          async* [Symbol.asyncIterator]() {
+            yield { data_type: 'error', message: 'napcat stream failed' }
+          },
+        }
+        return { packets: iterable, result: resultPromise }
+      }),
+    }
+
+    let failCreateTemp = true
+    const tempFactory = makeTempFactory()
+    const handler = new FilesCommandHandler(ctx, {
+      createTempFile: async (opts) => {
+        if (failCreateTemp) {
+          failCreateTemp = false
+          throw new Error('disk full')
+        }
+        return tempFactory(opts)
+      },
+      hasLocalNapCatMount: async () => false,
+    })
+
+    await handler.execute(makeMsg(), [])
+    const btns = decodeButtons((ctx.tgBot.sendText as any).mock.calls[0][2].replyMarkup)
+    const folderBtn = btns.find(b => b.data.startsWith('qfile:d:'))!
+    const fileBtn = btns.find(b => b.data.startsWith('qfile:f:'))!
+
+    // 1) createTempFile throws -> activeDownloads must return to 0 so next download is NOT deadlocked
+    await handler.handleCallback({ dataStr: fileBtn.data, chatId: -100555666, messageId: 700, userId: '42', answer: mock().mockResolvedValue(undefined) })
+    expect((handler as any).activeDownloads).toBe(0)
+
+    // 2) Second attempt runs (>32MB & no local mount -> skips get_file, goes directly to callStream), stream error packet throws & closes packets
+    await handler.handleCallback({ dataStr: fileBtn.data, chatId: -100555666, messageId: 700, userId: '42', answer: mock().mockResolvedValue(undefined) })
+    const getFileCalls = (ctx.qqClient.callApiWithOptions as any).mock.calls.filter((c: any[]) => c[0] === 'get_file')
+    expect(getFileCalls).toHaveLength(0)
+    expect(resultRejectedCaught).toBe(true)
+    expect(closeCalled).toBe(true)
+    expect((handler as any).activeDownloads).toBe(0)
+
+    // 3) Enter folder, then fail navigating up -> stack must remain intact (not popped)
+    await handler.handleCallback({ dataStr: folderBtn.data, chatId: -100555666, messageId: 700, userId: '42', answer: mock().mockResolvedValue(undefined) })
+    const subEdit = (ctx.tgBot.client.editMessage as any).mock.calls[0][0]
+    const upBtn = decodeButtons(subEdit.replyMarkup).find(b => b.data.startsWith('qfile:u:'))!
+    failNextFolderFetch = true
+    const upFailAnswer = mock().mockResolvedValue(undefined)
+    await handler.handleCallback({ dataStr: upBtn.data, chatId: -100555666, messageId: 700, userId: '42', answer: upFailAnswer })
+    expect(upFailAnswer).toHaveBeenCalledWith({ text: '❌ 返回上级失败，请重试', alert: true })
+
+    // Retry up navigation after network recovers -> succeeds because stack was preserved
+    failNextFolderFetch = false
+    await handler.handleCallback({ dataStr: upBtn.data, chatId: -100555666, messageId: 700, userId: '42', answer: mock().mockResolvedValue(undefined) })
+    expect((ctx.tgBot.client.editMessage as any).mock.calls[1][0].text).toContain('📍 路径：根目录')
+  })
 })

@@ -1,6 +1,7 @@
 import type { ForwardMap, Instance, IQQClient, Telegram } from '../../../runtime-types.js'
 import type { ForwardMapper } from './MessageMapper.js'
 import flags from '../../../../../domain/constants/flags.js'
+import { env } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { findPairByQQWithChatType, findPairByTGWithChatType } from '../../commands/utils/ForwardPairChatType.js'
 import { resolveSelfQqUin } from '../senders/TelegramSender.js'
@@ -188,6 +189,10 @@ export class ReactionSyncService {
     return true
   }
 
+  private getForwardMode(pair: any): string {
+    return String(pair?.forwardMode || (env as any)?.FORWARD_MODE || '11')
+  }
+
   readonly handleTgReaction = async (event: TgReactionEvent): Promise<void> => {
     try {
       if (!event)
@@ -207,15 +212,12 @@ export class ReactionSyncService {
         return
       }
 
-      const pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true)
-      if (!pair || isPairInactive(pair))
-        return
-
-      const mergedFlags = Number((pair as any)?.flags ?? 0) | Number((this.instance as any)?.flags ?? 0)
-      if ((mergedFlags & (flags.DISABLE_FORWARD | flags.DISABLE_TG2Q)) !== 0)
-        return
-
-      if (pair.qqChatType !== 'group')
+      const hasChatBinding = typeof (this.forwardMap as any)?.getAll === 'function'
+        ? (this.forwardMap as any).getAll().some((p: any) => p && String(p.tgChatId) === String(tgChatId))
+        : typeof (this.forwardMap as any)?.findByTG === 'function'
+          ? Boolean(this.forwardMap.findByTG(tgChatId, undefined, true))
+          : true
+      if (!hasChatBinding)
         return
 
       const messageId = Number(event.messageId)
@@ -228,6 +230,36 @@ export class ReactionSyncService {
         BigInt(Math.trunc(messageId)),
       )
       if (!source?.seq)
+        return
+
+      let pair: any
+      if (source.qqRoomId !== undefined && source.qqRoomId !== null) {
+        const qqChatType = source.qqChatType === 'private'
+          ? 'private'
+          : source.qqChatType === 'channel'
+            ? 'channel'
+            : 'group'
+        pair = await findPairByQQWithChatType(
+          this.forwardMap,
+          this.instance.id,
+          source.qqRoomId,
+          qqChatType,
+        )
+      }
+      else {
+        pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true)
+      }
+      if (!pair || isPairInactive(pair))
+        return
+
+      const mergedFlags = Number((pair as any)?.flags ?? 0) | Number((this.instance as any)?.flags ?? 0)
+      if ((mergedFlags & (flags.DISABLE_FORWARD | flags.DISABLE_TG2Q)) !== 0)
+        return
+
+      if (this.getForwardMode(pair)[1] === '0')
+        return
+
+      if (pair.qqChatType !== 'group')
         return
 
       const added = Array.isArray(event.added) ? event.added : []
@@ -287,38 +319,83 @@ export class ReactionSyncService {
       if ((mergedFlags & flags.DISABLE_FORWARD) !== 0)
         return
 
-      const like = event.likes[0]
-      if (!like)
+      if (this.getForwardMode(pair)[0] === '0')
         return
 
       const selfUin = resolveSelfQqUin(this.instance) || resolveSelfQqUin({ qqClient: this.qqClient })
       const isAdd = Boolean(event.isAdd)
-      const echoKey = `qq:${String(event.messageId)}:${String(like.emojiId)}:${isAdd}`
-      if (selfUin && String(event.userId ?? '').trim() === selfUin && this.hasTtlKey(this.echoKeys, echoKey)) {
-        return
-      }
 
-      const tgEmoji = qqEmojiIdToTgEmoji(like.emojiId)
-      if (!tgEmoji)
-        return
+      let targetLoaded = false
+      let target: { tgChatId: bigint, tgMsgId: bigint } | undefined
+      let tgMsgId = 0
 
-      const seq = Number(event.messageId)
-      if (!Number.isFinite(seq))
-        return
+      for (const like of event.likes) {
+        if (!like)
+          continue
 
-      const target = await this.messageMapper.findTgTargetByQqSeq(this.instance.id, groupId, seq, 'group')
-      if (!target)
-        return
+        const echoKey = `qq:${String(event.messageId)}:${String(like.emojiId)}:${isAdd}`
+        if (selfUin && String(event.userId ?? '').trim() === selfUin && this.hasTtlKey(this.echoKeys, echoKey)) {
+          continue
+        }
 
-      const tgMsgId = Number(target.tgMsgId)
-      if (!Number.isFinite(tgMsgId) || tgMsgId <= 0)
-        return
+        const tgEmoji = qqEmojiIdToTgEmoji(like.emojiId)
+        if (!tgEmoji)
+          continue
 
-      if (isAdd) {
-        await this.sendTgReaction(target.tgChatId, tgMsgId, tgEmoji)
-      }
-      else if (Number(like.count) <= 0) {
-        await this.sendTgReaction(target.tgChatId, tgMsgId, null)
+        if (!targetLoaded) {
+          targetLoaded = true
+          const seq = Number(event.messageId)
+          if (!Number.isFinite(seq))
+            return
+
+          target = await this.messageMapper.findTgTargetByQqSeq(this.instance.id, groupId, seq, 'group')
+          if (!target)
+            return
+
+          tgMsgId = Number(target.tgMsgId)
+          if (!Number.isFinite(tgMsgId) || tgMsgId <= 0)
+            return
+        }
+
+        if (!target)
+          return
+
+        if (isAdd) {
+          await this.sendTgReaction(target.tgChatId, tgMsgId, tgEmoji)
+        }
+        else {
+          let shouldClear = false
+          const getEmojiLikes = (this.qqClient as any)?.getEmojiLikes
+          if (typeof getEmojiLikes === 'function') {
+            try {
+              const resp = await getEmojiLikes.call(this.qqClient, {
+                message_id: String(event.messageId),
+                emoji_id: String(like.emojiId),
+                count: 1,
+              })
+              const list = Array.isArray(resp?.emoji_like_list)
+                ? resp.emoji_like_list
+                : Array.isArray(resp?.data?.emoji_like_list)
+                  ? resp.data.emoji_like_list
+                  : null
+              shouldClear = list !== null ? list.length === 0 : Number(like.count) <= 0
+            }
+            catch (error) {
+              logger.debug(
+                { error, messageId: String(event.messageId), emojiId: String(like.emojiId) },
+                '[ReactionSync][QQ->TG] getEmojiLikes failed, falling back to like.count',
+              )
+              shouldClear = Number(like.count) <= 0
+            }
+          }
+          else {
+            shouldClear = Number(like.count) <= 0
+          }
+
+          if (shouldClear) {
+            await this.sendTgReaction(target.tgChatId, tgMsgId, null)
+          }
+        }
       }
     }
     catch (error) {

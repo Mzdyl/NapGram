@@ -36,7 +36,7 @@ const PERMISSION_LEVEL: Record<AdminPermission, number> = {
   'admin:read': 1,
   'admin:write': 1,
   'users:manage': 0,
-  'files:read': 3,
+  'files:read': 1,
   'files:write': 2,
   'files:delete': 1,
   'instances:read': 3,

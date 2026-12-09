@@ -44,16 +44,17 @@ function makeContext(overrides: Partial<any> = {}): CommandContext {
       isAdmin: mock().mockImplementation((uid: string) => uid === 'tg:u:777'),
       ...overrides.permissionChecker,
     },
-    extractThreadId: mock().mockReturnValue(undefined),
-    replyTG: mock().mockResolvedValue(900),
+    extractThreadId: overrides.extractThreadId ?? mock().mockReturnValue(undefined),
+    replyTG: overrides.replyTG ?? mock().mockResolvedValue(900),
   } as unknown as CommandContext
 }
 
 describe('SearchCommandHandler helpers', () => {
-  it('parses keyword and optional page number with clamping', () => {
+  it('parses keyword and optional page number with empty token filtering and MAX_PAGE guard', () => {
     expect(parseSearchArgs(['hello'])).toEqual({ keyword: 'hello', page: 1 })
     expect(parseSearchArgs(['hello', 'world', '2'])).toEqual({ keyword: 'hello world', page: 2 })
-    expect(parseSearchArgs(['hello', '999'])).toEqual({ keyword: 'hello', page: 50 })
+    expect(parseSearchArgs(['hello', '999'])).toEqual({ keyword: 'hello 999', page: 1 })
+    expect(parseSearchArgs(['hello', '', '  ', '3'])).toEqual({ keyword: 'hello', page: 3 })
     expect(parseSearchArgs(['12345'])).toEqual({ keyword: '12345', page: 1 })
     expect(parseSearchArgs(['hello', '0'])).toEqual({ keyword: 'hello 0', page: 1 })
   })
@@ -75,6 +76,8 @@ describe('SearchCommandHandler', () => {
     expect(queryMessages).toHaveBeenCalledWith({
       instanceId: 5,
       tgChatId: -1001234567890n,
+      qqChatType: 'group',
+      qqRoomId: 666666n,
       pattern: '%关键词%',
       limit: 11,
       offset: 10,
@@ -181,5 +184,46 @@ describe('SearchCommandHandler', () => {
 
     await handler.execute(makeMsg({ chat: { id: '-100222', type: 'group' } }), ['test'])
     expect((ctx.tgBot.sendText as any).mock.calls[0][1]).toBe('❌ 当前聊天未绑定任何 QQ 聊天')
+  })
+
+  it('passes allowFallback=false inside Forum Topics and truncates long nick/chatTag to 40 chars', async () => {
+    const findByTG = mock().mockReturnValue({
+      id: 2,
+      qqChatType: 'group',
+      qqRoomId: 888888n,
+      qqDisplayName: 'G'.repeat(60),
+      tgChatId: -1001234567890n,
+      tgThreadId: 55n,
+    })
+    const ctx = makeContext({
+      instance: {
+        id: 5,
+        forwardPairs: {
+          findByTG,
+          getAll: mock().mockReturnValue([
+            { qqRoomId: 888888n, qqDisplayName: 'C'.repeat(60), tgChatId: -1001234567890n },
+          ]),
+        },
+      },
+      extractThreadId: mock().mockReturnValue(55n),
+    })
+    const queryMessages = mock().mockResolvedValue([
+      {
+        id: 1,
+        tgChatId: -1001234567890n,
+        tgMsgId: 88n,
+        time: 1700000000,
+        nick: 'N'.repeat(60),
+        tgMessageText: 'hello',
+        brief: null,
+      },
+    ])
+    const handler = new SearchCommandHandler(ctx, { queryMessages })
+    await handler.execute(makeMsg(), ['hello'])
+
+    expect(findByTG).toHaveBeenCalledWith('-1001234567890', 55n, false)
+    const sentText = (ctx.tgBot.sendText as any).mock.calls[0][1]
+    expect(sentText).toContain(`${'N'.repeat(39)}…: hello`)
+    expect(sentText).not.toContain('N'.repeat(45))
   })
 })

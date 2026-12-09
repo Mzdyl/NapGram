@@ -414,4 +414,31 @@ describe('qqAccountHealthMonitor', () => {
     expect(host2.tgBot!.sendText).toHaveBeenCalledTimes(1)
     expect(host2.tgBot!.sendText.mock.calls[0][0]).toBe(999002)
   })
+
+  it('向 getStatus 传入 probeTimeoutMs，且探测途中 WS 断开时重置 offlineStreak 并跳过', async () => {
+    let connected = true
+    let resolveProbe!: (val: any) => void
+    const getStatus = mock(() => new Promise((resolve) => {
+      resolveProbe = resolve
+    }))
+    const client = makeClient({
+      getStatus,
+      isConnected: () => connected,
+    })
+    const host = makeHost({ qqClient: client, isSetup: true })
+    const monitor = new QQAccountHealthMonitor(host, { probeTimeoutMs: 7_500 })
+
+    const pending = monitor.checkOnce()
+    expect(getStatus).toHaveBeenCalledWith(7_500)
+
+    // 探测尚未返回时 WS 断开
+    connected = false
+    resolveProbe({ online: false, good: false })
+
+    const snap = await pending
+    expect(snap.checked).toBe(false)
+    expect(snap.skipped).toBe('ws-disconnected')
+    expect(snap.consecutiveOffline).toBe(0)
+    expect(host.tgBot!.sendText).not.toHaveBeenCalled()
+  })
 })

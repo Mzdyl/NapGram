@@ -1005,7 +1005,7 @@ describe('instance', () => {
     })
 
     // Trigger updateDb by changing a property
-    instance.isSetup = true
+    instance.isSetup = false
 
     // Wait for floating promise
     await new Promise(resolve => setImmediate(resolve))
@@ -1014,6 +1014,26 @@ describe('instance', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       'Failed to update instance in DB',
     )
+  })
+
+  it('short-circuits set isSetup when value is unchanged and supports on/off/emit', async () => {
+    dbMocks.query.instance.findFirst.mockResolvedValue(configuredInstance())
+    const instance = await Instance.start(102, 'token')
+    expect(instance.isSetup).toBe(true)
+
+    dbMocks.update.mockClear()
+    instance.isSetup = true
+    expect(dbMocks.update).not.toHaveBeenCalled()
+
+    const received: any[] = []
+    const listener = (payload: any) => received.push(payload)
+    instance.on('userbot-online', listener)
+    instance.emit('userbot-online', { id: 1 })
+    expect(received).toEqual([{ id: 1 }])
+
+    instance.off('userbot-online', listener)
+    instance.emit('userbot-online', { id: 2 })
+    expect(received).toEqual([{ id: 1 }])
   })
 
   it('handles setWorkMode transitions', async () => {

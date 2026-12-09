@@ -3,7 +3,7 @@ import { bunEnv } from '../../../../../../shared/utils/runtime.js'
 import { db } from '@napgram/db-kit'
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { clearReplyPreviewCache, lookupReplyPreview, renderContent } from '../../utils/render.js'
-import { ForwardMapper } from '../MessageMapper.js'
+import { extractTgTextAndFileId, ForwardMapper } from '../MessageMapper.js'
 
 const loggerMocks = { debug: mock(), info: mock(), warn: mock(), error: mock() }
 
@@ -90,7 +90,7 @@ describe('forwardMapper', () => {
     await mapper.saveTgToQqMapping(createTgUnified({ sender: { id: '30003' } as any }), { id: 88, text: 'hello tg', media: { id: '9001' }, sender: { id: 30003, username: 'tg-user' } }, { data: { message_id: 99, real_seq: 199 } }, { instanceId: 7, qqRoomId: BigInt(20002), tgChatId: BigInt(-10040004), qqChatType: 'private' })
     expect(db.execute).toHaveBeenCalledTimes(1)
     const query = (db.execute as any).mock.calls[0][0] as any
-    expect(query.values).toEqual(['private', BigInt(20002), BigInt(0), 1_700_000_000, 99, 199, BigInt(0), 1, BigInt(-10040004), BigInt(88), BigInt(30003), 'hello tg', BigInt(9001), 7, 'tg-user', 'from tg [文件:report.txt]'])
+    expect(query.values).toEqual(['private', BigInt(20002), BigInt(0), 1_700_000_000, 99, '199', BigInt(0), 1, BigInt(-10040004), BigInt(88), BigInt(30003), 'hello tg', BigInt(9001), 7, 'tg-user', 'from tg [文件:report.txt]'])
     expect(loggerMocks.debug).toHaveBeenCalledWith('Saved TG->QQ mapping: seq=99 <-> tgMsgId=88')
   })
 
@@ -100,7 +100,7 @@ describe('forwardMapper', () => {
     expect(query.values[2]).toBe(BigInt(777))
     expect(query.values[3]).toBe(1_700_000_777)
     expect(query.values[4]).toBe(99)
-    expect(query.values[5]).toBe(456)
+    expect(query.values[5]).toBe('456')
     expect(query.values[6]).toBe(BigInt(123456789))
     expect(query.values[7]).toBe(2)
   })
@@ -121,7 +121,7 @@ describe('forwardMapper', () => {
   it('stores QQ to TG mappings using raw sender fields and message metadata', async () => {
     await mapper.saveMessage(createQqMessage({ metadata: { raw: { message_id: 123, real_seq: 888, rand: 456, sender: { card: ' Group Card ', nickname: ' Nick ' } } } }), { id: 77, text: 'hello', media: { id: '555' }, sender: { id: 90001 } }, 7, BigInt(20002), BigInt(-10040004))
     const query = (db.execute as any).mock.calls[0][0] as any
-    expect(query.values).toEqual(['group', BigInt(20002), BigInt(10001), 1_700_000_500, 123, 888, BigInt(456), 0, BigInt(-10040004), BigInt(77), BigInt(90001), 'hello', BigInt(555), 7, 'Group Card', 'hello [图片]'])
+    expect(query.values).toEqual(['group', BigInt(20002), BigInt(10001), 1_700_000_500, 123, '888', BigInt(456), 0, BigInt(-10040004), BigInt(77), BigInt(90001), 'hello', BigInt(555), 7, 'Group Card', 'hello [图片]'])
   })
 
   it('falls back to sender name and defaults when saving QQ messages', async () => {
@@ -252,7 +252,7 @@ describe('forwardMapper', () => {
   it('queries ignoreDelete=false and ORDER BY id DESC in findQqSource and findTgMsgId', async () => {
     ;(db.execute as any).mockResolvedValueOnce(queryResult([{ seq: 123, realSeq: 999, tgMessageText: 'hi', tgFileId: '555' }]))
     const source = await mapper.findQqSource(7, BigInt(-10040004), BigInt(77))
-    expect(source).toMatchObject({ seq: 123, realSeq: 999, tgMessageText: 'hi', tgFileId: BigInt(555) })
+    expect(source).toMatchObject({ seq: 123, realSeq: '999', tgMessageText: 'hi', tgFileId: BigInt(555) })
     const sourceSql = (db.execute as any).mock.calls[0][0].strings.join(' ')
     expect(sourceSql).toContain('"ignoreDelete" = false')
     expect(sourceSql).toContain('ORDER BY "id" DESC')
@@ -301,5 +301,56 @@ describe('forwardMapper', () => {
     ;(db.execute as any).mockClear()
     expect(await mapper.findTgTargetByQqSeq(7, '20002', 123)).toBeUndefined()
     expect(db.execute).not.toHaveBeenCalled()
+  })
+
+  it('clamps unsigned 64-bit BigInts safely in saveMessage and extractTgTextAndFileId and clamps out-of-range int32 fields on insert', async () => {
+    const extracted = extractTgTextAndFileId({ text: 'hi', media: { id: '18446744073709551615' } })
+    expect(extracted.tgFileId).toBe(-1n)
+
+    await mapper.saveMessage(
+      createQqMessage({
+        sender: { id: 'not-a-number', name: 'BadId' },
+        timestamp: 9_999_999_999_999, // > int32 max when /1000
+        metadata: {
+          raw: {
+            message_id: '7000000000000', // > int32 max
+            real_seq: '9007199254740993', // > Number.MAX_SAFE_INTEGER
+            rand: '18446744073709551615', // uint64 max
+            sender: { nickname: 'Nick' },
+          },
+        },
+      }),
+      { id: '18446744073709551614', sender: { id: 'bad-tg-sender' }, media: { id: '18446744073709551615' } },
+      7,
+      BigInt(20002),
+      BigInt(-10040004),
+    )
+
+    const query = (db.execute as any).mock.calls[0][0] as any
+    expect(query.values[2]).toBe(0n) // qqSenderId fallback
+    expect(query.values[3]).toBe(1_700_000_000) // time fallback to Date.now()/1000
+    expect(query.values[4]).toBe(0) // seq fallback (out of int32)
+    expect(query.values[5]).toBe('9007199254740993') // realSeq preserved as exact string
+    expect(query.values[6]).toBe(-1n) // rand wrapped to signed int64
+    expect(query.values[9]).toBe(-2n) // tgMsgId wrapped to signed int64
+    expect(query.values[10]).toBe(0n) // tgSenderId fallback
+    expect(query.values[12]).toBe(-1n) // tgFileId wrapped to signed int64
+  })
+
+  it('rejects empty strings and out-of-int32 64-bit seqs in findTgMsgId, existsQqMessage, and findTgTargetByQqSeq without querying DB', async () => {
+    expect(await mapper.findTgMsgId(7, BigInt(20002), '')).toBeUndefined()
+    expect(await mapper.findTgMsgId(7, BigInt(20002), '   ')).toBeUndefined()
+    expect(await mapper.findTgMsgId(7, BigInt(20002), '9007199254740993')).toBeUndefined()
+    expect(await mapper.existsQqMessage(7, 'group', BigInt(20002), '' as any)).toBe(false)
+    expect(await mapper.existsQqMessage(7, 'group', BigInt(20002), 3_000_000_000)).toBe(false)
+    expect(await mapper.findTgTargetByQqSeq(7, '20002', '' as any)).toBeUndefined()
+    expect(await mapper.findTgTargetByQqSeq(7, '20002', '3000000000')).toBeUndefined()
+    expect(db.execute).not.toHaveBeenCalled()
+  })
+
+  it('preserves >53-bit realSeq string without precision loss in findQqSource', async () => {
+    ;(db.execute as any).mockResolvedValueOnce(queryResult([{ seq: 123, realSeq: '9007199254740993' }]))
+    const source = await mapper.findQqSource(7, BigInt(-10040004), BigInt(77))
+    expect(source?.realSeq).toBe('9007199254740993')
   })
 })

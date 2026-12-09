@@ -380,6 +380,7 @@ export class PairLifecycleService {
   private readonly inflight = new Map<string, Promise<PairCleanupResult[]>>()
   private readonly errorThrottle = new Map<string, number>()
   private started = false
+  private tgChatMemberDescriptor?: any
 
   constructor(
     private readonly instance: Instance,
@@ -603,7 +604,15 @@ export class PairLifecycleService {
     }
     try {
       const dispatcher: any = (this.tgBot as any)?.dispatcher
-      dispatcher?.offChatMemberUpdate?.(this.onTgChatMemberUpdate)
+      if (this.tgChatMemberDescriptor !== undefined) {
+        if (typeof dispatcher?.removeUpdateHandler === 'function') {
+          dispatcher.removeUpdateHandler(this.tgChatMemberDescriptor)
+        }
+        else {
+          dispatcher?.offChatMemberUpdate?.(this.onTgChatMemberUpdate)
+        }
+        this.tgChatMemberDescriptor = undefined
+      }
     }
     catch (error) {
       logger.debug({ error }, '[PairLifecycle] failed to detach TG listeners')
@@ -626,12 +635,23 @@ export class PairLifecycleService {
 
   private attachTgListeners(): void {
     const dispatcher: any = (this.tgBot as any)?.dispatcher
-    if (!dispatcher || typeof dispatcher.onChatMemberUpdate !== 'function') {
-      logger.debug('[PairLifecycle] TG dispatcher has no onChatMemberUpdate(); use error-driven or explicit calls')
+    if (!dispatcher || (typeof dispatcher.addUpdateHandler !== 'function' && typeof dispatcher.onChatMemberUpdate !== 'function')) {
+      logger.debug('[PairLifecycle] TG dispatcher has no addUpdateHandler()/onChatMemberUpdate(); use error-driven or explicit calls')
       return
     }
     try {
-      dispatcher.onChatMemberUpdate(this.onTgChatMemberUpdate)
+      if (typeof dispatcher.addUpdateHandler === 'function') {
+        const descriptor = {
+          name: 'chat_member' as const,
+          callback: this.onTgChatMemberUpdate,
+        }
+        dispatcher.addUpdateHandler(descriptor)
+        this.tgChatMemberDescriptor = descriptor
+      }
+      else {
+        dispatcher.onChatMemberUpdate(this.onTgChatMemberUpdate)
+        this.tgChatMemberDescriptor = this.onTgChatMemberUpdate
+      }
     }
     catch (error) {
       logger.debug({ error }, '[PairLifecycle] failed to attach TG chat-member listener')
@@ -727,7 +747,7 @@ export class PairLifecycleService {
     }
   }
 
-  private onTgChatMemberUpdate = (update: any): void => {
+  private onTgChatMemberUpdate = (update: any): 'continue' => {
     // Observation only. mtcute also emits member updates for our own account on
     // initial sync and on permission changes, so acting on them disabled pairs
     // that were perfectly usable ("tg-bot-removed" notices for six live chats).
@@ -735,7 +755,7 @@ export class PairLifecycleService {
     // path), which cannot be a false positive.
     try {
       if (!update || update.isSelf !== true)
-        return
+        return 'continue'
       logger.debug({
         type: update.type,
         chatId: update.chat?.id ?? update.raw?.channelId ?? update.raw?.chatId,
@@ -744,6 +764,7 @@ export class PairLifecycleService {
     catch (error) {
       logger.debug({ error }, '[PairLifecycle] failed to inspect TG chat member update')
     }
+    return 'continue'
   }
 
   private coalesce(key: string, task: () => Promise<PairCleanupResult[]>): Promise<PairCleanupResult[]> {

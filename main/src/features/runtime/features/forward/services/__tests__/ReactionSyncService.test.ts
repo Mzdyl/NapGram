@@ -158,6 +158,48 @@ describe('ReactionSyncService', () => {
       await tgBot.emitReaction({ chatId: -100500, messageId: 77, actorId: 12345, added: ['👍'], removed: [] })
       expect(qqClient.setMsgEmojiLike).not.toHaveBeenCalled()
 
+      // forwardMode TG->QQ disabled ('10')
+      findPairByTGWithChatType.mockResolvedValue({ id: 1, qqChatType: 'group', flags: 0, forwardMode: '10' })
+      await tgBot.emitReaction({ chatId: -100500, messageId: 77, actorId: 12345, added: ['👍'], removed: [] })
+      expect(qqClient.setMsgEmojiLike).not.toHaveBeenCalled()
+
+      service.destroy()
+    })
+
+    it('syncs TG -> QQ reactions for Forum Topic bindings (tgThreadId != null) by resolving pair from messageMapper.findQqSource', async () => {
+      forwardMap = {
+        getAll: mock().mockReturnValue([
+          { id: 10, tgChatId: BigInt(-100500), tgThreadId: BigInt(42), qqRoomId: BigInt(20002), qqChatType: 'group', flags: 0 },
+        ]),
+        findByTG: mock().mockReturnValue(undefined),
+      }
+      messageMapper.findQqSource.mockResolvedValue({
+        seq: 4242,
+        qqRoomId: BigInt(20002),
+        qqChatType: 'group',
+      })
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      findPairByQQWithChatType.mockResolvedValue({
+        id: 10,
+        tgChatId: BigInt(-100500),
+        tgThreadId: BigInt(42),
+        qqRoomId: BigInt(20002),
+        qqChatType: 'group',
+        flags: 0,
+      })
+
+      const service = buildService()
+      await tgBot.emitReaction({
+        chatId: -100500,
+        messageId: 77,
+        actorId: 12345,
+        added: ['👍'],
+        removed: [],
+      })
+
+      expect(messageMapper.findQqSource).toHaveBeenCalledWith(1, BigInt(-100500), BigInt(77))
+      expect(findPairByQQWithChatType).toHaveBeenCalledWith(forwardMap, 1, BigInt(20002), 'group')
+      expect(qqClient.setMsgEmojiLike).toHaveBeenCalledWith('4242', '128077', true)
       service.destroy()
     })
   })
@@ -269,6 +311,61 @@ describe('ReactionSyncService', () => {
       })
       expect(tgBot.sendReaction).toHaveBeenCalledTimes(2)
 
+      service.destroy()
+    })
+
+    it('processes all likes in event.likes, respects forwardMode[0], and verifies removal via getEmojiLikes', async () => {
+      // forwardMode[0] === '0' skips QQ -> TG
+      findPairByQQWithChatType.mockResolvedValue({ id: 1, qqChatType: 'group', flags: 0, forwardMode: '01' })
+      const service = buildService()
+      await service.handleQqEmojiLike({
+        groupId: '20002',
+        messageId: '4242',
+        userId: '55501',
+        isAdd: true,
+        likes: [{ emojiId: '76', count: 1 }],
+      })
+      expect(tgBot.sendReaction).not.toHaveBeenCalled()
+
+      // Multiple likes in a single event
+      findPairByQQWithChatType.mockResolvedValue({ id: 1, qqChatType: 'group', flags: 0, forwardMode: '11' })
+      await service.handleQqEmojiLike({
+        groupId: '20002',
+        messageId: '4242',
+        userId: '55501',
+        isAdd: true,
+        likes: [{ emojiId: '76', count: 1 }, { emojiId: '128293', count: 1 }],
+      })
+      expect(tgBot.sendReaction).toHaveBeenCalledTimes(2)
+      expect(tgBot.sendReaction).toHaveBeenNthCalledWith(1, BigInt(-100500), 77, '👍')
+      expect(tgBot.sendReaction).toHaveBeenNthCalledWith(2, BigInt(-100500), 77, '🔥')
+
+      // Removal with getEmojiLikes returning non-empty list -> do NOT clear
+      tgBot.sendReaction.mockClear()
+      const getEmojiLikes = mock()
+        .mockResolvedValueOnce({ emoji_like_list: [{ tinyId: '1' }] })
+        .mockResolvedValueOnce({ data: { emoji_like_list: [] } })
+      ;(qqClient as any).getEmojiLikes = getEmojiLikes
+
+      await service.handleQqEmojiLike({
+        groupId: '20002',
+        messageId: '4242',
+        userId: '55501',
+        isAdd: false,
+        likes: [{ emojiId: '76', count: 1 }],
+      })
+      expect(getEmojiLikes).toHaveBeenCalledWith({ message_id: '4242', emoji_id: '76', count: 1 })
+      expect(tgBot.sendReaction).not.toHaveBeenCalled()
+
+      // Removal with getEmojiLikes returning empty list (even when like.count === 1) -> clear TG reaction!
+      await service.handleQqEmojiLike({
+        groupId: '20002',
+        messageId: '4242',
+        userId: '55501',
+        isAdd: false,
+        likes: [{ emojiId: '76', count: 1 }],
+      })
+      expect(tgBot.sendReaction).toHaveBeenCalledWith(BigInt(-100500), 77, null)
       service.destroy()
     })
   })

@@ -510,6 +510,17 @@ describe('personalPairProvisioner', () => {
     expect(() => toTelegramPeerId(BigInt(-10020002))).not.toThrow()
   })
 
+  it('clears pending avatar retry timers on destroy()', () => {
+    const runtime = createRuntime()
+    const provisioner: any = new PersonalPairProvisioner(runtime.instance, runtime.forwardMap, runtime.qqClient)
+    const run = mock()
+    provisioner.deferAvatarRetry(run, 60_000)
+    expect(provisioner.avatarRetryTimers.size).toBe(1)
+
+    provisioner.destroy()
+    expect(provisioner.avatarRetryTimers.size).toBe(0)
+  })
+
   /**
    * 建群首次设头像：QQ `s=640` 可能给小图，直接上传会撞 `400 PHOTO_CROP_SIZE_SMALL`。
    * 这里走真实 `applyQqChatAvatar`（把 NODE_ENV 临时切出 test，否则该方法直接早退），

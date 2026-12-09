@@ -6,6 +6,8 @@ import { buildReplyPreviewFromMessage, lookupReplyPreview, rememberReplyPreview,
 
 /** 取被引用消息的超时：引用预览是锦上添花，绝不拖住转发本身 */
 const REPLY_PREVIEW_TIMEOUT_MS = 3000
+const INT32_MIN = -2_147_483_648
+const INT32_MAX = 2_147_483_647
 
 type QqChatType = 'private' | 'group' | 'channel'
 
@@ -15,7 +17,7 @@ interface MessageInsertValues {
   qqSenderId: bigint
   time: number
   seq: number
-  realSeq?: number | null
+  realSeq?: string | null
   rand: bigint
   pktnum: number
   tgChatId: bigint
@@ -26,6 +28,27 @@ interface MessageInsertValues {
   instanceId: number
   nick?: string | null
   brief: string
+}
+
+function toSignedInt64(value: unknown, fallback = BigInt(0)): bigint {
+  if (value === undefined || value === null || value === '')
+    return BigInt.asIntN(64, fallback)
+  if (typeof value === 'bigint')
+    return BigInt.asIntN(64, value)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value))
+      return BigInt.asIntN(64, fallback)
+    return BigInt.asIntN(64, BigInt(Math.trunc(value)))
+  }
+  const str = String(value).trim()
+  if (!/^-?\d+$/.test(str))
+    return BigInt.asIntN(64, fallback)
+  try {
+    return BigInt.asIntN(64, BigInt(str))
+  }
+  catch {
+    return BigInt.asIntN(64, fallback)
+  }
 }
 
 export function extractTgTextAndFileId(tgMsg: any): { tgMessageText: string | null, tgFileId: bigint | null } {
@@ -45,7 +68,7 @@ export function extractTgTextAndFileId(tgMsg: any): { tgMessageText: string | nu
     const str = String(rawFileId).trim()
     if (/^-?\d+$/.test(str)) {
       try {
-        tgFileId = BigInt(str)
+        tgFileId = BigInt.asIntN(64, BigInt(str))
       }
       catch {
         tgFileId = null
@@ -173,29 +196,63 @@ export class ForwardMapper {
     return values.find(value => value !== undefined && value !== null && value !== '')
   }
 
-  private normalizeNullableInt(value: unknown): number | null {
+  private normalizeRealSeq(value: unknown): string | null {
     if (value === undefined || value === null || value === '')
       return null
-    const numeric = Number(value)
-    return Number.isFinite(numeric) ? Math.trunc(numeric) : null
+    if (typeof value === 'bigint')
+      return value >= BigInt(0) ? value.toString() : null
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value))
+        return null
+      return String(value)
+    }
+    const str = String(value).trim()
+    if (!/^\d+$/.test(str))
+      return null
+    return str
   }
 
-  private normalizeNumber(value: unknown, fallback = 0): number {
-    if (value === undefined || value === null || value === '')
-      return fallback
-    const numeric = Number(value)
-    return Number.isFinite(numeric) ? numeric : fallback
+  private toSignedInt32OrNull(value: unknown): number | null {
+    if (value === undefined || value === null)
+      return null
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (!trimmed || !/^-?\d+$/.test(trimmed))
+        return null
+      const numeric = Number(trimmed)
+      if (!Number.isSafeInteger(numeric) || numeric < INT32_MIN || numeric > INT32_MAX)
+        return null
+      return numeric
+    }
+    if (typeof value === 'bigint') {
+      if (value < BigInt(INT32_MIN) || value > BigInt(INT32_MAX))
+        return null
+      return Number(value)
+    }
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || !Number.isInteger(value))
+        return null
+      if (value < INT32_MIN || value > INT32_MAX)
+        return null
+      return value
+    }
+    return null
+  }
+
+  private toSignedInt32(value: unknown, fallback = 0): number {
+    const parsed = this.toSignedInt32OrNull(value)
+    if (parsed !== null)
+      return parsed
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      const truncated = Math.trunc(value)
+      if (truncated >= INT32_MIN && truncated <= INT32_MAX)
+        return truncated
+    }
+    return fallback
   }
 
   private normalizeBigInt(value: unknown, fallback = BigInt(0)): bigint {
-    if (value === undefined || value === null || value === '')
-      return fallback
-    try {
-      return BigInt(value as any)
-    }
-    catch {
-      return fallback
-    }
+    return toSignedInt64(value, fallback)
   }
 
   private getReceiptRaw(receipt: any) {
@@ -216,7 +273,7 @@ export class ForwardMapper {
 
   private getReceiptSeq(receipt: any) {
     const raw = this.getReceiptRaw(receipt)
-    return this.normalizeNumber(this.pickFirstDefined(
+    return this.toSignedInt32(this.pickFirstDefined(
       receipt?.seq,
       receipt?.messageSeq,
       receipt?.message_seq,
@@ -226,7 +283,7 @@ export class ForwardMapper {
       raw?.fetched?.message_id,
       raw?.fetched?.messageId,
       this.getReceiptMessageId(receipt),
-    ))
+    ), 0)
   }
 
   async saveTgToQqMapping(unified: UnifiedMessage, tgMsg: any, receipt: any, pair: any) {
@@ -242,24 +299,24 @@ export class ForwardMapper {
     try {
       const nick = unified.sender?.name || tgMsg?.sender?.name || tgMsg?.sender?.username || tgMsg?.sender?.displayName || null
       const seq = this.getReceiptSeq(receipt)
-      const realSeq = this.normalizeNullableInt(this.pickFirstDefined(receipt?.realSeq, receipt?.real_seq, raw?.real_seq, raw?.realSeq, raw?.fetched?.real_seq, raw?.fetched?.realSeq))
-      const rand = this.normalizeBigInt(this.pickFirstDefined(receipt?.rand, raw?.rand, raw?.fetched?.rand))
-      const pktnum = this.normalizeNumber(this.pickFirstDefined(receipt?.pktnum, receipt?.pktNum, raw?.pktnum, raw?.pktNum, raw?.fetched?.pktnum, raw?.fetched?.pktNum), 1)
-      const time = this.normalizeNumber(this.pickFirstDefined(receipt?.time, raw?.time, raw?.fetched?.time), Math.floor(Date.now() / 1000))
-      const qqSenderId = this.normalizeBigInt(this.pickFirstDefined(receipt?.senderId, raw?.sender_id, raw?.user_id, raw?.sender?.user_id, raw?.fetched?.sender_id, raw?.fetched?.user_id, raw?.fetched?.sender?.user_id))
+      const realSeq = this.normalizeRealSeq(this.pickFirstDefined(receipt?.realSeq, receipt?.real_seq, raw?.real_seq, raw?.realSeq, raw?.fetched?.real_seq, raw?.fetched?.realSeq))
+      const rand = BigInt.asIntN(64, this.normalizeBigInt(this.pickFirstDefined(receipt?.rand, raw?.rand, raw?.fetched?.rand)))
+      const pktnum = this.toSignedInt32(this.pickFirstDefined(receipt?.pktnum, receipt?.pktNum, raw?.pktnum, raw?.pktNum, raw?.fetched?.pktnum, raw?.fetched?.pktNum), 1)
+      const time = this.toSignedInt32(this.pickFirstDefined(receipt?.time, raw?.time, raw?.fetched?.time), Math.floor(Date.now() / 1000))
+      const qqSenderId = BigInt.asIntN(64, this.normalizeBigInt(this.pickFirstDefined(receipt?.senderId, raw?.sender_id, raw?.user_id, raw?.sender?.user_id, raw?.fetched?.sender_id, raw?.fetched?.user_id, raw?.fetched?.sender?.user_id)))
       const { tgMessageText, tgFileId } = extractTgTextAndFileId(tgMsg)
       await this.insertMessage({
         qqChatType: this.getQqChatTypeFromPair(pair),
-        qqRoomId: pair.qqRoomId,
+        qqRoomId: BigInt.asIntN(64, this.normalizeBigInt(pair.qqRoomId)),
         qqSenderId,
         time,
         seq,
         realSeq,
         rand,
         pktnum,
-        tgChatId: BigInt(pair.tgChatId),
-        tgMsgId: BigInt(tgMsg.id),
-        tgSenderId: BigInt(tgMsg.sender?.id || 0),
+        tgChatId: BigInt.asIntN(64, this.normalizeBigInt(pair.tgChatId)),
+        tgMsgId: BigInt.asIntN(64, this.normalizeBigInt(tgMsg?.id)),
+        tgSenderId: BigInt.asIntN(64, this.normalizeBigInt(tgMsg?.sender?.id)),
         tgMessageText,
         tgFileId,
         instanceId: pair.instanceId,
@@ -284,26 +341,26 @@ export class ForwardMapper {
       const nickname = typeof rawSender.nickname === 'string' ? rawSender.nickname.trim() : ''
       const senderName = typeof qqMsg.sender?.name === 'string' ? qqMsg.sender.name.trim() : ''
       const nick = card || nickname || senderName || null
-      const seq = raw.message_id || raw.seq || 0
-      const realSeq = this.normalizeNullableInt(this.pickFirstDefined(raw?.real_seq, raw?.realSeq))
-      const rand = raw.rand || 0
-      const time = Math.floor(qqMsg.timestamp / 1000)
-      const qqSenderId = BigInt(qqMsg.sender?.id ?? 0)
-      const tgMsgId = tgMsg?.id ?? 0
-      const tgSenderId = BigInt(tgMsg?.sender?.id ?? 0)
+      const seq = this.toSignedInt32(this.pickFirstDefined(raw.message_id, raw.seq), 0)
+      const realSeq = this.normalizeRealSeq(this.pickFirstDefined(raw?.real_seq, raw?.realSeq))
+      const rand = BigInt.asIntN(64, this.normalizeBigInt(raw.rand))
+      const time = this.toSignedInt32(Math.floor(qqMsg.timestamp / 1000), Math.floor(Date.now() / 1000))
+      const qqSenderId = BigInt.asIntN(64, this.normalizeBigInt(qqMsg.sender?.id))
+      const tgMsgId = BigInt.asIntN(64, this.normalizeBigInt(tgMsg?.id))
+      const tgSenderId = BigInt.asIntN(64, this.normalizeBigInt(tgMsg?.sender?.id))
       const { tgMessageText, tgFileId } = extractTgTextAndFileId(tgMsg)
 
       await this.insertMessage({
         qqChatType: this.getQqChatTypeFromMessage(qqMsg),
-        qqRoomId,
+        qqRoomId: BigInt.asIntN(64, this.normalizeBigInt(qqRoomId)),
         qqSenderId,
         time,
         seq,
         realSeq,
-        rand: BigInt(rand),
-        pktnum: 0,
-        tgChatId,
-        tgMsgId: BigInt(tgMsgId),
+        rand,
+        pktnum: this.toSignedInt32(0, 0),
+        tgChatId: BigInt.asIntN(64, this.normalizeBigInt(tgChatId)),
+        tgMsgId,
         tgSenderId,
         tgMessageText,
         tgFileId,
@@ -318,8 +375,14 @@ export class ForwardMapper {
   }
 
   async findTgMsgId(instanceId: number, qqRoomId: bigint, qqMsgId: string, qqChatType: QqChatType = 'group'): Promise<bigint | undefined> {
-    const numericId = Number(qqMsgId)
-    if (!Number.isNaN(numericId)) {
+    const trimmed = String(qqMsgId ?? '').trim()
+    if (!trimmed) {
+      this.logger.debug('TG Msg ID not found for reply')
+      return undefined
+    }
+
+    const numericId = this.toSignedInt32OrNull(trimmed)
+    if (numericId !== null) {
       this.logger.debug(`Finding TG Msg ID by seq: instanceId=${instanceId}, qqRoomId=${qqRoomId}, seq=${numericId}`)
       const bySeq = (await this.executeRows<{ tgMsgId: string | number | bigint }>(sql`
         SELECT "tgMsgId"
@@ -346,7 +409,7 @@ export class ForwardMapper {
     // 以前这里拿 `msgId` 当 `qqSenderId` 再查一次 —— 纯幻觉代码，永不命中，等于没有兜底。
     // 现在改成**真的有用**的事：把被引用消息的「昵称 + 摘要」取回来喂给 render 的引用预览，
     // 让正文至少长得像 `(回复 张三：你好…)` 而不是一个内部 message_id。
-    await this.resolveReplyPreview(instanceId, qqRoomId, qqMsgId, qqChatType)
+    await this.resolveReplyPreview(instanceId, qqRoomId, trimmed, qqChatType)
 
     this.logger.debug('TG Msg ID not found for reply')
     return undefined
@@ -370,8 +433,7 @@ export class ForwardMapper {
     qqChatType: QqChatType = 'group',
   ): Promise<void> {
     const messageId = String(qqMsgId ?? '').trim()
-    const numericId = Number(messageId)
-    if (!messageId || Number.isNaN(numericId))
+    if (!messageId || !/^-?\d+$/.test(messageId))
       return
 
     // undefined = 没查过；null = 查过但没有 —— 两种都不该再打一次 RPC
@@ -382,29 +444,32 @@ export class ForwardMapper {
       return
     }
 
-    try {
-      const row = (await this.executeRows<{ nick?: string | null, brief?: string | null }>(sql`
-        SELECT "nick", "brief"
-        FROM "Message"
-        WHERE "instanceId" = ${instanceId}
-          AND "qqChatType" = ${qqChatType}
-          AND "qqRoomId" = ${qqRoomId}
-          AND "seq" = ${numericId}
-          AND "ignoreDelete" = false
-        ORDER BY "id" DESC
-        LIMIT 1
-      `))[0]
+    const numericId = this.toSignedInt32OrNull(messageId)
+    if (numericId !== null) {
+      try {
+        const row = (await this.executeRows<{ nick?: string | null, brief?: string | null }>(sql`
+          SELECT "nick", "brief"
+          FROM "Message"
+          WHERE "instanceId" = ${instanceId}
+            AND "qqChatType" = ${qqChatType}
+            AND "qqRoomId" = ${qqRoomId}
+            AND "seq" = ${numericId}
+            AND "ignoreDelete" = false
+          ORDER BY "id" DESC
+          LIMIT 1
+        `))[0]
 
-      const localName = typeof row?.nick === 'string' ? row.nick.trim() : ''
-      const localText = summarizeReplyText(row?.brief)
-      if (localName || localText) {
-        rememberReplyPreview(messageId, { name: localName, text: localText })
-        this.logger.debug(`Reply preview resolved from db: ${messageId}`)
-        return
+        const localName = typeof row?.nick === 'string' ? row.nick.trim() : ''
+        const localText = summarizeReplyText(row?.brief)
+        if (localName || localText) {
+          rememberReplyPreview(messageId, { name: localName, text: localText })
+          this.logger.debug(`Reply preview resolved from db: ${messageId}`)
+          return
+        }
       }
-    }
-    catch (e) {
-      this.logger.warn(e, 'Failed to read reply preview from db:')
+      catch (e) {
+        this.logger.warn(e, 'Failed to read reply preview from db:')
+      }
     }
 
     const client = await this.resolveQqClient(instanceId)
@@ -478,7 +543,7 @@ export class ForwardMapper {
     this.logger.debug(`Finding QQ source: instanceId=${instanceId}, tgChatId=${tgChatId}, tgMsgId=${tgMsgId}`)
     type SourceRow = {
       seq?: number
-      realSeq?: number | null
+      realSeq?: string | number | bigint | null
       rand?: string | number | bigint
       pktnum?: number
       qqRoomId?: string | number | bigint
@@ -518,18 +583,20 @@ export class ForwardMapper {
       `))[0]
     }
     this.logger.debug(`Found QQ source: ${msg ? 'yes' : 'no'} (seq=${msg?.seq})`)
-    return msg
-      ? {
-          ...msg,
-          rand: msg.rand === undefined ? undefined : BigInt(msg.rand),
-          qqRoomId: msg.qqRoomId === undefined ? undefined : BigInt(msg.qqRoomId),
-          qqChatType: msg.qqChatType === 'private' ? 'private' : msg.qqChatType === 'channel' ? 'channel' : 'group',
-          qqSenderId: msg.qqSenderId === undefined ? undefined : BigInt(msg.qqSenderId),
-          ...(msg.realSeq !== undefined && msg.realSeq !== null ? { realSeq: Number(msg.realSeq) } : {}),
-          ...(msg.tgMessageText !== undefined ? { tgMessageText: msg.tgMessageText } : {}),
-          ...(msg.tgFileId !== undefined && msg.tgFileId !== null ? { tgFileId: BigInt(msg.tgFileId) } : {}),
-        }
-      : undefined
+    if (!msg)
+      return undefined
+    const { realSeq: rawRealSeq, ...rest } = msg
+    const normalizedRealSeq = this.normalizeRealSeq(rawRealSeq)
+    return {
+      ...rest,
+      rand: msg.rand === undefined ? undefined : BigInt(msg.rand),
+      qqRoomId: msg.qqRoomId === undefined ? undefined : BigInt(msg.qqRoomId),
+      qqChatType: msg.qqChatType === 'private' ? 'private' : msg.qqChatType === 'channel' ? 'channel' : 'group',
+      qqSenderId: msg.qqSenderId === undefined ? undefined : BigInt(msg.qqSenderId),
+      ...(normalizedRealSeq !== null ? { realSeq: normalizedRealSeq } : {}),
+      ...(msg.tgMessageText !== undefined ? { tgMessageText: msg.tgMessageText } : {}),
+      ...(msg.tgFileId !== undefined && msg.tgFileId !== null ? { tgFileId: BigInt(msg.tgFileId) } : {}),
+    }
   }
 
   async markIgnoreDelete(instanceId: number, tgChatId: bigint, tgMsgId: bigint): Promise<void> {
@@ -544,8 +611,13 @@ export class ForwardMapper {
     `)
   }
 
-  async existsQqMessage(instanceId: number, qqChatType: QqChatType, qqRoomId: bigint, seq: number): Promise<boolean> {
-    if (this.shouldSkipPersistence() || !Number.isFinite(seq))
+  async existsQqMessage(instanceId: number, qqChatType: QqChatType, qqRoomId: bigint, seq: number | string): Promise<boolean> {
+    if (this.shouldSkipPersistence())
+      return false
+    if (typeof seq === 'string' && seq.trim() === '')
+      return false
+    const normalizedSeq = this.toSignedInt32OrNull(seq)
+    if (normalizedSeq === null)
       return false
     const rows = await this.executeRows<{ id?: number }>(sql`
       SELECT "id"
@@ -553,7 +625,7 @@ export class ForwardMapper {
       WHERE "instanceId" = ${instanceId}
         AND "qqChatType" = ${qqChatType}
         AND "qqRoomId" = ${BigInt(qqRoomId)}
-        AND "seq" = ${seq}
+        AND "seq" = ${normalizedSeq}
       LIMIT 1
     `)
     return rows.length > 0
@@ -562,10 +634,15 @@ export class ForwardMapper {
   async findTgTargetByQqSeq(
     instanceId: number,
     qqRoomId: string | number | bigint,
-    seq: number,
+    seq: number | string,
     qqChatType: QqChatType = 'group',
   ): Promise<{ tgChatId: bigint, tgMsgId: bigint } | undefined> {
-    if (this.shouldSkipPersistence() || !Number.isFinite(seq))
+    if (this.shouldSkipPersistence())
+      return undefined
+    if (typeof seq === 'string' && seq.trim() === '')
+      return undefined
+    const normalizedSeq = this.toSignedInt32OrNull(seq)
+    if (normalizedSeq === null)
       return undefined
 
     let roomIdBigInt: bigint
@@ -582,7 +659,7 @@ export class ForwardMapper {
       WHERE "instanceId" = ${instanceId}
         AND "qqChatType" = ${qqChatType}
         AND "qqRoomId" = ${roomIdBigInt}
-        AND "seq" = ${Math.trunc(seq)}
+        AND "seq" = ${normalizedSeq}
         AND "ignoreDelete" = false
       ORDER BY "id" DESC
       LIMIT 1

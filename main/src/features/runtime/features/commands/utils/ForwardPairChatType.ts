@@ -373,6 +373,8 @@ export async function findPairByTGWithChatType(
   tgThreadId: bigint | undefined,
   allowFallback: boolean,
 ): Promise<TypedForwardPair | undefined> {
+  if (!forwardMap || typeof (forwardMap as any).findByTG !== 'function')
+    return undefined
   const pair = forwardMap.findByTG(tgChatId, tgThreadId, allowFallback)
   if (!pair)
     return undefined
@@ -387,6 +389,8 @@ export async function findPairByQQWithChatType(
   qqRoomId: string | number | bigint,
   chatType: QqChatType,
 ): Promise<TypedForwardPair | undefined> {
+  if (!forwardMap || typeof (forwardMap as any).findByQQ !== 'function')
+    return undefined
   // 1) 内存表优先：`ForwardMap.byQQ` 的键就是 `${type}:${roomId}`，命中就不用碰数据库。
   const fromMap = findLoadedPairByQQ(forwardMap, qqRoomId, chatType)
   if (fromMap)
@@ -542,7 +546,15 @@ export interface TgChatMigrationOutcome {
 }
 
 /** 只读 `tgChatId` 及其归属：老库没有个人模式那几列，这里不碰它们。 */
-async function selectPairsByTgChatId(tgChatId: bigint): Promise<any[]> {
+async function selectPairsByTgChatId(tgChatId: bigint, instanceId?: number): Promise<any[]> {
+  if (instanceId !== undefined) {
+    return await executeRows(sql`
+      SELECT "id", "instanceId", "qqRoomId", "qqChatType"
+      FROM "ForwardPair"
+      WHERE "tgChatId" = ${tgChatId}
+        AND "instanceId" = ${instanceId}
+    `)
+  }
   return await executeRows(sql`
     SELECT "id", "instanceId", "qqRoomId", "qqChatType"
     FROM "ForwardPair"
@@ -570,15 +582,20 @@ export async function applyTgChatMigration(
   forwardMap: ForwardMap,
   oldTgChatId: string | number | bigint,
   newTgChatId: string | number | bigint,
-  deps: { updatePair?: typeof addForwardPairWithChatType } = {},
+  depsOrInstanceId: { updatePair?: typeof addForwardPairWithChatType, instanceId?: number } | number = {},
+  instanceId?: number,
 ): Promise<TgChatMigrationOutcome> {
+  const deps = typeof depsOrInstanceId === 'number' ? {} : (depsOrInstanceId ?? {})
+  const filterInstanceId = typeof depsOrInstanceId === 'number'
+    ? depsOrInstanceId
+    : (instanceId ?? deps.instanceId)
   const newChat = BigInt(newTgChatId)
   const oldChat = BigInt(oldTgChatId)
   const outcome: TgChatMigrationOutcome = { updated: [], failed: [] }
   if (newChat === oldChat)
     return outcome
 
-  const rows = await selectPairsByTgChatId(oldChat)
+  const rows = await selectPairsByTgChatId(oldChat, filterInstanceId)
   if (rows.length === 0)
     return outcome
 

@@ -118,6 +118,7 @@ function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
       () => reject(new Error(`forward content fetch timed out after ${timeoutMs}ms`)),
       timeoutMs,
     )
+    ;(timer as any)?.unref?.()
     promise.then(
       (value) => {
         clearTimeout(timer)
@@ -1555,8 +1556,27 @@ export class TelegramSender {
     if (existing.length > 0)
       return existing
 
+    const tryInlineFallback = (chatKey: string): UnifiedMessage[] => {
+      const inlineNodes = Array.isArray(data?.content)
+        ? data.content
+        : Array.isArray(data?.nodes)
+          ? data.nodes
+          : null
+      if (!inlineNodes || inlineNodes.length === 0)
+        return []
+      const converted = forwardNodesToUnifiedMessages(inlineNodes, chatKey)
+      if (converted.length > 0) {
+        data.messages = converted
+        this.logger.debug(`[Forward] resolved merged-forward content from inline nodes (resId=${chatKey || '-'}, nodes=${converted.length})`)
+      }
+      return converted
+    }
+
     const resId = data?.id ? String(data.id) : ''
     if (!resId) {
+      const inline = tryInlineFallback('')
+      if (inline.length > 0)
+        return inline
       // 以前这一支和下面那一支都是 `return existing` 的**静默**返回：调用方只看到空数组，
       // 正文降级成占位，日志里一个字都没有，谁都查不出「为什么内容没拉到」。
       this.logger.warn(
@@ -1571,6 +1591,9 @@ export class TelegramSender {
     const fromInstance = (this.instance as any)?.qqClient
     const qqClient = typeof injected?.getForwardMsg === 'function' ? injected : fromInstance
     if (typeof qqClient?.getForwardMsg !== 'function') {
+      const inline = tryInlineFallback(resId)
+      if (inline.length > 0)
+        return inline
       this.logger.warn(
         `[Forward] 取不到合并转发内容：QQ 客户端没有 getForwardMsg（resId=${resId}, `
         + `injected=${injected ? typeof injected.getForwardMsg : 'none'}, `
@@ -1582,10 +1605,13 @@ export class TelegramSender {
     try {
       const nodes = await withDeadline(
         qqClient.getForwardMsg(resId, undefined, { timeoutMs: FORWARD_FETCH_BUDGET_MS }),
-        FORWARD_FETCH_BUDGET_MS,
+        FORWARD_FETCH_BUDGET_MS + 1500,
       )
       const messages = forwardNodesToUnifiedMessages(nodes, resId)
       if (messages.length === 0) {
+        const inline = tryInlineFallback(resId)
+        if (inline.length > 0)
+          return inline
         this.logger.warn(`[Forward] get_forward_msg returned no messages (resId=${resId}), degrade to placeholder`)
         return []
       }
@@ -1596,7 +1622,10 @@ export class TelegramSender {
       return messages
     }
     catch (e) {
-      this.logger.warn(e, `[Forward] get_forward_msg failed or timed out (resId=${resId}), degrade to placeholder`)
+      this.logger.warn(`[Forward] get_forward_msg failed for ${resId}: ${e instanceof Error ? e.message : String(e)}`)
+      const inline = tryInlineFallback(resId)
+      if (inline.length > 0)
+        return inline
       return []
     }
   }
@@ -1646,8 +1675,9 @@ export class TelegramSender {
     const forwardText = brief && brief.trim() ? brief : FORWARD_PLACEHOLDER_TEXT
     let messageText = `${header}${forwardText}`
     const replyTo = this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
-    // 「📃查看」按钮只是个装饰：web 记录行写不进去就不带按钮，正文照发。
-    const webEntryId = await this.recordForwardEntry(content, pair)
+    // 「📃查看」按钮只在真的拉到合并转发内容时才落库并挂载，避免为空占位创建死记录与无效按钮。
+    const hasForwardContent = forwardMessages.length > 0
+    const webEntryId = hasForwardContent ? await this.recordForwardEntry(content, pair) : null
     const baseUrl = env.WEB_ENDPOINT
     // Q2TG 的做法（q2tg main/src/services/ForwardService.ts:197）：**普通 url 按钮**，
     // 「小程序」靠 URL 深链表达 —— `${CRV_VIEWER_APP}?startapp=${hash}`。
@@ -1663,7 +1693,7 @@ export class TelegramSender {
           ? `${baseUrl}/chatRecord?tgWebAppStartParam=${webEntryId}&uuid=${webEntryId}`
           : ''
 
-    if (!baseUrl && !miniAppUrl) {
+    if (hasForwardContent && !baseUrl && !miniAppUrl) {
       this.logger.warn('[Forward] WEB_ENDPOINT is not set, sending the brief without the "查看合并转发" button.')
       messageText += '\n(未配置 WEB_ENDPOINT，无法生成查看按钮)'
     }

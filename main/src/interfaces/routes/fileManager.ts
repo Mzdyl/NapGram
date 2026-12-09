@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify'
+import * as fs from 'node:fs'
 import { concatBytes } from '../../shared/utils/binary.js'
 import { basename, dirname, isAbsolute, joinPath, normalizePath, relativePath, resolvePath } from '../../shared/utils/path.js'
 import { bunEnv } from '../../shared/utils/runtime.js'
@@ -9,22 +10,45 @@ import { runtimeFileIO } from '@napgram/runtime-kit'
 
 const logger = getLogger('FileAPI')
 
-const DATA_ROOT = resolvePath('/', bunEnv.FILE_MANAGER_ROOT || '/app/data')
+const SESSION_DB_FILENAME_RE = /^session-\d+\.db/i
+
+function getDataRoot(): string {
+  return resolvePath('/', bunEnv.FILE_MANAGER_ROOT || '/app/data')
+}
 
 const FILE_SIZE_LIMITS = {
   read: 10 * 1024 * 1024,
+  download: 200 * 1024 * 1024,
   upload: 100 * 1024 * 1024,
   edit: 5 * 1024 * 1024,
 }
 
+function isProtectedSessionDbPath(targetPath: string): boolean {
+  const segments = targetPath.split(/[\\/]+/).filter(Boolean)
+  return segments.some(seg => SESSION_DB_FILENAME_RE.test(seg))
+}
+
+function sanitizeDownloadFilename(name: string): string {
+  const cleaned = name
+    .replace(/[\r\n"\\]/g, '_')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim()
+  return cleaned || 'download'
+}
+
 function sanitizePath(userPath: string): { allowed: boolean, fullPath: string, error?: string } {
   try {
+    const dataRoot = getDataRoot()
     const normalized = normalizePath(userPath)
-    const fullPath = resolvePath(DATA_ROOT, normalized.startsWith('/') ? normalized.slice(1) : normalized)
-    const relative = relativePath(DATA_ROOT, fullPath)
+    const fullPath = resolvePath(dataRoot, normalized.startsWith('/') ? normalized.slice(1) : normalized)
+    const relative = relativePath(dataRoot, fullPath)
 
     if (relative === '..' || relative.startsWith('../') || isAbsolute(relative)) {
       return { allowed: false, fullPath: '', error: 'Access denied: path outside allowed root' }
+    }
+
+    if (isProtectedSessionDbPath(relative) || SESSION_DB_FILENAME_RE.test(basename(fullPath))) {
+      return { allowed: false, fullPath: '', error: 'Access denied: protected session database file' }
     }
 
     return { allowed: true, fullPath }
@@ -32,6 +56,59 @@ function sanitizePath(userPath: string): { allowed: boolean, fullPath: string, e
   catch (error) {
     return { allowed: false, fullPath: '', error: error instanceof Error ? error.message : 'Invalid path' }
   }
+}
+
+async function verifyRealPathInsideRoot(fullPath: string): Promise<{ allowed: boolean, resolvedPath: string, error?: string }> {
+  const dataRoot = getDataRoot()
+  let realRoot: string
+  try {
+    realRoot = await fs.promises.realpath(dataRoot)
+  }
+  catch {
+    // Root directory does not exist on local filesystem (e.g. unit test with mocked runtimeFileIO)
+    return { allowed: true, resolvedPath: fullPath }
+  }
+
+  let candidate = fullPath
+  while (true) {
+    try {
+      const realTarget = await fs.promises.realpath(candidate)
+      const rel = relativePath(realRoot, realTarget)
+      if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
+        return { allowed: false, resolvedPath: '', error: 'Access denied: symlink resolves outside allowed root' }
+      }
+      if (isProtectedSessionDbPath(rel) || SESSION_DB_FILENAME_RE.test(basename(realTarget))) {
+        return { allowed: false, resolvedPath: '', error: 'Access denied: protected session database file' }
+      }
+      return { allowed: true, resolvedPath: candidate === fullPath ? realTarget : fullPath }
+    }
+    catch (error: any) {
+      if (error?.code !== 'ENOENT') {
+        return { allowed: false, resolvedPath: '', error: error instanceof Error ? error.message : 'Invalid path' }
+      }
+      const parent = dirname(candidate)
+      if (!parent || parent === candidate) {
+        return { allowed: true, resolvedPath: fullPath }
+      }
+      const parentRel = relativePath(dataRoot, parent)
+      if (parentRel === '..' || parentRel.startsWith('../') || isAbsolute(parentRel)) {
+        return { allowed: true, resolvedPath: fullPath }
+      }
+      candidate = parent
+    }
+  }
+}
+
+async function resolveSafePath(userPath: string): Promise<{ allowed: boolean, fullPath: string, error?: string }> {
+  const basic = sanitizePath(userPath)
+  if (!basic.allowed) {
+    return basic
+  }
+  const realCheck = await verifyRealPathInsideRoot(basic.fullPath)
+  if (!realCheck.allowed) {
+    return { allowed: false, fullPath: '', error: realCheck.error }
+  }
+  return { allowed: true, fullPath: realCheck.resolvedPath }
 }
 
 export function registerFileManagerRoutes(app: FastifyInstance) {
@@ -49,7 +126,7 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'Path is required' })
     }
 
-    const { allowed, fullPath, error } = sanitizePath(reqPath)
+    const { allowed, fullPath, error } = await resolveSafePath(reqPath)
     if (!allowed) {
       return reply.status(403).send({ success: false, error })
     }
@@ -57,7 +134,9 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
     try {
       const entries = await runtimeFileIO.readdir(fullPath)
       const files = await Promise.all(
-        entries.map(async (entryName) => {
+        entries
+          .filter(entryName => !SESSION_DB_FILENAME_RE.test(entryName))
+          .map(async (entryName) => {
           try {
             const entryPath = joinPath(fullPath, entryName)
             const stats = await runtimeFileIO.stat(entryPath)
@@ -99,7 +178,7 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'Path is required' })
     }
 
-    const { allowed, fullPath, error } = sanitizePath(reqPath)
+    const { allowed, fullPath, error } = await resolveSafePath(reqPath)
     if (!allowed) {
       return reply.status(403).send({ success: false, error })
     }
@@ -144,7 +223,7 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'Path and content are required' })
     }
 
-    const { allowed, fullPath, error } = sanitizePath(reqPath)
+    const { allowed, fullPath, error } = await resolveSafePath(reqPath)
     if (!allowed) {
       return reply.status(403).send({ success: false, error })
     }
@@ -184,7 +263,7 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'Path and type are required' })
     }
 
-    const { allowed, fullPath, error } = sanitizePath(reqPath)
+    const { allowed, fullPath, error } = await resolveSafePath(reqPath)
     if (!allowed) {
       return reply.status(403).send({ success: false, error })
     }
@@ -223,7 +302,7 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'Path is required' })
     }
 
-    const { allowed, fullPath, error } = sanitizePath(reqPath)
+    const { allowed, fullPath, error } = await resolveSafePath(reqPath)
     if (!allowed) {
       return reply.status(403).send({ success: false, error })
     }
@@ -257,8 +336,8 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'From and to paths are required' })
     }
 
-    const fromCheck = sanitizePath(from)
-    const toCheck = sanitizePath(to)
+    const fromCheck = await resolveSafePath(from)
+    const toCheck = await resolveSafePath(to)
 
     if (!fromCheck.allowed) {
       return reply.status(403).send({ success: false, error: `Source: ${fromCheck.error}` })
@@ -290,7 +369,7 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: 'Path is required' })
     }
 
-    const { allowed, fullPath, error } = sanitizePath(reqPath)
+    const { allowed, fullPath, error } = await resolveSafePath(reqPath)
     if (!allowed) {
       return reply.status(403).send({ success: false, error })
     }
@@ -302,10 +381,24 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
         return reply.status(400).send({ success: false, error: 'Cannot download directory (ZIP not implemented)' })
       }
 
-      const filename = basename(fullPath)
+      if (stats.size > FILE_SIZE_LIMITS.download) {
+        return reply.status(413).send({
+          success: false,
+          error: `File too large (max ${FILE_SIZE_LIMITS.download / 1024 / 1024}MB)`,
+        })
+      }
 
-      reply.header('Content-Disposition', `attachment; filename="${filename}"`)
+      const safeFilename = sanitizeDownloadFilename(basename(fullPath))
+
+      reply.header(
+        'Content-Disposition',
+        `attachment; filename="${safeFilename}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`,
+      )
       reply.header('Content-Type', 'application/octet-stream')
+
+      if (fs.existsSync(fullPath)) {
+        return reply.send(fs.createReadStream(fullPath))
+      }
 
       const content = new Uint8Array(await runtimeFileIO.readBytes(fullPath))
       return reply.send(content)
@@ -332,12 +425,10 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
 
       const targetPath = (request.query as any).path || '/uploads'
 
-      const { allowed, fullPath: targetDir, error } = sanitizePath(targetPath)
+      const { allowed, fullPath: targetDir, error } = await resolveSafePath(targetPath)
       if (!allowed) {
         return reply.status(403).send({ success: false, error })
       }
-
-      await runtimeFileIO.mkdir(targetDir, { recursive: true })
 
       const filename = basename(data.filename.replaceAll('\\', '/'))
       if (!filename || filename === '.' || filename === '..') {
@@ -347,7 +438,20 @@ export function registerFileManagerRoutes(app: FastifyInstance) {
         })
       }
 
+      if (SESSION_DB_FILENAME_RE.test(filename)) {
+        return reply.status(403).send({
+          success: false,
+          error: 'Access denied: protected session database file',
+        })
+      }
+
       const fullPath = joinPath(targetDir, filename)
+      const finalCheck = await verifyRealPathInsideRoot(fullPath)
+      if (!finalCheck.allowed) {
+        return reply.status(403).send({ success: false, error: finalCheck.error })
+      }
+
+      await runtimeFileIO.mkdir(targetDir, { recursive: true })
 
       let uploadedSize = 0
       const chunks: Uint8Array[] = []

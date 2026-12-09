@@ -7,6 +7,7 @@ import { getQQClientDependencies, resolveLoggerFactory } from './deps.js'
 import { napCatForwardMultiple } from './napcatConvert.js'
 import { setupNapCatEvents } from './napcatEvents.js'
 import { hydrateIncomingMedia } from './mediaHydration.js'
+import { restoreMediaSegmentCodes, snapshotMediaSegmentCodes } from './mediaSegments.js'
 import { buildReceipt, extractApiError, normalizeMediaIds, pickFirstDefined, unwrapApiResult } from './napcatReceipt.js'
 import { callWithRetry, DEFAULT_RETRY_ATTEMPTS } from './retryPolicy.js'
 
@@ -91,6 +92,7 @@ function withBudget<T>(promise: Promise<T>, timeoutMs: number, label: string): P
       () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
       timeoutMs,
     )
+    ;(timer as any)?.unref?.()
     promise.then(
       (value) => {
         clearTimeout(timer)
@@ -179,7 +181,11 @@ export class NapCatAdapter extends EventEmitter {
   /** ResID → 正在飞的请求：并发取同一条转发只打一次 RPC */
   private readonly forwardInflight = new Map<string, Promise<ForwardMessage[]>>()
   private selfInfoInflight?: Promise<void>
+  private loginInflight?: Promise<void>
   private inSustainedReconnect = false
+  private isIntentionalClose = false
+  private serverCloseReconnectTimer?: ReturnType<typeof setTimeout>
+  private serverCloseReconnectAttempt = 0
 
   constructor(private readonly params: NapCatCreateParams) {
     const clientLogger = getLogger('NapLink')
@@ -262,6 +268,10 @@ export class NapCatAdapter extends EventEmitter {
             if (typeof msg === 'string' && msg.includes('收到未知请求的响应: undefined')) {
               return
             }
+            if (typeof msg === 'string' && msg.includes('收到未知请求的响应: naplink_')) {
+              clientLogger.debug(msg, ...args)
+              return
+            }
             if (typeof msg === 'string' && msg.includes('转入持续重连')) {
               this.inSustainedReconnect = true
             }
@@ -295,12 +305,19 @@ export class NapCatAdapter extends EventEmitter {
 
     this.client.on('connect', () => {
       this.inSustainedReconnect = false
+      this.clearServerCloseReconnectTimer()
     })
     this.client.on('connection:restored', () => {
       this.inSustainedReconnect = false
+      this.clearServerCloseReconnectTimer()
     })
     this.client.on('connection:lost', () => {
       this.inSustainedReconnect = true
+    })
+    this.client.on('disconnect', () => {
+      if (!this.isIntentionalClose && this.params.reconnect !== false) {
+        this.scheduleServerCloseReconnect()
+      }
     })
 
     setupNapCatEvents({
@@ -359,8 +376,10 @@ export class NapCatAdapter extends EventEmitter {
    * 这里统一压成 {@link NapCatAccountStatus}：`online` 缺失时按离线处理，
    * 因为账号被踢 / 冻结 / 需要验证时 NapCat 返回的就是 `online: false`，而 WS 本身仍连着。
    */
-  async getStatus(): Promise<NapCatAccountStatus> {
-    const raw = await this.client.getStatus()
+  async getStatus(timeoutMs?: number): Promise<NapCatAccountStatus> {
+    const raw = (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0)
+      ? await this.callApiWithOptions('get_status', {}, { timeoutMs, retries: 0 })
+      : await this.client.getStatus()
     return normalizeAccountStatus(raw)
   }
 
@@ -548,6 +567,7 @@ export class NapCatAdapter extends EventEmitter {
     const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
       ? Math.floor(timeoutMs)
       : DEFAULT_GET_FORWARD_TIMEOUT_MS
+    const deadline = Date.now() + budget
 
     try {
       const data = await this.callGetForwardMsg(resId, budget) // file_name not supported in SDK types yet or not common
@@ -559,8 +579,11 @@ export class NapCatAdapter extends EventEmitter {
         if (segments.length === 0)
           return
 
+        const mediaCodes = snapshotMediaSegmentCodes(segments)
         normalizeMediaIds(segments)
-        await hydrateIncomingMedia(this.client, segments, this.logger)
+        const hydrateBudget = Math.max(500, Math.min(3000, deadline - Date.now() - 300))
+        await hydrateIncomingMedia(this.client, segments, this.logger, { timeoutMs: hydrateBudget })
+        restoreMediaSegmentCodes(segments, mediaCodes)
       }))
 
       const messages = napCatForwardMultiple(rawMessages)
@@ -755,7 +778,89 @@ export class NapCatAdapter extends EventEmitter {
     }
   }
 
+  private clearServerCloseReconnectTimer(): void {
+    if (this.serverCloseReconnectTimer) {
+      clearTimeout(this.serverCloseReconnectTimer)
+      this.serverCloseReconnectTimer = undefined
+    }
+    this.serverCloseReconnectAttempt = 0
+  }
+
+  private isNapLinkReconnecting(): boolean {
+    const client = this.client as any
+    const service = client?.connection?.reconnectService ?? client?.reconnectService
+    if (typeof service?.isReconnecting === 'function' && service.isReconnecting()) {
+      return true
+    }
+    if (service?.reconnectTimer) {
+      return true
+    }
+    if (client?.reconnectTimer) {
+      return true
+    }
+    return false
+  }
+
+  private scheduleServerCloseReconnect(): void {
+    if (this.isIntentionalClose || this.params.reconnect === false || this.serverCloseReconnectTimer) {
+      return
+    }
+    if (this.isNapLinkReconnecting()) {
+      return
+    }
+    const delay = Math.min(
+      DEFAULT_RECONNECT_INTERVAL_MS * RECONNECT_BACKOFF_MULTIPLIER ** this.serverCloseReconnectAttempt,
+      MAX_RECONNECT_INTERVAL_MS,
+    )
+    this.serverCloseReconnectAttempt += 1
+    this.logger.warn(
+      `NapCat disconnected without active NapLink reconnect; scheduling fallback reconnect in ${delay}ms (attempt ${this.serverCloseReconnectAttempt})`,
+    )
+    const timer = setTimeout(async () => {
+      this.serverCloseReconnectTimer = undefined
+      if (this.isIntentionalClose || this.isConnected()) {
+        this.serverCloseReconnectAttempt = 0
+        return
+      }
+      if (this.loginInflight) {
+        this.scheduleServerCloseReconnect()
+        return
+      }
+      if (this.isNapLinkReconnecting()) {
+        return
+      }
+      try {
+        await this.client.connect()
+      }
+      catch (err) {
+        this.logger.debug('Fallback NapCat reconnect attempt failed:', err)
+        if (!this.isIntentionalClose && !this.isConnected()) {
+          this.scheduleServerCloseReconnect()
+        }
+      }
+    }, delay)
+    ;(timer as any)?.unref?.()
+    this.serverCloseReconnectTimer = timer
+  }
+
   async login(): Promise<void> {
+    if (this.loginInflight) {
+      return this.loginInflight
+    }
+    this.isIntentionalClose = false
+    const task = this.doLogin()
+    this.loginInflight = task
+    try {
+      await task
+    }
+    finally {
+      if (this.loginInflight === task) {
+        this.loginInflight = undefined
+      }
+    }
+  }
+
+  private async doLogin(): Promise<void> {
     if (this.params.reconnect === false || this.inSustainedReconnect) {
       await this.client.connect()
       await this.refreshSelfInfo()
@@ -783,14 +888,25 @@ export class NapCatAdapter extends EventEmitter {
         cleanup()
         reject(initialError ?? new Error('NapCat WebSocket 连接失败（NapLink 重连次数已用尽）'))
       }
+      const onDisconnect = () => {
+        if (settled)
+          return
+        if (this.isIntentionalClose || this.params.reconnect === false) {
+          settled = true
+          cleanup()
+          reject(initialError ?? new Error('NapCat WebSocket 连接已关闭'))
+        }
+      }
 
       cleanup = () => {
         this.client.off('connect', onConnect)
         this.client.off('connection:lost', onConnectionLost)
+        this.client.off('disconnect', onDisconnect)
       }
 
       this.client.once('connect', onConnect)
       this.client.once('connection:lost', onConnectionLost)
+      this.client.once('disconnect', onDisconnect)
     })
     // connect() 成功时没人 await 这个 promise，先兜住 rejection，避免 unhandled rejection
     void waitForConnect.catch(() => {})
@@ -811,6 +927,8 @@ export class NapCatAdapter extends EventEmitter {
   }
 
   private teardownClient(): void {
+    this.isIntentionalClose = true
+    this.clearServerCloseReconnectTimer()
     this.inSustainedReconnect = false
     const client = this.client as any
     if (typeof client?.dispose === 'function') {

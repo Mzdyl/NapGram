@@ -99,6 +99,51 @@ describe('logger', () => {
     })
   })
 
+  describe('Error formatting', () => {
+    it('formats Error as single-line name: message at warn and info levels without stack or source dump', async () => {
+      const stdout = spyOn(Bun.stdout, 'write').mockImplementation(async () => 0)
+      const { default: getLogger, setConsoleLogLevel } = await import('../logger.js')
+      setConsoleLogLevel('info')
+
+      const err = new TypeError('connection refused token=secret-123')
+      err.stack = 'TypeError: connection refused token=secret-123\n    at foo (file.ts:10:5)'
+
+      getLogger('test').warn('failed:', err)
+      getLogger('test').info('noticed:', err)
+
+      const outputs = stdout.mock.calls.map(c => String(c[0]))
+      expect(outputs).toHaveLength(2)
+      expect(outputs[0]).toContain('TypeError: connection refused token=[REDACTED]')
+      expect(outputs[0]).not.toContain('at foo (file.ts:10:5)')
+      expect(outputs[1]).toContain('TypeError: connection refused token=[REDACTED]')
+      expect(outputs[1]).not.toContain('at foo (file.ts:10:5)')
+      stdout.mockRestore()
+    })
+
+    it('formats Error with stack at error and debug levels (falling back to name: message if stack missing)', async () => {
+      const stdout = spyOn(Bun.stdout, 'write').mockImplementation(async () => 0)
+      const { default: getLogger, setConsoleLogLevel } = await import('../logger.js')
+      setConsoleLogLevel('trace')
+
+      const errWithStack = new Error('boom')
+      errWithStack.stack = 'Error: boom\n    at bar (bar.ts:42:3)'
+      const errNoStack = new RangeError('no stack')
+      errNoStack.stack = ''
+
+      getLogger('test').error(errWithStack)
+      getLogger('test').debug(errWithStack)
+      getLogger('test').error(errNoStack)
+
+      const outputs = stdout.mock.calls.map(c => String(c[0]))
+      expect(outputs).toHaveLength(3)
+      expect(outputs[0]).toContain('Error: boom\n    at bar (bar.ts:42:3)')
+      expect(outputs[1]).toContain('Error: boom\n    at bar (bar.ts:42:3)')
+      expect(outputs[2]).toContain('RangeError: no stack')
+      setConsoleLogLevel('info')
+      stdout.mockRestore()
+    })
+  })
+
   describe('rotateIfNeeded', () => {
     it('should not throw when called', async () => {
       const { rotateIfNeeded } = await import('../logger.js')

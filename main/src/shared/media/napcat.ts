@@ -11,6 +11,7 @@ import {
 } from '../utils/napcatMedia.js'
 import {
   normalizeMediaUrl,
+  QQ_MEDIA_MAX_DOWNLOAD_BYTES,
   QQ_MEDIA_NAPCAT_TIMEOUT_MS,
   resolveNapCatFileId,
   withTimeout,
@@ -33,6 +34,28 @@ import { downloadMediaDirect } from './download.js'
  *  - 语音段**只有**容器内 `.amr` 路径（没有直链），必须用 `get_record(out_format=mp3)`
  *    回问；视频段拿不到 CDN 时给的是缩略图路径，**绝不把缩略图当本体**。
  */
+
+function isNapLinkStreamTempFile(filePath: string | undefined): filePath is string {
+  return typeof filePath === 'string' && filePath.startsWith('/tmp/') && filePath.endsWith('-naplink.download')
+}
+
+async function cleanupNapLinkStreamTempFile(fileIO: BunFileIO, filePath: string | undefined): Promise<void> {
+  if (!isNapLinkStreamTempFile(filePath))
+    return
+  await fileIO.remove(filePath, { force: true }).catch(() => {})
+}
+
+async function readLocalFileBytesWithLimit(fileIO: BunFileIO, filePath: string): Promise<Uint8Array> {
+  const stat = await fileIO.stat(filePath).catch(() => undefined)
+  if (stat && typeof stat.size === 'number' && stat.size > QQ_MEDIA_MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Local media file exceeds max size (${stat.size} > ${QQ_MEDIA_MAX_DOWNLOAD_BYTES} bytes): ${filePath}`)
+  }
+  const bytes = new Uint8Array(await fileIO.readBytes(filePath))
+  if (bytes.byteLength > QQ_MEDIA_MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Local media file exceeds max size (${bytes.byteLength} > ${QQ_MEDIA_MAX_DOWNLOAD_BYTES} bytes): ${filePath}`)
+  }
+  return bytes
+}
 
 /** 原路径 + 挂载点换前缀，第一个可读的就返回。 */
 export async function findReadableNapCatPath(
@@ -218,16 +241,21 @@ export async function fetchMediaByCode(
     const local = streamed?.path
     if (!local || typeof local !== 'string')
       return undefined
-    const readable = (await findReadableNapCatPath(local, deps)) ?? local
-    const bytes = new Uint8Array(await fileIO.readBytes(readable))
-    if (bytes.length === 0)
-      return undefined
-    if (kind === 'video' && looksLikeStillImage(bytes)) {
-      failures.push(`${label}: stream returned a still image (thumbnail), not the video body`)
-      return undefined
+    try {
+      const readable = (await findReadableNapCatPath(local, deps)) ?? local
+      const bytes = await readLocalFileBytesWithLimit(fileIO, readable)
+      if (bytes.length === 0)
+        return undefined
+      if (kind === 'video' && looksLikeStillImage(bytes)) {
+        failures.push(`${label}: stream returned a still image (thumbnail), not the video body`)
+        return undefined
+      }
+      logger?.info?.(`[${kind}] ${label} → ${bytes.length} bytes (stream)`)
+      return bytes
     }
-    logger?.info?.(`[${kind}] ${label} → ${bytes.length} bytes (stream)`)
-    return bytes
+    finally {
+      await cleanupNapLinkStreamTempFile(fileIO, local)
+    }
   }
 
   if (kind === 'audio' && typeof qq.downloadFileRecordStreamToFile === 'function') {
@@ -354,7 +382,7 @@ export async function fetchNapCatFileById(
               if (local && typeof local === 'string') {
                 const readable = (await findReadableNapCatPath(local, deps)) ?? local
                 try {
-                  return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+                  return { buffer: await readLocalFileBytesWithLimit(fileIO, readable), path: readable }
                 }
                 catch {
                   // ignore
@@ -369,7 +397,7 @@ export async function fetchNapCatFileById(
             const readable = await findReadableNapCatPath(fileUrl, deps)
             if (readable) {
               try {
-                return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+                return { buffer: await readLocalFileBytesWithLimit(fileIO, readable), path: readable }
               }
               catch {
                 // fallthrough
@@ -382,17 +410,22 @@ export async function fetchNapCatFileById(
 
     // 最后兜底：NapCat 流式下载（不依赖外部 URL 可达）
     if (typeof qq.downloadFileStreamToFile === 'function') {
-      const streamed = await qq
-        .downloadFileStreamToFile(normalizedId, { chunkSize: 64 * 1024 })
-        .catch(() => null)
+      const streamed = await withTimeout(
+        Promise.resolve(qq.downloadFileStreamToFile(normalizedId, { chunkSize: 64 * 1024 })),
+        QQ_MEDIA_NAPCAT_TIMEOUT_MS,
+        `downloadFileStreamToFile(${normalizedId})`,
+      ).catch(() => null)
       const local = streamed?.path
       if (local && typeof local === 'string') {
-        const readable = (await findReadableNapCatPath(local, deps)) ?? local
         try {
-          return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+          const readable = (await findReadableNapCatPath(local, deps)) ?? local
+          return { buffer: await readLocalFileBytesWithLimit(fileIO, readable), path: readable }
         }
         catch {
           // ignore
+        }
+        finally {
+          await cleanupNapLinkStreamTempFile(fileIO, local)
         }
       }
     }
@@ -411,12 +444,15 @@ export async function fetchNapCatFileById(
       }
       const local = streamPayload?.path || streamPayload?.file
       if (local && typeof local === 'string') {
-        const readable = (await findReadableNapCatPath(local, deps)) ?? local
         try {
-          return { buffer: new Uint8Array(await fileIO.readBytes(readable)), path: readable }
+          const readable = (await findReadableNapCatPath(local, deps)) ?? local
+          return { buffer: await readLocalFileBytesWithLimit(fileIO, readable), path: readable }
         }
         catch {
           // ignore
+        }
+        finally {
+          await cleanupNapLinkStreamTempFile(fileIO, local)
         }
       }
     }

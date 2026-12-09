@@ -226,9 +226,10 @@ describe('recallCommandHandler', () => {
     expect(chat.deleteMessages).toHaveBeenCalledWith([39])
   })
 
-  it('recalls from QQ platform and removes TG mapping', async () => {
+  it('recalls from QQ platform using qqSenderId and scopes isAdmin with qq:u:', async () => {
     db.query.message.findFirst.mockResolvedValueOnce({
-      tgSenderId: '999999',
+      qqSenderId: '999999',
+      tgSenderId: '111111',
       tgMsgId: 88,
       tgChatId: '777777',
       seq: 55,
@@ -242,6 +243,7 @@ describe('recallCommandHandler', () => {
 
     await handler.execute(msg, [])
 
+    expect(mockContext.permissionChecker.isAdmin).toHaveBeenCalledWith('qq:u:999999')
     expect(mockContext.qqClient.recallMessage).toHaveBeenCalledWith('55')
     expect(chat.deleteMessages).toHaveBeenCalledWith([88])
   })
@@ -250,7 +252,7 @@ describe('recallCommandHandler', () => {
     const { env } = await import('@napgram/env-kit')
     env.ENABLE_AUTO_RECALL = false
     db.query.message.findFirst.mockResolvedValueOnce({
-      tgSenderId: '999999',
+      qqSenderId: '999999',
       tgMsgId: 88,
       tgChatId: '777777',
       seq: 55,

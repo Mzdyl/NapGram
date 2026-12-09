@@ -321,5 +321,17 @@ describe('statusCommandHandler', () => {
       )
       expect(mockContext.replyTG).not.toHaveBeenCalled()
     })
+
+    it('falls back nickname to instance.qq.name and then 未知', async () => {
+      ;(mockQQClient as any).nickname = ''
+      ;(mockContext.instance as any).qq = { name: 'CachedBotName' }
+      await handler.execute(createMessage('/status'), [])
+      expect((mockContext.replyTG as any).mock.calls[0][1]).toContain('昵称: CachedBotName')
+
+      ;(mockContext.replyTG as any).mockClear()
+      ;(mockContext.instance as any).qq = {}
+      await handler.execute(createMessage('/status'), [])
+      expect((mockContext.replyTG as any).mock.calls[0][1]).toContain('昵称: 未知')
+    })
   })
 })

@@ -85,6 +85,13 @@
       "when": 1796400000000,
       "tag": "0011_search_indexes_and_webui_auth",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796800000000,
+      "tag": "0012_tg_msg_and_thread_bigint",
+      "breakpoints": true
     }
   ]
 }

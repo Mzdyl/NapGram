@@ -11,6 +11,7 @@ const logger = getLogger('SearchCommandHandler')
 const PAGE_SIZE = 10
 const MAX_PAGE = 50
 const SNIPPET_MAX_LEN = 100
+const LABEL_MAX_LEN = 40
 
 export interface SearchMessageRow {
   id: number
@@ -25,6 +26,8 @@ export interface SearchMessageRow {
 export interface SearchQueryInput {
   instanceId: number
   tgChatId?: bigint
+  qqChatType?: string
+  qqRoomId?: bigint
   pattern: string
   limit: number
   offset: number
@@ -44,18 +47,28 @@ export function escapeIlikePattern(keyword: string): string {
 }
 
 export function parseSearchArgs(args: string[]): { keyword: string, page: number } {
-  if (args.length >= 2) {
-    const last = args[args.length - 1]?.trim() ?? ''
-    if (/^\d+$/.test(last) && Number(last) >= 1) {
-      const page = Math.min(MAX_PAGE, Math.max(1, Number(last)))
-      const keyword = args.slice(0, -1).join(' ').trim()
-      return { keyword, page }
+  const tokens = args.map(a => String(a ?? '').trim()).filter(Boolean)
+  if (tokens.length >= 2) {
+    const last = tokens[tokens.length - 1]!
+    if (/^\d+$/.test(last)) {
+      const num = Number(last)
+      if (num >= 1 && num <= MAX_PAGE) {
+        const keyword = tokens.slice(0, -1).join(' ')
+        return { keyword, page: num }
+      }
     }
   }
   return {
-    keyword: args.join(' ').trim(),
+    keyword: tokens.join(' '),
     page: 1,
   }
+}
+
+function truncateLabel(text: string, maxLen: number): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= maxLen)
+    return trimmed
+  return `${trimmed.slice(0, Math.max(1, maxLen - 1))}…`
 }
 
 function formatTimestamp(rawTime: number): string {
@@ -101,16 +114,20 @@ function buildJumpLink(tgChatId: bigint | number | string, tgMsgId: bigint | num
 
 async function defaultQueryMessages(input: SearchQueryInput): Promise<SearchMessageRow[]> {
   const keywordFilter = sql`(COALESCE("tgMessageText", '') ILIKE ${input.pattern} ESCAPE '\\' OR COALESCE("brief", '') ILIKE ${input.pattern} ESCAPE '\\' OR COALESCE("nick", '') ILIKE ${input.pattern} ESCAPE '\\')`
-  const whereClause = input.tgChatId !== undefined
-    ? and(
-        eq(schema.message.instanceId, input.instanceId),
-        eq(schema.message.tgChatId, input.tgChatId),
-        keywordFilter,
-      )
-    : and(
-        eq(schema.message.instanceId, input.instanceId),
-        keywordFilter,
-      )
+  const conditions = [
+    eq(schema.message.instanceId, input.instanceId),
+    keywordFilter,
+  ]
+  if (input.tgChatId !== undefined) {
+    conditions.push(eq(schema.message.tgChatId, input.tgChatId))
+  }
+  if (input.qqChatType !== undefined) {
+    conditions.push(eq(schema.message.qqChatType, input.qqChatType))
+  }
+  if (input.qqRoomId !== undefined) {
+    conditions.push(eq(schema.message.qqRoomId, input.qqRoomId))
+  }
+  const whereClause = and(...conditions)
 
   return await db
     .select({
@@ -154,7 +171,7 @@ export class SearchCommandHandler {
 
     const forwardMap = this.context.instance.forwardPairs as ForwardMap | undefined
     const pair = forwardMap
-      ? await findPairByTGWithChatType(forwardMap, msg.chat.id, threadId, true)
+      ? await findPairByTGWithChatType(forwardMap, msg.chat.id, threadId, !threadId)
       : undefined
 
     let isGlobal = false
@@ -180,6 +197,12 @@ export class SearchCommandHandler {
       const rows = await this.queryMessages({
         instanceId: this.context.instance.id,
         tgChatId: isGlobal ? undefined : BigInt(pair!.tgChatId),
+        ...(isGlobal
+          ? {}
+          : {
+              qqChatType: pair!.qqChatType,
+              qqRoomId: BigInt(pair!.qqRoomId),
+            }),
         pattern,
         limit: PAGE_SIZE + 1,
         offset,
@@ -202,10 +225,11 @@ export class SearchCommandHandler {
       for (let i = 0; i < items.length; i++) {
         const row = items[i]!
         const timeStr = formatTimestamp(row.time)
-        const nick = row.nick?.trim() || '未知'
+        const nick = truncateLabel(row.nick?.trim() || '未知', LABEL_MAX_LEN)
         const snippet = buildSnippet(row)
+        const rawChatLabel = chatLabels?.get(String(row.tgChatId)) || String(row.tgChatId)
         const chatTag = isGlobal
-          ? `[${chatLabels?.get(String(row.tgChatId)) || String(row.tgChatId)}] `
+          ? `[${truncateLabel(rawChatLabel, LABEL_MAX_LEN)}] `
           : ''
         const link = buildJumpLink(row.tgChatId, row.tgMsgId)
         const entry = `${offset + i + 1}. [${timeStr}] ${chatTag}${nick}: ${snippet}`

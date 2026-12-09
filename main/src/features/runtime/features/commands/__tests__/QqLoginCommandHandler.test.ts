@@ -382,4 +382,109 @@ describe('QqLoginCommandHandler', () => {
     const unboundBtns = unboundOpts.replyMarkup.buttons.flat().map((b: any) => b.text)
     expect(unboundBtns).toContain('⚡ 快速登录 477048063')
   })
+
+  it('handles help/-h/--help without treating them as tokens, validates token before persisting, locks concurrent refresh, deduplicates napcat reconnect, and filters sibling UINs', async () => {
+    const saveToken = mock().mockResolvedValue(undefined)
+    const ctx = makeContext({
+      qqClient: {
+        uin: 123456,
+        nickname: 'Bot2',
+        clientType: 'napcat',
+        isConnected: () => false,
+        login: mock().mockImplementation(() => new Promise(resolve => setTimeout(resolve, 20))),
+      },
+    })
+    const webUiClient = {
+      checkLoginStatus: mock().mockRejectedValue(new Error('401 Unauthorized')),
+      refreshQrCode: mock(),
+      getQuickLoginList: mock().mockResolvedValue([]),
+      setQuickLogin: mock(),
+    } as unknown as NapCatWebUiClient
+
+    const handler = new QqLoginCommandHandler(ctx, {
+      webUiClient,
+      loadQqBot: mock().mockResolvedValue({ id: 10, wsUrl: 'ws://napcat2:3001', webuiToken: 'good-existing-token', uin: 123456n, name: 'Bot2' }),
+      saveQqBotToken: saveToken,
+    })
+
+    // 1) help / -h / --help replies usage without saving token
+    for (const arg of ['help', '-h', '--help']) {
+      ;(ctx.tgBot.sendText as any).mockClear()
+      await handler.execute(makeMsg({ chat: { id: '-1001234', type: 'group' } }), [arg])
+      expect(saveToken).not.toHaveBeenCalled()
+      expect((ctx.tgBot.sendText as any).mock.calls[0][1]).toContain('/qqlogin [WebUI_Token|refresh|status|force]')
+    }
+
+    // 2) Bad token fails validation BEFORE persist and preserves existing saved token
+    ;(ctx.tgBot.sendText as any).mockClear()
+    await handler.execute(makeMsg(), ['bad-new-token'])
+    expect(saveToken).not.toHaveBeenCalled()
+    expect((ctx.tgBot.sendText as any).mock.calls[0][1]).toContain('未被覆盖')
+
+    // 3) Reconnect deduplication & napcat-only guard
+    ;(webUiClient.checkLoginStatus as any).mockResolvedValue({ isLogin: true, isOffline: false, loginPhase: 'ready', coreReady: true })
+    await handler.execute(makeMsg(), ['status'])
+    await handler.execute(makeMsg(), ['status'])
+    expect((ctx.qqClient as any).login).toHaveBeenCalledTimes(1)
+
+    // Non-napcat client must NOT trigger reconnect
+    const officialCtx = makeContext({
+      qqClient: {
+        uin: 123456,
+        nickname: 'Official',
+        clientType: 'qqofficial',
+        isConnected: () => false,
+        login: mock().mockResolvedValue(undefined),
+      },
+    })
+    const officialHandler = new QqLoginCommandHandler(officialCtx, {
+      webUiClient,
+      loadQqBot: mock().mockResolvedValue({ id: 10, wsUrl: 'ws://napcat2:3001', webuiToken: 'tok', uin: 123456n, name: 'Official' }),
+    })
+    await officialHandler.execute(makeMsg(), ['status'])
+    expect((officialCtx.qqClient as any).login).not.toHaveBeenCalled()
+
+    // 4) Unbound instance filters out UINs already active on sibling instances
+    const { instanceRegistry } = await import('../../../instance-registry.js')
+    const prevGetAll = instanceRegistry.getAll
+    ;(instanceRegistry as any).getAll = () => [
+      { id: 1, qqClient: { uin: 477048063 } },
+    ]
+    try {
+      const qrWebUi = {
+        checkLoginStatus: mock().mockResolvedValue({ isLogin: false, isOffline: true, qrcodeurl: 'https://qr.example/x', coreReady: false }),
+        refreshQrCode: mock().mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ qrcodeurl: 'https://qr.example/y' }), 30))),
+        getQuickLoginList: mock().mockResolvedValue(['477048063', '999888777']),
+        setQuickLogin: mock(),
+      } as unknown as NapCatWebUiClient
+      const unboundCtx = makeContext({
+        instance: { id: 3, owner: 99999, qqBotId: 9, qq: { id: 9, wsUrl: 'ws://napcat4:3001', uin: 0n, name: '' } },
+        qqClient: { uin: 0, nickname: '' },
+      })
+      const unboundHandler = new QqLoginCommandHandler(unboundCtx, {
+        webUiClient: qrWebUi,
+        renderQrPng: mock().mockResolvedValue(Buffer.from('png')),
+        loadQqBot: mock().mockResolvedValue({ id: 9, wsUrl: 'ws://napcat4:3001', webuiToken: 'tok', uin: 0n, name: '' }),
+      })
+      await unboundHandler.execute(makeMsg(), [])
+      const mediaOpts = (unboundCtx.tgBot.client.sendMedia as any).mock.calls[0][2]
+      const btns = mediaOpts.replyMarkup.buttons.flat().map((b: any) => b.text)
+      expect(btns).not.toContain('⚡ 快速登录 477048063')
+      expect(btns).toContain('⚡ 快速登录 999888777')
+
+      // 5) Concurrent refresh callback is locked by refreshingNonces
+      const rawRefresh = new TextDecoder().decode(mediaOpts.replyMarkup.buttons[0][0].data)
+      const a1 = mock().mockResolvedValue(undefined)
+      const a2 = mock().mockResolvedValue(undefined)
+      await Promise.all([
+        unboundHandler.handleCallback({ dataStr: rawRefresh, chatId: 99999, messageId: 1, userId: '99999', answer: a1 }),
+        unboundHandler.handleCallback({ dataStr: rawRefresh, chatId: 99999, messageId: 1, userId: '99999', answer: a2 }),
+      ])
+      expect(qrWebUi.refreshQrCode).toHaveBeenCalledTimes(1)
+      expect(a2).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('请勿重复点击') }))
+    }
+    finally {
+      ;(instanceRegistry as any).getAll = prevGetAll
+    }
+  })
 })

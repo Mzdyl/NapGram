@@ -138,6 +138,9 @@ const parseUserAction = async (args: string[], event: MessageEvent, hasReply: bo
 
     if (hasReply) {
         uin = await extractReplySenderId(event, database);
+    }
+
+    if (uin) {
         if (args.length > 0) action = parseAction(args[0]);
     } else {
         for (const arg of args) {
@@ -159,6 +162,9 @@ const parseUserContent = async (args: string[], event: MessageEvent, hasReply: b
 
     if (hasReply) {
         uin = await extractReplySenderId(event, database);
+    }
+
+    if (uin) {
         contentParts = args;
     } else {
         const uinIndex = args.findIndex(arg => isValidUin(arg));
@@ -233,9 +239,13 @@ const plugin = definePlugin({
                 await event.reply('❌ 当前实例未提供群管理所需的转发表');
                 return null;
             }
-            const pair = forwardPairs.findByTG(event.channelId, event.threadId, true);
+            const pair = forwardPairs.findByTG(event.channelId, event.threadId, !event.threadId);
             if (!pair) {
                 await event.reply('❌ 当前聊天未绑定任何 QQ 群');
+                return null;
+            }
+            if ((pair.qqChatType ?? 'group') !== 'group') {
+                await event.reply('❌ 群管理命令仅支持 QQ 群绑定，当前绑定不是 QQ 群');
                 return null;
             }
             return { qqGroupId: String(pair.qqRoomId) };

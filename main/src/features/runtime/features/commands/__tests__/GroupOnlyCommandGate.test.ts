@@ -168,6 +168,16 @@ describe('好友绑定下的插件命令门禁', () => {
     expect(feature.commandContext.replyTG).not.toHaveBeenCalled()
   })
 
+  it('频道绑定时群专用命令同样被拦截', async () => {
+    pairLookup.mockResolvedValue({ id: 3, qqRoomId: 40004n, tgChatId: 20002n, qqChatType: 'channel' })
+    const handler = registerPluginCommand(feature, 'muteall')
+
+    await feature.registry.get('muteall').handler(makeTelegramMessage('muteall'), [])
+
+    expect(handler).not.toHaveBeenCalled()
+    expect(feature.commandContext.replyTG).toHaveBeenCalledTimes(1)
+  })
+
   it('未绑定（找不到 pair）时不拦截', async () => {
     pairLookup.mockResolvedValue(undefined)
     const handler = registerPluginCommand(feature, 'muteall')

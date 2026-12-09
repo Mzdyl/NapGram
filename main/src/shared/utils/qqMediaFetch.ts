@@ -297,9 +297,14 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
       if (response.ok) {
         let buffer: Uint8Array
         try {
-          buffer = await readResponseBytesWithLimit(response, maxBytes)
+          buffer = await withTimeout(
+            readResponseBytesWithLimit(response, maxBytes),
+            Math.max(1, deadlineAt - Date.now()),
+            `readBody(${truncateCodeUnits(candidateUrl, 80)})`,
+          )
         }
         catch (error) {
+          void response.body?.cancel?.().catch?.(() => {})
           throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(candidateUrl, 160)} (${errorMessage(error)})`, {
             url,
             elapsedMs: Date.now() - startedAt,
@@ -320,6 +325,7 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
         break
       }
 
+      void response.body?.cancel?.().catch?.(() => {})
       lastError = new Error(`Download failed: ${response.status} ${response.statusText}`)
       // 只有鉴权类拒绝值得补 Referer 再试一次
       if (response.status !== 401 && response.status !== 403)

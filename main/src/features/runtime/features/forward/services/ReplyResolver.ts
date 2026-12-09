@@ -45,7 +45,7 @@ export class ReplyResolver {
     tgChatId: bigint,
   ): Promise<{
     seq?: number
-    realSeq?: number
+    realSeq?: string | number
     rand?: bigint
     pktnum?: number
     qqRoomId?: bigint

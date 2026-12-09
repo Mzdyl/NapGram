@@ -1008,9 +1008,10 @@ export class TelegramMessageHandler {
       let replySegment: any[] = []
       let privateReplyFallbackPrefix = ''
       if (qqReply) {
-        const realSeqNum = Number(qqReply.realSeq ?? 0)
+        const rawRealSeq = qqReply.realSeq !== undefined && qqReply.realSeq !== null ? String(qqReply.realSeq).trim() : ''
+        const realSeqStr = /^\d+$/.test(rawRealSeq) && !/^0+$/.test(rawRealSeq) ? rawRealSeq : ''
         let messageFound = true
-        if (realSeqNum > 0 && typeof (this.qqClient as any).getMessage === 'function') {
+        if (realSeqStr && typeof (this.qqClient as any).getMessage === 'function') {
           try {
             const fetched = qqReply.seq ? await (this.qqClient as any).getMessage(String(qqReply.seq)) : null
             if (!fetched)
@@ -1039,11 +1040,11 @@ export class TelegramMessageHandler {
             },
           }]
         }
-        else if (qqReply.qqChatType === 'group' && realSeqNum > 0) {
+        else if (qqReply.qqChatType === 'group' && realSeqStr) {
           replySegment = [{
             type: 'reply' as const,
             data: {
-              seq: String(realSeqNum),
+              seq: realSeqStr,
               rand: qqReply.rand !== undefined ? String(qqReply.rand) : undefined,
               pktnum: qqReply.pktnum,
               time: qqReply.time,

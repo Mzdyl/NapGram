@@ -223,4 +223,38 @@ describe('plugin-request-handler 通知去重', () => {
         for (const content of messages)
             expectNoDeadCommandText(content)
     })
+
+    it('normalizes ownerTgId (strips tg:/tg:u: prefixes and ignores 0 or empty)', async () => {
+        const autoRecord = {
+            id: 1,
+            type: 'friend',
+            userId: 10001,
+            comment: '你好',
+            status: 'approved',
+            createdAt: new Date('2026-01-01T00:00:00Z'),
+        }
+
+        for (const rawOwner of ['tg:u:123456', 'tg:123456', '123456']) {
+            applyAutomationRulesMock.mockReset()
+            applyAutomationRulesMock.mockResolvedValue(true)
+            findFirstMock.mockReset()
+            findFirstMock.mockResolvedValue(autoRecord)
+
+            const { sent, handlers } = await install({ ownerTgId: rawOwner })
+            await handlers.get('friend-request')!(makeFriendRequest())
+            expect(sent).toHaveLength(1)
+            expect(sent[0]!.channelId).toBe('tg:123456')
+        }
+
+        for (const invalidOwner of ['0', 'tg:0', 'tg:u:0', '', '   ']) {
+            applyAutomationRulesMock.mockReset()
+            applyAutomationRulesMock.mockResolvedValue(true)
+            findFirstMock.mockReset()
+            findFirstMock.mockResolvedValue(autoRecord)
+
+            const { sent, handlers } = await install({ ownerTgId: invalidOwner })
+            await handlers.get('friend-request')!(makeFriendRequest())
+            expect(sent).toHaveLength(0)
+        }
+    })
 })

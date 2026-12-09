@@ -71,6 +71,17 @@ mock.module('@napgram/db-kit', async () => ({
     delete: mock().mockReturnValue({ where: mock().mockResolvedValue(undefined) }),
   },
   sql: mock((strings: TemplateStringsArray, ...values: unknown[]) => ({ strings: [...strings], values })),
+  count: mock(() => ({ count: true })),
+  desc: mock((col: any) => ({ desc: col })),
+  gt: mock((a: any, b: any) => ({ gt: [a, b] })),
+  gte: mock((a: any, b: any) => ({ gte: [a, b] })),
+  inArray: mock((a: any, b: any) => ({ inArray: [a, b] })),
+  isNotNull: mock((a: any) => ({ isNotNull: a })),
+  isNull: mock((a: any) => ({ isNull: a })),
+  like: mock((a: any, b: any) => ({ like: [a, b] })),
+  lt: mock((a: any, b: any) => ({ lt: [a, b] })),
+  lte: mock((a: any, b: any) => ({ lte: [a, b] })),
+  ForwardMap: class {},
   eq: mock((a: any, b: any) => ({ a, b })),
   and: mock((...conditions: any[]) => ({ and: conditions })),
   // PairLifecycleService (wired into ForwardFeature) imports `or` from db-kit;
@@ -115,6 +126,7 @@ mock.module('@napgram/infra-kit', async () => ({
 
 mock.module('@napgram/env-kit', async () => ({
     env: { FORWARD_MODE: '11', SHOW_NICKNAME_MODE: '11' },
+    flags: {},
 }))
 
 mock.module('../../../work-mode-gate.js', () => ({
@@ -1359,6 +1371,7 @@ describe('forwardFeature', () => {
           BigInt('-100400'),
           expect.stringContaining('戳了戳'),
           undefined,
+          1,
         )
       })
     })
@@ -1374,6 +1387,7 @@ describe('forwardFeature', () => {
           BigInt('-100400'),
           expect.stringContaining('拍了拍'),
           undefined,
+          1,
         )
       })
       const sent = (MessageUtils.replyTG as any).mock.calls.at(-1)[2] as string
@@ -1391,6 +1405,7 @@ describe('forwardFeature', () => {
           BigInt('-100400'),
           expect.stringContaining('咚咚咚'),
           undefined,
+          1,
         )
       })
     })
@@ -1417,6 +1432,7 @@ describe('forwardFeature', () => {
           BigInt('-100400'),
           expect.stringContaining('poked themselves'),
           undefined,
+          1,
         )
       })
     })
@@ -1901,6 +1917,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('没有权限'),
         undefined,
+        1,
       )
     })
 
@@ -1913,6 +1930,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('用法'),
         undefined,
+        1,
       )
     })
 
@@ -1925,6 +1943,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('用法'),
         undefined,
+        1,
       )
     })
 
@@ -1939,6 +1958,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('未找到'),
         undefined,
+        1,
       )
     })
 
@@ -1955,6 +1975,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('昵称显示模式已更新为: 10'),
         undefined,
+        1,
       )
     })
 
@@ -1971,6 +1992,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('转发模式已更新为: 01'),
         undefined,
+        1,
       )
     })
 
@@ -1986,6 +2008,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('未知模式类型'),
         undefined,
+        1,
       )
     })
 
@@ -2008,6 +2031,7 @@ describe('forwardFeature', () => {
         '-100400',
         expect.stringContaining('更新失败'),
         undefined,
+        1,
       )
     })
   })
@@ -2509,7 +2533,7 @@ describe('forwardFeature', () => {
         sender: { id: 7, displayName: 'YG' },
       }))
 
-      expect(applyTgChatMigration).toHaveBeenCalledWith(expect.anything(), -123456n, -1001234567890n)
+      expect(applyTgChatMigration).toHaveBeenCalledWith(expect.anything(), -123456n, -1001234567890n, { instanceId: 1 })
       expect(loggerMocks.info).toHaveBeenCalledWith(expect.stringContaining('已迁移到超级群'))
       // 服务消息本身没有正文：一条 QQ 消息都不该发出，也不该进普通转发链路
       expect(qqClient.sendMessage).not.toHaveBeenCalled()
@@ -2750,6 +2774,7 @@ describe('forwardFeature', () => {
           expect.anything(),
           expect.stringContaining('👉 User 10001 poked 10002'),
           undefined,
+          1,
         )
       })
 
@@ -3155,6 +3180,7 @@ describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner
         BigInt('-100555'),
         expect.stringContaining('FriendName'),
         undefined,
+        1,
       )
     })
   })
@@ -3476,5 +3502,122 @@ describe('ForwardFeature — regression fixes (edits, flags, userBot bots, owner
     await (feature as any).processQQMessage(nonActionableGrayTip)
     expect((feature as any).telegramSender.sendToTelegram).toHaveBeenCalledTimes(1)
     expect(qqClient.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('registers callback_query descriptor via addUpdateHandler, returns continue for foreign/non-qqown callbacks, and detaches exact descriptor on destroy', async () => {
+    const inst = createInstance({ id: 1, workMode: 'personal' })
+    const tgBot = createTgBot()
+    tgBot.dispatcher = {
+      addUpdateHandler: mock(),
+      removeUpdateHandler: mock(),
+    }
+    const { feature, qqClient } = buildFeature(inst, tgBot)
+
+    const descriptors = tgBot.dispatcher.addUpdateHandler.mock.calls.map((c: any[]) => c[0])
+    const descriptor = descriptors.find((d: any) => d?.name === 'callback_query')
+    const chatMemberDescriptor = descriptors.find((d: any) => d?.name === 'chat_member')
+    expect(descriptor).toBeDefined()
+    expect(chatMemberDescriptor).toBeDefined()
+    expect(typeof descriptor.callback).toBe('function')
+
+    // Non-qqown callback -> returns 'continue' so CommandsFeature / other handlers can receive it
+    const nonOwnerResult = await descriptor.callback({
+      dataStr: 'addgrp:g:1234:nonce1',
+      chat: { id: -1001 },
+      messageId: 10,
+      user: { id: 'owner-tg-123' },
+      answer: mock(),
+    })
+    expect(nonOwnerResult).toBe('continue')
+
+    // Foreign instanceId callback -> returns 'continue'
+    const foreignResult = await descriptor.callback({
+      dataStr: 'qqown:2:approve:abc123',
+      chat: { id: -1001 },
+      messageId: 11,
+      user: { id: 'owner-tg-123' },
+      answer: mock(),
+    })
+    expect(foreignResult).toBe('continue')
+
+    // Own callback -> returns undefined after handling
+    qqClient.emit('request.friend', { flag: 'flag-desc-1', userId: '66666', comment: 'hi' })
+    await waitFor(() => expect(tgBot.sendText).toHaveBeenCalled())
+    const markup = tgBot.sendText.mock.calls.at(-1)![2].replyMarkup
+    const approveData = new TextDecoder().decode(markup.buttons[0][0].data)
+    const ownResult = await descriptor.callback({
+      dataStr: approveData,
+      chat: { id: -1001 },
+      messageId: 12,
+      user: { id: 'owner-tg-123' },
+      answer: mock().mockResolvedValue(undefined),
+    })
+    expect(ownResult).toBeUndefined()
+
+    feature.destroy()
+    expect(tgBot.dispatcher.removeUpdateHandler).toHaveBeenCalledWith(descriptor)
+    expect(tgBot.dispatcher.removeUpdateHandler).toHaveBeenCalledWith(chatMemberDescriptor)
+  })
+
+  it('prevents sibling instance double-forwarding on topic fallback, suppresses sibling no-pair hints, and skips no-pair hints on edits', async () => {
+    const { instanceRegistry } = await import('../../../instance-registry.js')
+    const inst = createInstance({ id: 1 })
+    const { tgBot } = buildFeature(inst)
+    const handler = tgBot.addNewMessageEventHandler.mock.calls[0][0]
+    const editHandler = tgBot.addEditedMessageEventHandler.mock.calls[0][0]
+
+    // Sibling instance #2 owns topic 42 in chat -100400; instance #1 owns chat-level fallback
+    const siblingMap = {
+      findByTG: mock((chatId: bigint, threadId?: bigint) => {
+        if (chatId === -100400n && threadId === 42n)
+          return { id: 22, instanceId: 2, tgChatId: -100400n, tgThreadId: 42n, qqRoomId: 99999n }
+        if (chatId === -100555n && threadId === undefined)
+          return { id: 23, instanceId: 2, tgChatId: -100555n, tgThreadId: null, qqRoomId: 88888n }
+        return undefined
+      }),
+    }
+    const registrySpy = spyOn(instanceRegistry, 'getAll').mockReturnValue([
+      inst,
+      { id: 2, forwardPairs: siblingMap },
+    ] as any)
+
+    try {
+      // Topic 42 owned by sibling -> must NOT fall back to instance #1's chat-level pair
+      threadIdExtractorState.threadId = 42n
+      findPairByTGWithChatType.mockImplementation(async (_map: any, _chatId: any, threadId: any) =>
+        threadId ? undefined : createPair({ id: 1, tgChatId: '-100400' }),
+      )
+      await handler(createTgMessage({
+        id: 7001,
+        chat: { id: -100400 },
+        text: 'in sibling topic',
+      }))
+      expect(telegramMessageHandlerMocks.instances[0].handleTGMessage).not.toHaveBeenCalled()
+
+      // Chat -100555 owned by sibling -> must NOT warn or send no-pair hint
+      threadIdExtractorState.threadId = undefined
+      findPairByTGWithChatType.mockResolvedValue(undefined)
+      loggerMocks.warn.mockClear()
+      tgBot.getChat.mockClear()
+      await handler(createTgMessage({
+        id: 7002,
+        chat: { id: -100555 },
+        text: 'in sibling group',
+      }))
+      expect(loggerMocks.warn).not.toHaveBeenCalled()
+      expect(tgBot.getChat).not.toHaveBeenCalled()
+
+      // Unbound chat -100999 on edit -> must NOT send no-pair hint
+      await editHandler(createTgMessage({
+        id: 7003,
+        chat: { id: -100999 },
+        text: 'edited in unbound chat',
+      }))
+      expect(tgBot.getChat).not.toHaveBeenCalled()
+    }
+    finally {
+      threadIdExtractorState.threadId = undefined
+      registrySpy.mockRestore()
+    }
   })
 })

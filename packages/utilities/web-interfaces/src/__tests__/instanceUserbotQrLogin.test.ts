@@ -18,6 +18,7 @@ const EXPIRES_TWO = new Date('2026-01-01T00:04:00.000Z')
 const connectWithQrMock = mock()
 const factoryConnectMock = mock()
 const startUserBotMock = mock(async () => true)
+const syncInstanceMock = mock(async () => {})
 
 mock.module('@napgram/auth-kit', () => ({
   requirePermission: () => async () => {},
@@ -28,7 +29,7 @@ mock.module('../runtime-context.js', () => ({
     getInstance: () => undefined,
     listInstances: () => [],
     describeInstance: (instance: any) => instance,
-    syncInstance: async () => {},
+    syncInstance: syncInstanceMock,
     reloadForwardMap: async () => {},
     startUserBot: startUserBotMock,
     stopUserBot: async () => true,
@@ -132,6 +133,8 @@ describe('userbot QR login routes', () => {
     factoryConnectMock.mockReset()
     startUserBotMock.mockReset()
     startUserBotMock.mockImplementation(async () => true)
+    syncInstanceMock.mockReset()
+    syncInstanceMock.mockImplementation(async () => {})
     dbState.instanceRow = { id: INSTANCE_ID, workMode: 'personal', userSessionId: 7 }
     dbState.insertedSessions = []
     dbState.updatedInstance = null
@@ -220,7 +223,7 @@ describe('userbot QR login routes', () => {
     expect(response.statusCode).toBe(200)
     expect(body.success).toBe(true)
     expect(body.status).toBe('ready')
-    expect(startUserBotMock).toHaveBeenCalledWith(INSTANCE_ID)
+    expect(syncInstanceMock).toHaveBeenCalledWith(INSTANCE_ID, { userSessionId: 7 })
 
     const finalStatus = await readStatus(app)
     expect(finalStatus.body.status).toBe('ready')
@@ -242,7 +245,7 @@ describe('userbot QR login routes', () => {
 
     const status = await waitForStatus(app, 'ready')
     expect(status.qrUrl).toBe(QR_TOKEN_ONE)
-    expect(startUserBotMock).toHaveBeenCalledWith(INSTANCE_ID)
+    expect(syncInstanceMock).toHaveBeenCalledWith(INSTANCE_ID, { userSessionId: 7 })
 
     await app.close()
   })
@@ -289,10 +292,10 @@ describe('userbot QR login routes', () => {
     })
     expect(JSON.parse(login.payload).status).toBe('waiting-code')
 
-    for (let i = 0; i < 100 && startUserBotMock.mock.calls.length === 0; i++) {
+    for (let i = 0; i < 100 && syncInstanceMock.mock.calls.length === 0; i++) {
       await new Promise(resolve => setTimeout(resolve, 20))
     }
-    expect(startUserBotMock).toHaveBeenCalledWith(INSTANCE_ID)
+    expect(syncInstanceMock).toHaveBeenCalledWith(INSTANCE_ID, { userSessionId: 7 })
 
     // 既有手机号流程成功后仍会删除 pendingLogins → status 回到 idle
     const status = (await readStatus(app)).body

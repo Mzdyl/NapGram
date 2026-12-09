@@ -266,9 +266,9 @@ describe('telegramSender', () => {
       content: [{ type: 'forward', data: { id: 'f1' } }],
     }
     await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
-    expect(db.insert).toHaveBeenCalled()
+    expect(db.insert).not.toHaveBeenCalled()
     // 占位必须自己说清「内容取不到」：`[转发消息]` 和「转发里真的什么都没有」以前长得一样
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', expect.any(Object))
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', { linkPreview: { disable: true } })
     // 取不到也要留下**为什么**（以前这一支是静默 return，13 小时日志里一条线索都没有）
     const warnText = warnSpy.mock.calls.map((call: any[]) => call.map(String).join(' ')).join(' | ')
     expect(warnText).toContain('getForwardMsg')
@@ -490,24 +490,63 @@ describe('telegramSender', () => {
     expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('转发的消息记录')
   })
 
-  it('degrades to the readable placeholder when get_forward_msg rejects', async () => {
+  it('degrades to the readable placeholder when get_forward_msg rejects and logs a single-line warning without creating a dead DB row', async () => {
     const qqClient = { getForwardMsg: mock().mockRejectedValue(new Error('get_forward_msg failed')) }
     const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
+    const warnSpy = spyOn((sender as any).logger, 'warn')
     const content: any = { type: 'forward', data: { id: 'resid-2', messages: [] } }
 
     await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [content] } as any, { id: 1 }, undefined, '00')
 
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', expect.any(Object))
+    expect(db.insert).not.toHaveBeenCalled()
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', { linkPreview: { disable: true } })
     expect(content.data.messages).toEqual([])
+    expect(warnSpy).toHaveBeenCalledWith('[Forward] get_forward_msg failed for resid-2: get_forward_msg failed')
   })
 
-  it('degrades to the readable placeholder when get_forward_msg returns nothing', async () => {
+  it('degrades to the readable placeholder when get_forward_msg returns nothing without attaching a broken button', async () => {
     const qqClient = { getForwardMsg: mock().mockResolvedValue([]) }
     const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
 
     await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [{ type: 'forward', data: { id: 'resid-3', messages: [] } }] } as any, { id: 1 }, undefined, '00')
 
-    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', expect.any(Object))
+    expect(db.insert).not.toHaveBeenCalled()
+    expect(mockChat.sendMessage).toHaveBeenCalledWith('[转发消息] 内容无法获取', { linkPreview: { disable: true } })
+  })
+
+  it('falls back to inline data.content or data.nodes when get_forward_msg yields empty or rejects', async () => {
+    const qqClient = { getForwardMsg: mock().mockResolvedValue([]) }
+    const sender = new TelegramSender({ ...mockInstance, qqClient } as any)
+    const contentFromInlineContent: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-inline-1',
+        messages: [],
+        content: [
+          { user_id: 111, nickname: '张三', message: [{ type: 'text', text: '内联内容A' }] },
+        ],
+      },
+    }
+
+    await sender.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [contentFromInlineContent] } as any, { id: 1 }, undefined, '00')
+    expect(db.insert).toHaveBeenCalledTimes(1)
+    expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('张三: 内联内容A')
+
+    mockChat.sendMessage.mockClear()
+    const rejectingClient = { getForwardMsg: mock().mockRejectedValue(new Error('timeout')) }
+    const sender2 = new TelegramSender({ ...mockInstance, qqClient: rejectingClient } as any)
+    const contentFromInlineNodes: any = {
+      type: 'forward',
+      data: {
+        id: 'resid-inline-2',
+        messages: [],
+        nodes: [
+          { user_id: 222, nickname: '李四', message: [{ type: 'text', text: '内联节点B' }] },
+        ],
+      },
+    }
+    await sender2.sendToTelegram(mockChat, { sender: { id: 'q1', name: 'QQUser' }, content: [contentFromInlineNodes] } as any, { id: 1 }, undefined, '00')
+    expect(String(mockChat.sendMessage.mock.calls[0][0])).toContain('李四: 内联节点B')
   })
 
   it('prefixes the nickname with a colour dot and drops the QQ number', async () => {
@@ -594,7 +633,13 @@ describe('telegramSender', () => {
     try {
       const msg: any = {
         sender: { id: 'q1', name: 'QQUser' },
-        content: [{ type: 'forward', data: { id: 'f1' } }],
+        content: [{
+          type: 'forward',
+          data: {
+            id: 'f1',
+            messages: [{ sender: { id: '1', name: '张三' }, content: [{ type: 'text', data: { text: 'hello' } }] }],
+          },
+        }],
       }
       await sender.sendToTelegram(mockChat, msg, { id: 1 }, undefined, '00')
       expect(mockChat.sendMessage).toHaveBeenCalledWith(expect.stringContaining('未配置 WEB_ENDPOINT'), expect.any(Object))

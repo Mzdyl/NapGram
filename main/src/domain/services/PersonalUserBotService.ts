@@ -15,6 +15,7 @@ export interface PersonalUserBotHost {
   userBotStatus: PersonalUserBotStatus
   userBotError?: string
   setUserBotState: (status: PersonalUserBotStatus, error?: string) => void
+  emit?: (event: string, ...args: any[]) => unknown
 }
 
 export class PersonalUserBotService {
@@ -47,6 +48,7 @@ export class PersonalUserBotService {
       })
       this.host.setUserBotState('running')
       this.host.log.info('TG UserBot ✓ 登录完成')
+      this.host.emit?.('userbot-online', this.host.tgUserBot)
     }
     catch (error) {
       this.host.tgUserBot = undefined
@@ -93,6 +95,7 @@ export class PersonalUserBotService {
           ? 'not-configured'
           : 'disabled',
     )
+    this.host.emit?.('userbot-offline')
   }
 
   getDiagnostics(): PersonalModeDiagnostics {

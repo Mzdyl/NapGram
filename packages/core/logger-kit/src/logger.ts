@@ -222,10 +222,17 @@ export function redactSensitiveLogText(value: string): string {
     .replace(URL_USERINFO_RE, `$1${REDACTED}@`)
 }
 
-function formatArgs(args: unknown[]) {
+function formatArgs(args: unknown[], level?: LogLevel) {
   return args.map((arg) => {
     if (typeof arg === 'string')
       return redactSensitiveLogText(arg)
+
+    if (arg instanceof Error) {
+      const formatted = (level === 'warn' || level === 'info')
+        ? `${arg.name}: ${arg.message}`
+        : (arg.stack || `${arg.name}: ${arg.message}`)
+      return redactSensitiveLogText(formatted)
+    }
 
     return redactSensitiveLogText(bunRuntime.inspect(arg, { depth: 4, colors: false, breakLength: Number.POSITIVE_INFINITY, compact: true }))
   })
@@ -331,7 +338,7 @@ function writeFileLog(level: LogLevel, name: string, args: unknown[]) {
     ts: new Date().toISOString(),
     level,
     name,
-    args: formatArgs(args),
+    args: formatArgs(args, level),
   }
   fileStream.write(`${JSON.stringify(record)}\n`)
 }
@@ -342,7 +349,7 @@ function writeConsole(level: LogLevel, name: string, args: unknown[]) {
   const color = getLoggerColor(name)
   const levelLabel = level.toUpperCase().padEnd(5)
   const prefix = `${color}[${name}]${resetColor}`
-  bunRuntime.stdout.write(`${ts} ${levelLabel} ${prefix} ${formatArgs(args).join(' ')}\n`)
+  bunRuntime.stdout.write(`${ts} ${levelLabel} ${prefix} ${formatArgs(args, level).join(' ')}\n`)
 }
 
 export function setConsoleLogLevel(level: string) {

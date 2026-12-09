@@ -155,12 +155,10 @@ export function findBoundQQChat(event: MessageEvent): BoundQQChat {
 
     // 查找绑定
     const forwardMap = event.instance.forwardPairs;
-    const pair = forwardMap.findByTG?.(event.channelId, event.threadId, true);
+    const pair = forwardMap.findByTG?.(event.channelId, event.threadId, !event.threadId);
 
     if (!pair) {
-        const allPairs = forwardMap.getAll?.() || [];
-        const pairInfo = allPairs.slice(0, 5).map((p: any) => `[TG:${p.tgChatId}:${p.tgThreadId}]`).join(', ');
-        return { error: `❌ 当前聊天未绑定任何 QQ 会话 (ID: ${event.channelId}, Topic: ${event.threadId ?? 'none'})\n已加载 ${allPairs.length} 个绑定: ${pairInfo}` };
+        return { error: `❌ 当前聊天未绑定任何 QQ 会话 (ID: ${event.channelId}, Topic: ${event.threadId ?? 'none'})` };
     }
 
     return {
@@ -413,6 +411,9 @@ export async function sendLike(
     const hasReply = event.raw?.rawReply || event.raw?.replyToMessage;
     if (hasReply) {
         targetUin = await resolveTargetUser(event, [], database);
+    }
+
+    if (targetUin) {
         // 第一个参数是次数
         if (args.length > 0 && /^\d+$/.test(args[0])) {
             times = Math.min(Math.max(parseInt(args[0]), 1), 10);

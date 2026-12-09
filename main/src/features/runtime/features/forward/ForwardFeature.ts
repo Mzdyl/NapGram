@@ -224,6 +224,12 @@ export class ForwardFeature {
   private readonly ownerActionsDone = new Set<string>()
   /** 本实例是否已挂上 callback_query 监听（用于 destroy 时精确摘掉自己那一份）。 */
   private ownerActionCallbackAttached = false
+  /** `@mtcute/dispatcher` 注册返回的 descriptor（`removeUpdateHandler` 需要传入同引用）。 */
+  private ownerActionCallbackDescriptor?: any
+  /** `backfillFolder` 重试定时器集合（destroy 时全部清理）。 */
+  private readonly backfillFolderTimers = new Set<ReturnType<typeof setTimeout>>()
+  /** 标记实例已销毁，阻止异步回调继续调度定时器。 */
+  private destroyed = false
   /** 已经挂载了“其他 bot 消息”监听的 UserBot 实例（防止重复挂，destroy 时摘掉）。 */
   private attachedUserBot?: Telegram
   /** 最近处理过的非编辑 TG 消息键（防止 tgBot 与 tgUserBot 双收重发）。 */
@@ -274,6 +280,39 @@ export class ForwardFeature {
     }
   }
 
+  private async isTgTargetOwnedBySiblingInstance(
+    tgChatId: bigint,
+    threadId?: bigint,
+    exactOnly = false,
+  ): Promise<boolean> {
+    try {
+      const { instanceRegistry } = await import('../../instance-registry.js')
+      const instances = instanceRegistry?.getAll?.() ?? []
+      const selfId = Number(this.instance.id)
+      for (const other of instances as any[]) {
+        if (!other || Number(other.id) === selfId || other.status === 'stopped')
+          continue
+        const otherMap = other.forwardPairs
+        if (!otherMap || typeof otherMap.findByTG !== 'function')
+          continue
+        if (threadId !== undefined) {
+          if (otherMap.findByTG(tgChatId, threadId, false))
+            return true
+          if (!exactOnly && otherMap.findByTG(tgChatId, undefined, true))
+            return true
+        }
+        else {
+          if (otherMap.findByTG(tgChatId, undefined, true))
+            return true
+        }
+      }
+    }
+    catch (error) {
+      logger.debug({ error, tgChatId: String(tgChatId) }, '[Forward][TG->QQ] failed to inspect sibling instance TG bindings')
+    }
+    return false
+  }
+
   private handleUserBotTgMessage = async (tgMsg: Message) => {
     if (!this.acceptingMessages)
       return
@@ -289,8 +328,12 @@ export class ForwardFeature {
 
     const threadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any).raw || tgMsg)
     const tgChatId = BigInt(tgMsg.chat.id)
-    const boundPair = await findPairByTGWithChatType(this.forwardMap, tgChatId, threadId, !threadId)
-      ?? (threadId ? await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true) : null)
+    let boundPair = await findPairByTGWithChatType(this.forwardMap, tgChatId, threadId, !threadId)
+    if (!boundPair && threadId) {
+      if (await this.isTgTargetOwnedBySiblingInstance(tgChatId, threadId, true))
+        return
+      boundPair = await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true)
+    }
     if (!boundPair)
       return
 
@@ -338,7 +381,9 @@ export class ForwardFeature {
         }
       }
 
-      const outcome = await applyTgChatMigration(this.forwardMap, fromChatId, toChatId)
+      const outcome = await (applyTgChatMigration as any)(this.forwardMap, fromChatId, toChatId, {
+        instanceId: Number(this.instance.id),
+      }) as Awaited<ReturnType<typeof applyTgChatMigration>>
       let restoredThreads = false
       for (const item of outcome.updated) {
         logger.info(`[Forward] TG 群已迁移到超级群，pair ${item.pairId} 自动更新 ${item.oldChatId} → ${item.newChatId}`)
@@ -506,6 +551,13 @@ export class ForwardFeature {
 
     let pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, threadId, allowTgPairFallback)
     if (!pair && threadId) {
+      if (await this.isTgTargetOwnedBySiblingInstance(tgChatId, threadId, true)) {
+        logger.debug(
+          { chatId: String(tgMsg.chat.id), threadId: threadId.toString(), instanceId: this.instance.id },
+          '[Forward][TG->QQ] topic owned by sibling instance, skipping chat-level fallback',
+        )
+        return
+      }
       // topic key miss → 去掉 `:threadId` 的群级 key 再查一次
       // （即 `ForwardMap.findByTG` 的 chat 级兜底，`byTG.get(String(chatId))`）。
       pair = await findPairByTGWithChatType(this.forwardMap, tgChatId, undefined, true)
@@ -526,6 +578,13 @@ export class ForwardFeature {
         logger.debug(
           { chatId: String(tgMsg.chat.id), text: rawText.slice(0, 60) },
           '[Forward][TG->QQ] skipping slash command in unbound chat',
+        )
+        return
+      }
+      if (await this.isTgTargetOwnedBySiblingInstance(tgChatId, threadId, false)) {
+        logger.debug(
+          { chatId: String(tgMsg.chat.id), threadId: threadId ? threadId.toString() : 'none', instanceId: this.instance.id },
+          '[Forward][TG->QQ] TG target owned by sibling instance, skipping no-pair drop/notice',
         )
         return
       }
@@ -550,7 +609,10 @@ export class ForwardFeature {
         `[Forward][TG->QQ] no QQ pair for TG chat ${tgMsg.chat.id} (thread ${threadId ? threadId.toString() : 'none'}), message dropped`,
       )
       // 静默丢包的另一半：发送者得看得见。同一个 chat 5 分钟内只提示一次。
-      await this.notifyNoPairBinding(tgMsg, threadId)
+      // 编辑消息不发未绑定提示，避免编辑旧消息时刷屏。
+      if (!isEdit) {
+        await this.notifyNoPairBinding(tgMsg, threadId)
+      }
       return
     }
 
@@ -864,19 +926,28 @@ export class ForwardFeature {
     // only covers chats created from now on. The userbot usually finishes
     // logging in after this constructor runs, so retry a few times instead of
     // silently doing nothing on a cold start.
-    const backfillFolder = (attempt: number) => {
-      void getTgFolderService(instance).backfill()
-        .then((result) => {
-          if (result.added > 0)
-            logger.info({ instanceId: instance.id, ...result }, 'Backfilled Telegram folder')
-          else if (result.total === 0 && attempt < 3)
-            setTimeout(() => backfillFolder(attempt + 1), 20_000 * (attempt + 1))
-        })
-        .catch((err) => {
-          logger.warn({ err }, 'Failed to backfill Telegram folder')
-        })
+    const scheduleBackfillFolder = (attempt: number, delayMs: number) => {
+      if (this.destroyed)
+        return
+      const timer = setTimeout(() => {
+        this.backfillFolderTimers.delete(timer)
+        if (this.destroyed)
+          return
+        void getTgFolderService(instance).backfill()
+          .then((result) => {
+            if (result.added > 0)
+              logger.info({ instanceId: instance.id, ...result }, 'Backfilled Telegram folder')
+            else if (result.total === 0 && attempt < 3)
+              scheduleBackfillFolder(attempt + 1, 20_000 * (attempt + 1))
+          })
+          .catch((err) => {
+            logger.warn({ err }, 'Failed to backfill Telegram folder')
+          })
+      }, delayMs)
+      ;(timer as any)?.unref?.()
+      this.backfillFolderTimers.add(timer)
     }
-    setTimeout(() => backfillFolder(1), 15_000)
+    scheduleBackfillFolder(1, 15_000)
     this.mediaPreparer = new ForwardMediaPreparer(instance, mediaSource)
     // 第 4 个参数是「消息所属实例」：贴纸（mtcute Media 对象）只能用收到消息的那个实例的
     // TG 客户端下载，converter 的 setInstance() 全局单例在多实例下会拿错账号（FILE_REFERENCE_EXPIRED）。
@@ -1061,24 +1132,35 @@ export class ForwardFeature {
    */
   private setupOwnerActionCallbackListener(): void {
     const dispatcher = (this.tgBot as any)?.dispatcher
-    if (!dispatcher || typeof dispatcher.onCallbackQuery !== 'function') {
+    if (!dispatcher || (typeof dispatcher.addUpdateHandler !== 'function' && typeof dispatcher.onCallbackQuery !== 'function')) {
       logger.debug('Telegram dispatcher unavailable: owner notice buttons disabled')
       return
     }
 
-    dispatcher.onCallbackQuery(this.handleOwnerActionCallbackQuery)
+    if (typeof dispatcher.addUpdateHandler === 'function') {
+      const descriptor = {
+        name: 'callback_query' as const,
+        callback: this.handleOwnerActionCallbackQuery,
+      }
+      dispatcher.addUpdateHandler(descriptor)
+      this.ownerActionCallbackDescriptor = descriptor
+    }
+    else {
+      dispatcher.onCallbackQuery(this.handleOwnerActionCallbackQuery)
+      this.ownerActionCallbackDescriptor = this.handleOwnerActionCallbackQuery
+    }
     this.ownerActionCallbackAttached = true
     logger.info('ForwardFeature listening Telegram callback queries for owner notices')
   }
 
-  /** TG 按钮点击入口：只处理 `qqown:` 的回调数据，其余（含选择器）不插手 */
-  private handleOwnerActionCallbackQuery = async (ctx: any): Promise<void> => {
+  /** TG 按钮点击入口：只处理 `qqown:` 的回调数据，其余（含选择器 / 其他实例）返回 `'continue'` 放行 */
+  private handleOwnerActionCallbackQuery = async (ctx: any): Promise<'continue' | undefined> => {
     const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
     const payload = parseOwnerActionCallbackData(dataStr)
     if (!payload)
-      return
+      return 'continue'
     if (payload.instanceId !== undefined && payload.instanceId !== Number(this.instance.id))
-      return
+      return 'continue'
 
     const answer = async (params?: { text?: string, alert?: boolean }) => {
       try {
@@ -1101,6 +1183,7 @@ export class ForwardFeature {
       logger.warn(error, `[Forward][owner] 通知按钮处理失败: ${payload.action}`)
       await answer({ text: '❌ 处理失败，请查看日志', alert: true })
     }
+    return undefined
   }
 
   private async handleOwnerAction(
@@ -1471,9 +1554,10 @@ export class ForwardFeature {
    */
   private markQQMessageForwarded(key: string): void {
     this.processedMsgIds.add(key)
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       this.processedMsgIds.delete(key)
     }, 30 * 1000)
+    ;(timer as any)?.unref?.()
   }
 
   /**
@@ -2257,7 +2341,7 @@ export class ForwardFeature {
     const threadId = new ThreadIdExtractor().extractFromRaw(raw)
 
     if (!MessageUtils.isAdmin(msg.sender.id, this.instance)) {
-      await MessageUtils.replyTG(this.tgBot, chatId, '您没有权限执行此命令', threadId)
+      await MessageUtils.replyTG(this.tgBot, chatId, '您没有权限执行此命令', threadId, this.instance.id)
       return
     }
 
@@ -2265,14 +2349,14 @@ export class ForwardFeature {
     const value = args[1]
 
     if (!type || !value || !/^[01]{2}$/.test(value)) {
-      await MessageUtils.replyTG(this.tgBot, chatId, '用法：/mode <nickname|forward> <00|01|10|11>\n示例：/mode nickname 10 (QQ→TG显示昵称，TG→QQ不显示)', threadId)
+      await MessageUtils.replyTG(this.tgBot, chatId, '用法：/mode <nickname|forward> <00|01|10|11>\n示例：/mode nickname 10 (QQ→TG显示昵称，TG→QQ不显示)', threadId, this.instance.id)
       return
     }
 
     // 查找当前聊天对应的 pair
     const pair = this.forwardMap.findByTG(BigInt(chatId), threadId, !threadId)
     if (!pair) {
-      await MessageUtils.replyTG(this.tgBot, chatId, '错误：未找到对应的转发配置', threadId)
+      await MessageUtils.replyTG(this.tgBot, chatId, '错误：未找到对应的转发配置', threadId, this.instance.id)
       return
     }
 
@@ -2286,7 +2370,7 @@ export class ForwardFeature {
         updateData.forwardMode = value
       }
       else {
-        await MessageUtils.replyTG(this.tgBot, chatId, '未知模式类型，请使用 nickname 或 forward', threadId)
+        await MessageUtils.replyTG(this.tgBot, chatId, '未知模式类型，请使用 nickname 或 forward', threadId, this.instance.id)
         return
       }
 
@@ -2303,12 +2387,12 @@ export class ForwardFeature {
       }
 
       const modeName = type === 'nickname' ? '昵称显示模式' : '转发模式'
-      await MessageUtils.replyTG(this.tgBot, chatId, `${modeName}已更新为: ${value}`, threadId)
+      await MessageUtils.replyTG(this.tgBot, chatId, `${modeName}已更新为: ${value}`, threadId, this.instance.id)
       logger.info(`Updated ${type} mode to ${value} for pair ${pair.id} (QQ: ${pair.qqRoomId}, TG: ${pair.tgChatId})`)
     }
     catch (error) {
       logger.error('Failed to update mode:', error)
-      await MessageUtils.replyTG(this.tgBot, chatId, '更新失败，请查看日志', threadId)
+      await MessageUtils.replyTG(this.tgBot, chatId, '更新失败，请查看日志', threadId, this.instance.id)
     }
   }
 
@@ -2409,7 +2493,7 @@ export class ForwardFeature {
         }
       }
 
-      await MessageUtils.replyTG(this.tgBot, tgChatId, msgText, pair.tgThreadId ?? undefined)
+      await MessageUtils.replyTG(this.tgBot, tgChatId, msgText, pair.tgThreadId ?? undefined, this.instance.id)
     }
     catch (error) {
       logger.error('Failed to handle poke event:', error)
@@ -2686,11 +2770,17 @@ export class ForwardFeature {
     try {
       if (!hasConfiguredWorkMode(this.instance))
         return 0
+      if ((Number((this.instance as any)?.flags ?? 0) & flags.DISABLE_FORWARD) !== 0)
+        return 0
 
       const allPairs = typeof this.forwardMap?.getAll === 'function' ? this.forwardMap.getAll() : []
       const pairs = (Array.isArray(allPairs) ? allPairs : []) as ForwardPairRecord[]
-      // 「活跃配对」= 没被同步侧置 PAIR_INACTIVE_FLAG 的那些；失效配对补拉也只是白拉。
-      const activePairs = pairs.filter(pair => !isPairInactive(pair))
+      // 「活跃配对」= 没被同步侧置 PAIR_INACTIVE_FLAG、没禁转发且 QQ→TG 开启的那些；失效/禁转发配对补拉只是白拉。
+      const activePairs = pairs.filter(pair =>
+        !isPairInactive(pair)
+        && (Number((pair as any)?.flags ?? 0) & flags.DISABLE_FORWARD) === 0
+        && this.getForwardMode(pair)[0] !== '0',
+      )
       if (activePairs.length === 0)
         return 0
 
@@ -2960,7 +3050,12 @@ export class ForwardFeature {
   }
 
   destroy() {
+    this.destroyed = true
+    for (const timer of this.backfillFolderTimers)
+      clearTimeout(timer)
+    this.backfillFolderTimers.clear()
     ;(this.instance as any)?.off?.('userbot-online', this.handleUserBotOnline)
+    this.personalPairProvisioner?.destroy?.()
     this.reactionSync?.destroy()
     this.personalSyncService?.stop()
     this.groupMemberNotice?.stop()
@@ -2989,11 +3084,14 @@ export class ForwardFeature {
     if (this.ownerActionCallbackAttached) {
       const dispatcher = (this.tgBot as any)?.dispatcher
       try {
-        dispatcher?.removeUpdateHandler?.(this.handleOwnerActionCallbackQuery)
+        if (this.ownerActionCallbackDescriptor !== undefined) {
+          dispatcher?.removeUpdateHandler?.(this.ownerActionCallbackDescriptor)
+        }
       }
       catch (error) {
         logger.debug(error, 'Failed to detach callback_query handler')
       }
+      this.ownerActionCallbackDescriptor = undefined
       this.ownerActionCallbackAttached = false
     }
     this.tgBot.removeNewMessageEventHandler(this.handleTgMessage)

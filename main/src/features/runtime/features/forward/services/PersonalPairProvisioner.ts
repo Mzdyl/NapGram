@@ -103,6 +103,12 @@ export class PersonalPairProvisioner {
     private readonly qqClient: IQQClient,
   ) { }
 
+  destroy(): void {
+    for (const timer of this.avatarRetryTimers)
+      clearTimeout(timer)
+    this.avatarRetryTimers.clear()
+  }
+
   async ensurePairForQQMessage(msg: UnifiedMessage, qqChatType: QqChatType): Promise<TypedForwardPair | undefined> {
     const fallbackName = qqChatType === 'private'
       ? msg.sender?.name || msg.chat?.name

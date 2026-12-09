@@ -43,7 +43,7 @@ export function buildGroupOnlyCommandNotice(commandName: string): string | null 
   return `❌ /${commandName} 只对 QQ 群生效，当前是好友绑定（${reason}）`
 }
 
-/** 判断当前会话是不是「QQ 好友」绑定（好友绑定下群专用命令要拦） */
+/** 判断当前会话是不是非 QQ 群绑定（好友/频道绑定下群专用命令要拦） */
 export async function isFriendPairChat(
   forwardMap: ForwardMap,
   msg: UnifiedMessage,
@@ -54,7 +54,7 @@ export async function isFriendPairChat(
 
   const threadId = extractThreadId(msg)
   const pair = await findPairByTGWithChatType(forwardMap, msg.chat.id, threadId, true)
-  return pair?.qqChatType === 'private'
+  return pair?.qqChatType === 'private' || pair?.qqChatType === 'channel'
 }
 
 /** 群专用命令门禁需要的宿主能力（回复、取话题、配对查询） */

@@ -2,7 +2,7 @@ const bunEnv = (globalThis as typeof globalThis & { Bun: { env: Record<string, s
 import type { FastifyInstance } from 'fastify'
 import '@fastify/cookie'
 import { z } from 'zod'
-import { AuthService, requirePermission } from '@napgram/auth-kit'
+import { AuthService, optionalAuthMiddleware, requirePermission } from '@napgram/auth-kit'
 import { ApiResponse, db, eq, schema } from './web-deps.js'
 
 /**
@@ -125,12 +125,17 @@ export default async function (fastify: FastifyInstance) {
    * POST /api/auth/logout
    * 登出
    */
-  fastify.post('/api/auth/logout', async (request, reply) => {
+  fastify.post('/api/auth/logout', {
+    preHandler: optionalAuthMiddleware,
+  }, async (request, reply) => {
     const auth = (request as any).auth
-    const token = auth?.token || request.cookies.admin_token
+    const authHeader = request.headers.authorization
+    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : undefined
+    const cookieToken = request.cookies?.admin_token ? String(request.cookies.admin_token) : undefined
+    const token = auth?.token || bearerToken || cookieToken
 
-    if (token && auth?.type === 'session') {
-      await AuthService.logout(token, auth.userId)
+    if (token && (!auth || auth.type === 'session')) {
+      await AuthService.logout(token, auth?.userId)
     }
 
     reply.clearCookie('admin_token')

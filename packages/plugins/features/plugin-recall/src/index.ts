@@ -59,6 +59,10 @@ type RecallQqClient = PluginQqClientLike & {
 type RecallTgBot = PluginTgBotLike & {
   /** mtcute 的自身信息，用来区分 userbot 会话与 bot 会话，并校验原消息是不是我们发的 */
   me?: { id?: number, isBot?: boolean }
+  client?: RecallTgClientLike
+  getMessages?: RecallTgClientLike['getMessages']
+  editMessage?: RecallTgEditFn
+  sendText?: RecallTgClientLike['sendText']
   addDeletedMessageEventHandler: (handler: (update: any) => void | Promise<void>) => void
   removeDeletedMessageEventHandler: (handler: (update: any) => void | Promise<void>) => void
 }
@@ -109,6 +113,7 @@ type RecallNativeInstance = PluginRuntimeInstance & {
   forwardPairs?: {
     findByQQ?: (target: { type: string, id: string | number | bigint }) => { tgThreadId?: bigint | number | null } | undefined
     findByTG?: (tgChatId: string | number | bigint, tgThreadId?: bigint, allowFallback?: boolean) => unknown
+    getAll?: () => any[]
   } | null
   on?: (event: string, listener: (...args: any[]) => void) => unknown
   off?: (event: string, listener: (...args: any[]) => void) => unknown
@@ -299,9 +304,9 @@ async function lookupTgDeleteMapping(
     eq(schema.message.ignoreDelete, false),
   )
 
-  const findMany = (db.query.message as any).findMany
-  if (typeof findMany === 'function') {
-    const rows = await findMany({
+  const messageQuery = db.query.message as any
+  if (typeof messageQuery?.findMany === 'function') {
+    const rows = await messageQuery.findMany({
       where: base,
       ...(orderBy ? { orderBy } : {}),
       limit: 2,
@@ -380,13 +385,20 @@ function sanitizeSourceText(value: unknown): string {
  * 也不能传 `parseMode`：mtcute 的 `editMessage` 只认 `text: InputText`，
  * HTML 标签会被当成普通字符发出去。
  */
-function buildStrikeText(source: string, placeholder: string): RecallTgInputText {
-  const text = `${source} ${placeholder}`
+function buildStrikeText(
+  source: string,
+  placeholder: string,
+  senderPrefix?: string,
+): { text: string, entities: RecallTgEntity[] } {
+  const prefix = senderPrefix ? `${senderPrefix}: ` : ''
+  const text = `${prefix}${source} ${placeholder}`
   return {
     text,
-    entities: [{ _: 'messageEntityStrike', offset: 0, length: source.length }],
+    entities: [{ _: 'messageEntityStrike', offset: prefix.length, length: source.length }],
   }
 }
+
+const CAPTIONABLE_MEDIA_TYPES = new Set(['photo', 'audio', 'voice', 'document'])
 
 const MEDIA_KIND_LABELS: Record<string, string> = {
   photo: '图片',
@@ -406,22 +418,28 @@ const MEDIA_KIND_LABELS: Record<string, string> = {
  * 链接预览（mtcute 的判别式是 `type: 'webpage'`）只是文字消息的附属，可以安全地改文字，
  * 不算媒体。其余（photo / video / audio / voice / sticker / document …）一旦用纯文本编辑，
  * 媒体就没了，所以只能改 caption 或补消息。
+ * 其中只有 photo / audio / voice / document 以及非圆形视频（`!isRound`）支持编辑 caption；
+ * sticker / location / contact / game / dice / poll / 圆形视频不支持编辑 caption，应直接补提示。
  */
-function describeTgMedia(media: any): { isMedia: boolean, label: string } {
+function describeTgMedia(media: any): { isMedia: boolean, label: string, canEditCaption: boolean } {
   if (!media || typeof media !== 'object') {
-    return { isMedia: false, label: '' }
+    return { isMedia: false, label: '', canEditCaption: false }
   }
 
   const type = String((media as any).type || '')
   if (!type || type === 'webpage') {
-    return { isMedia: false, label: '' }
+    return { isMedia: false, label: '', canEditCaption: false }
   }
 
   if (type === 'video' && (media as any).isAnimation === true) {
-    return { isMedia: true, label: '动图' }
+    return { isMedia: true, label: '动图', canEditCaption: !(media as any).isRound }
   }
 
-  return { isMedia: true, label: MEDIA_KIND_LABELS[type] ?? '媒体' }
+  const canEditCaption = type === 'video'
+    ? !(media as any).isRound
+    : CAPTIONABLE_MEDIA_TYPES.has(type)
+
+  return { isMedia: true, label: MEDIA_KIND_LABELS[type] ?? '媒体', canEditCaption }
 }
 
 /** 媒体撤回标记：模板里写 `{type}` 才会带上类型，默认文案保持短句 */
@@ -432,7 +450,10 @@ function buildMediaMarker(template: string, label: string): string {
   return template.replace(/\{type\}/g, label || '媒体')
 }
 
-function tgClientCandidates(chat: RecallTgChat): Array<{ label: string, client: RecallTgClientLike }> {
+function tgClientCandidates(
+  chat?: RecallTgChat,
+  tgBot?: RecallTgBot,
+): Array<{ label: string, client: RecallTgClientLike }> {
   const seen = new Set<object>()
   const candidates: Array<{ label: string, client: RecallTgClientLike }> = []
 
@@ -445,13 +466,17 @@ function tgClientCandidates(chat: RecallTgChat): Array<{ label: string, client: 
   }
 
   // TelegramChat 的 `client` 字段在 TS 里是 private，运行期是同一个 mtcute 客户端
-  push('chat.client', chat.client)
-  push('chat.parent.client', chat.parent?.client)
+  push('chat.client', chat?.client)
+  push('chat.parent.client', chat?.parent?.client)
+  push('tgBot.client', (tgBot as any)?.client)
 
   return candidates
 }
 
-function collectTgEditCandidates(chat: RecallTgChat): Array<{ label: string, owner: object, fn: RecallTgEditFn }> {
+function collectTgEditCandidates(
+  chat?: RecallTgChat,
+  tgBot?: RecallTgBot,
+): Array<{ label: string, owner: object, fn: RecallTgEditFn }> {
   const candidates: Array<{ label: string, owner: object, fn: RecallTgEditFn }> = []
 
   const push = (label: string, owner: any) => {
@@ -462,12 +487,37 @@ function collectTgEditCandidates(chat: RecallTgChat): Array<{ label: string, own
   }
 
   push('chat.editMessage', chat)
-  push('chat.parent.editMessage', chat.parent)
-  for (const { label, client } of tgClientCandidates(chat)) {
+  push('chat.parent.editMessage', chat?.parent)
+  push('tgBot.editMessage', tgBot)
+  for (const { label, client } of tgClientCandidates(chat, tgBot)) {
     push(`${label}.editMessage`, client)
   }
 
   return candidates
+}
+
+function collectTgSnapshotReaders(
+  chat?: RecallTgChat,
+  tgBot?: RecallTgBot,
+): Array<{ label: string, owner: object, getMessages: NonNullable<RecallTgClientLike['getMessages']> }> {
+  const seen = new Set<object>()
+  const readers: Array<{ label: string, owner: object, getMessages: NonNullable<RecallTgClientLike['getMessages']> }> = []
+
+  const push = (label: string, owner: any) => {
+    if (!owner || typeof owner !== 'object' || seen.has(owner) || typeof owner.getMessages !== 'function') {
+      return
+    }
+    seen.add(owner)
+    readers.push({ label, owner, getMessages: owner.getMessages })
+  }
+
+  for (const { label, client } of tgClientCandidates(chat, undefined)) {
+    push(label, client)
+  }
+  push('tgBot', tgBot)
+  push('tgBot.client', (tgBot as any)?.client)
+
+  return readers
 }
 
 type RecallTgEditResult = {
@@ -484,10 +534,11 @@ type RecallTgEditResult = {
  */
 async function editTgMessage(
   ctx: PluginContext,
-  chat: RecallTgChat,
+  chat: RecallTgChat | undefined,
   payload: RecallTgEditPayload,
+  tgBot?: RecallTgBot,
 ): Promise<RecallTgEditResult> {
-  const candidates = collectTgEditCandidates(chat)
+  const candidates = collectTgEditCandidates(chat, tgBot)
   if (!candidates.length) {
     ctx.logger.warn('No TG edit API available on chat object, cannot tombstone in place')
     return { ok: false }
@@ -521,9 +572,14 @@ type RecallTgSnapshot = {
   isMedia: boolean
   /** 媒体类型中文名（图片 / 视频 / 文件 …） */
   mediaLabel: string
+  /** 是否支持原地编辑 caption */
+  canEditCaption: boolean
+  /** 是否带链接预览（Rich Header v3 的 webpage 卡片） */
+  hasWebPage: boolean
   /** 原文字（媒体消息里就是 caption），来自 TG 而不是数据库里的 50 字摘要 */
   text: string
   senderId?: string
+  isOutgoing?: boolean
 }
 
 /**
@@ -538,21 +594,22 @@ type RecallTgSnapshot = {
  */
 async function fetchTgSnapshot(
   ctx: PluginContext,
-  chat: RecallTgChat,
+  chat: RecallTgChat | undefined,
   tgChatId: bigint,
   tgMsgId: bigint,
+  tgBot?: RecallTgBot,
 ): Promise<RecallTgSnapshot | undefined> {
-  const clients = tgClientCandidates(chat).filter(({ client }) => typeof client.getMessages === 'function')
-  if (!clients.length) {
+  const readers = collectTgSnapshotReaders(chat, tgBot)
+  if (!readers.length) {
     return undefined
   }
 
   const chatIdNumber = Number(tgChatId)
   const msgIdNumber = Number(tgMsgId)
 
-  for (const { label, client } of clients) {
+  for (const { label, owner, getMessages } of readers) {
     try {
-      const result = await client.getMessages!(chatIdNumber, msgIdNumber)
+      const result = await getMessages.call(owner, chatIdNumber, msgIdNumber)
       const list = Array.isArray(result) ? result : [result]
       const message = list.find((item: any) => item && Number(item.id) === msgIdNumber)
 
@@ -561,19 +618,24 @@ async function fetchTgSnapshot(
           { via: label, tgChatId: String(tgChatId), tgMsgId: String(tgMsgId) },
           'TG message not found while reading recall snapshot (may already be deleted)',
         )
-        return { exists: false, isMedia: false, mediaLabel: '', text: '' }
+        return { exists: false, isMedia: false, mediaLabel: '', canEditCaption: false, hasWebPage: false, text: '' }
       }
 
       const media = describeTgMedia((message as any).media)
       const text = typeof (message as any).text === 'string' ? (message as any).text : ''
       const senderId = (message as any).sender?.id
+      const hasWebPage = (message as any).media?.type === 'webpage'
+      const isOutgoing = Boolean((message as any).isOutgoing)
 
       return {
         exists: true,
         isMedia: media.isMedia,
         mediaLabel: media.label,
+        canEditCaption: media.canEditCaption,
+        hasWebPage,
         text,
         senderId: senderId === undefined || senderId === null ? undefined : String(senderId),
+        isOutgoing,
       }
     }
     catch (error) {
@@ -589,6 +651,9 @@ async function fetchTgSnapshot(
  * 不匹配时不必浪费一次必然失败的编辑请求，直接走补消息路径。
  */
 function isForeignTgMessage(tgBot: RecallTgBot, snapshot: RecallTgSnapshot | undefined): boolean {
+  if (snapshot?.isOutgoing === true) {
+    return false
+  }
   const meId = tgBot.me?.id
   if (meId === undefined || meId === null || !snapshot?.senderId) {
     return false
@@ -604,11 +669,12 @@ function isForeignTgMessage(tgBot: RecallTgBot, snapshot: RecallTgSnapshot | und
  */
 async function sendTgNotice(
   ctx: PluginContext,
-  chat: RecallTgChat,
+  chat: RecallTgChat | undefined,
   tgChatId: bigint,
   tgMsgId: bigint,
   text: string,
   threadId?: bigint,
+  tgBot?: RecallTgBot,
 ): Promise<boolean> {
   const chatIdNumber = Number(tgChatId)
   const msgIdNumber = Number(tgMsgId)
@@ -616,7 +682,7 @@ async function sendTgNotice(
 
   const attempts: Array<{ label: string, run: () => Promise<unknown> }> = []
 
-  if (typeof chat.sendMessage === 'function') {
+  if (typeof chat?.sendMessage === 'function') {
     attempts.push({
       label: 'chat.sendMessage(replyTo)',
       run: async () => await chat.sendMessage!(text, { replyTo: msgIdNumber }),
@@ -628,21 +694,34 @@ async function sendTgNotice(
         : await chat.sendMessage!(text),
     })
   }
-
-  for (const { label, client } of tgClientCandidates(chat)) {
-    if (typeof client.sendText !== 'function') {
-      continue
+  else {
+    const seen = new Set<object>()
+    const targets: Array<{ label: string, owner: object, sendText: NonNullable<RecallTgClientLike['sendText']> }> = []
+    const pushTarget = (label: string, owner: any) => {
+      if (!owner || typeof owner !== 'object' || seen.has(owner) || typeof owner.sendText !== 'function') {
+        return
+      }
+      seen.add(owner)
+      targets.push({ label, owner, sendText: owner.sendText })
     }
-    attempts.push({
-      label: `${label}.sendText(replyTo)`,
-      run: async () => await client.sendText!(chatIdNumber, text, { replyTo: msgIdNumber }),
-    })
-    attempts.push({
-      label: `${label}.sendText`,
-      run: async () => fallbackThreadId !== undefined
-        ? await client.sendText!(chatIdNumber, text, { replyTo: fallbackThreadId })
-        : await client.sendText!(chatIdNumber, text),
-    })
+
+    pushTarget('tgBot', tgBot)
+    for (const { label, client } of tgClientCandidates(chat, tgBot)) {
+      pushTarget(label, client)
+    }
+
+    for (const target of targets) {
+      attempts.push({
+        label: `${target.label}.sendText(replyTo)`,
+        run: async () => await target.sendText.call(target.owner, chatIdNumber, text, { replyTo: msgIdNumber }),
+      })
+      attempts.push({
+        label: `${target.label}.sendText`,
+        run: async () => fallbackThreadId !== undefined
+          ? await target.sendText.call(target.owner, chatIdNumber, text, { replyTo: fallbackThreadId })
+          : await target.sendText.call(target.owner, chatIdNumber, text),
+      })
+    }
   }
 
   if (!attempts.length) {
@@ -705,14 +784,16 @@ type RecallMessageRecord = {
   tgMsgId: bigint
   tgMessageText?: string | null
   brief?: string | null
+  nick?: string | null
+  richHeaderUsed?: boolean | null
 }
 
 /**
  * QQ 撤回 → TG 留痕主流程。
  *
  * 优先级（任何一步都保证用户「看得见」）：
- * 1. 媒体消息 → 改 caption（保留媒体 + 追加标记），失败则回复补提示；
- * 2. 文字消息 → 整段划线编辑，失败则回复补提示；
+ * 1. 媒体消息 → 改 caption（保留媒体 + 追加标记），不支持改 caption 或超长或失败则回复补提示；
+ * 2. 文字消息 → 整段划线编辑（带 Rich Header 卡片时补上未划线的发送者昵称前缀），超长或失败则回复补提示；
  * 3. 拿不到原文（读取失败、只有 50 字截断的 brief）→ 只补提示，**不动原消息**。
  *
  * 只有显式 `recallTombstone: false` 才走整条删除。
@@ -723,6 +804,7 @@ async function handleQqRecallToTg(
   record: RecallMessageRecord,
   tombstone: RecallTombstoneOptions,
   threadId?: bigint,
+  options?: { isCompanionHeaderCandidate?: boolean },
 ): Promise<RecallOutcome> {
   const logContext = {
     tgChatId: String(record.tgChatId),
@@ -738,17 +820,40 @@ async function handleQqRecallToTg(
       : { action: 'untouched', reason: 'disabled' }
   }
 
-  const chat = await tgBot.getChat?.(Number(record.tgChatId)) as RecallTgChat | undefined
-  if (!chat) {
-    // 拿不到 chat 就什么也做不了；此时删除等于把内容抹掉，所以保持原样。
+  let chat: RecallTgChat | undefined
+  if (typeof tgBot.getChat === 'function') {
+    try {
+      chat = await tgBot.getChat(Number(record.tgChatId)) as RecallTgChat | undefined
+    }
+    catch (error) {
+      ctx.logger.debug({ ...logContext, error }, 'tgBot.getChat failed, attempting direct transport fallback')
+      chat = undefined
+    }
+  }
+
+  const hasDirectTransport = Boolean(
+    collectTgSnapshotReaders(chat, tgBot).length
+    || collectTgEditCandidates(chat, tgBot).length
+    || typeof (tgBot as any)?.sendText === 'function'
+    || tgClientCandidates(chat, tgBot).some(({ client }) => typeof client.sendText === 'function'),
+  )
+
+  if (!chat && !hasDirectTransport) {
+    // 拿不到 chat 且没有直连传输通道就什么也做不了；此时删除等于把内容抹掉，所以保持原样。
     ctx.logger.warn({ ...logContext }, 'TG chat unavailable, leaving the recalled message untouched')
     return { action: 'untouched', reason: 'chat-unavailable' }
   }
 
-  const snapshot = await fetchTgSnapshot(ctx, chat, record.tgChatId, record.tgMsgId)
+  const snapshot = await fetchTgSnapshot(ctx, chat, record.tgChatId, record.tgMsgId, tgBot)
   if (snapshot?.exists === false) {
     ctx.logger.info({ ...logContext, action: 'untouched', reason: 'already-deleted' }, 'TG message already deleted, skipping recall notice')
     return { action: 'untouched', reason: 'already-deleted' }
+  }
+
+  // 多气泡场景（Rich Header 卡片 + 媒体/正文气泡）：保留卡片气泡本身，避免删掉头像/昵称卡片或重复发提示
+  if (options?.isCompanionHeaderCandidate && snapshot?.hasWebPage === true && !snapshot.isMedia) {
+    ctx.logger.info({ ...logContext, action: 'untouched' }, 'Keeping companion Rich Header card bubble intact')
+    return { action: 'untouched' }
   }
 
   const foreign = isForeignTgMessage(tgBot, snapshot)
@@ -757,18 +862,26 @@ async function handleQqRecallToTg(
     const marker = buildMediaMarker(tombstone.mediaMarker, snapshot.mediaLabel)
     const caption = sanitizeSourceText(snapshot.text)
     const nextCaption = caption ? `${caption}\n\n${marker}` : marker
+    const canEditMediaCaption = snapshot.canEditCaption && nextCaption.length <= 1024
 
     ctx.logger.info(
-      { ...logContext, media: snapshot.mediaLabel, hasCaption: Boolean(caption), foreignSender: foreign },
+      {
+        ...logContext,
+        media: snapshot.mediaLabel,
+        hasCaption: Boolean(caption),
+        canEditCaption: snapshot.canEditCaption,
+        captionTooLong: nextCaption.length > 1024,
+        foreignSender: foreign,
+      },
       'Recalled TG message is a media message, editing caption only',
     )
 
-    if (!foreign) {
+    if (!foreign && canEditMediaCaption) {
       const result = await editTgMessage(ctx, chat, {
         chatId: Number(record.tgChatId),
         message: Number(record.tgMsgId),
         text: nextCaption,
-      })
+      }, tgBot)
       if (result.ok) {
         ctx.logger.info({ ...logContext, action: 'media-caption', via: result.via }, 'Media recall marked on caption')
         return { action: 'media-marked', via: result.via }
@@ -779,7 +892,7 @@ async function handleQqRecallToTg(
       )
     }
 
-    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, marker, threadId)
+    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, marker, threadId, tgBot)
     if (posted) {
       ctx.logger.info({ ...logContext, action: 'media-notice' }, 'Media recall reported through a notice message')
       return { action: 'notice', reason: foreign ? 'foreign-sender' : 'edit-failed' }
@@ -792,11 +905,28 @@ async function handleQqRecallToTg(
   const source = sanitizeSourceText(snapshot?.text) || sanitizeSourceText(record.tgMessageText)
 
   if (source && !foreign) {
+    const senderNick = snapshot?.hasWebPage === true ? sanitizeSourceText(record.nick) : ''
+    const senderPrefix = senderNick && !source.startsWith(senderNick) ? senderNick : undefined
+    const strikePayload = buildStrikeText(source, tombstone.placeholder, senderPrefix)
+
+    if (strikePayload.text.length > 4096) {
+      ctx.logger.warn(
+        { ...logContext, textLength: strikePayload.text.length },
+        'Tombstone text exceeds Telegram 4096-char limit, falling back to a notice message',
+      )
+      const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId, tgBot)
+      if (posted) {
+        ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
+        return { action: 'notice', reason: 'edit-failed' }
+      }
+      return { action: 'untouched', reason: 'notice-failed' }
+    }
+
     const result = await editTgMessage(ctx, chat, {
       chatId: Number(record.tgChatId),
       message: Number(record.tgMsgId),
-      text: buildStrikeText(source, tombstone.placeholder),
-    })
+      text: strikePayload,
+    }, tgBot)
     if (result.ok) {
       ctx.logger.info({ ...logContext, action: 'tombstone', via: result.via }, 'Text recall tombstoned with strikethrough')
       return { action: 'tombstoned', via: result.via }
@@ -806,7 +936,7 @@ async function handleQqRecallToTg(
       'Tombstone edit failed, falling back to a notice message',
     )
 
-    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId)
+    const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId, tgBot)
     if (posted) {
       ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
       return { action: 'notice', via: result.via, reason: 'edit-failed', error: result.error }
@@ -824,7 +954,7 @@ async function handleQqRecallToTg(
     ctx.logger.warn({ ...logContext }, 'Recalled TG message was not sent by us, skipping edit')
   }
 
-  const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId)
+  const posted = await sendTgNotice(ctx, chat, record.tgChatId, record.tgMsgId, tombstone.fallbackNotice, threadId, tgBot)
   if (posted) {
     ctx.logger.info({ ...logContext, action: 'notice' }, 'Recall reported through a notice message')
     return { action: 'notice', reason: source ? 'foreign-sender' : 'no-content' }
@@ -899,6 +1029,16 @@ function createInstanceRecallBinding(
         return
       }
 
+      const qqRoomId = toBigIntValue(event.chatId)
+      const seqNum = Number(event.messageId)
+      if (qqRoomId === undefined || !Number.isFinite(seqNum)) {
+        ctx.logger.debug(
+          { instanceId: instance.id, qqMessageId: String(event.messageId), qqChatId: String(event.chatId) },
+          'Invalid QQ recall chatId or messageId, ignoring',
+        )
+        return
+      }
+
       if (!rememberQqRecall(dedupeKey)) {
         ctx.logger.info({ instanceId: instance.id, qqMessageId: String(event.messageId) }, 'Duplicate QQ recall event, skipping')
         return
@@ -906,16 +1046,16 @@ function createInstanceRecallBinding(
 
       const whereClause = and(
         eq(schema.message.instanceId, instance.id),
-        eq(schema.message.qqRoomId, BigInt(event.chatId)),
+        eq(schema.message.qqRoomId, qqRoomId),
         eq(schema.message.qqChatType, qqChatType),
-        eq(schema.message.seq, Number(event.messageId)),
+        eq(schema.message.seq, seqNum),
         eq(schema.message.ignoreDelete, false),
       )
       const orderBy = buildOrderByIdDesc()
-      const findMany = (db.query.message as any)?.findMany
+      const messageQuery = db.query.message as any
       let dbEntries: any[] = []
-      if (typeof findMany === 'function') {
-        const rows = await findMany({
+      if (typeof messageQuery?.findMany === 'function') {
+        const rows = await messageQuery.findMany({
           where: whereClause,
           ...(orderBy ? { orderBy } : {}),
         })
@@ -961,7 +1101,14 @@ function createInstanceRecallBinding(
           continue
         }
 
-        const outcome = await handleQqRecallToTg(ctx, tgBot, dbEntry as unknown as RecallMessageRecord, tombstone, threadId)
+        const outcome = await handleQqRecallToTg(
+          ctx,
+          tgBot,
+          dbEntry as unknown as RecallMessageRecord,
+          tombstone,
+          threadId,
+          { isCompanionHeaderCandidate: dbEntries.length > 1 },
+        )
 
         ctx.logger.info(
           {
@@ -1087,8 +1234,14 @@ function createInstanceRecallBinding(
       }
 
       const { chatId, messageIds } = normalized
-      if (chatId !== undefined && typeof instance.forwardPairs?.findByTG === 'function') {
-        if (!instance.forwardPairs.findByTG(chatId, undefined, true)) {
+      if (chatId !== undefined && instance.forwardPairs) {
+        const pairsApi = instance.forwardPairs as any
+        const hasChatBinding = typeof pairsApi?.getAll === 'function'
+          ? pairsApi.getAll().some((p: any) => String(p?.tgChatId) === String(chatId))
+          : typeof pairsApi?.findByTG === 'function'
+            ? Boolean(pairsApi.findByTG(chatId, undefined, true))
+            : true
+        if (!hasChatBinding) {
           return
         }
       }
@@ -1148,6 +1301,7 @@ function createInstanceRecallBinding(
           await recallQqMessage(instance.id, row, tgMsgId)
         }
         catch (error) {
+          handledTgDeletes.delete(key)
           ctx.logger.debug(
             { instanceId: instance.id, tgMsgId: String(tgMsgId), error },
             'Failed to process deleted TG message, ignored',

@@ -30,6 +30,14 @@ export default class TelegramChat {
     return await this.client.sendText(this.id as any, text, params)
   }
 
+  public async editMessage(messageId: number, text: any) {
+    return await this.client.editMessage({
+      chatId: this.id as any,
+      message: messageId,
+      text,
+    })
+  }
+
   /**
    * 设置聊天头像
    */

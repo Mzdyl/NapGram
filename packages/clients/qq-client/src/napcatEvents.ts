@@ -1,6 +1,6 @@
 import type { MessageEvent, NapLink } from '@naplink/naplink'
 import type { MsgEmojiLikeEvent } from './events.js'
-import type { PokeEventMeta } from './interface.js'
+import type { ConnectionLostEvent, ConnectionRestoredEvent, PokeEventMeta } from './interface.js'
 import type { LoggerLike } from './deps.js'
 import type { RecallEvent } from './message.js'
 import { getQQClientDependencies } from './deps.js'
@@ -67,14 +67,22 @@ export function setupNapCatEvents(deps: NapCatEventBridgeDeps): void {
   client.on('connection:lost', (data: any) => {
     const timestamp = typeof data?.timestamp === 'number' ? data.timestamp : Date.now()
     const attempts = typeof data?.attempts === 'number' ? data.attempts : undefined
-    const reason = attempts ? `Reconnect attempts exceeded (${attempts})` : 'Connection lost'
-    emit('connection:lost', { timestamp, reason })
+    const explicitReason = typeof data?.reason === 'string' ? data.reason.trim() : ''
+    const reason = explicitReason || (attempts ? `Reconnect attempts exceeded (${attempts})` : 'Connection lost')
+    emit('connection:lost', {
+      timestamp,
+      reason,
+      attempts,
+      delayMs: typeof data?.delayMs === 'number' ? data.delayMs : undefined,
+      code: typeof data?.code === 'number' ? data.code : undefined,
+    } satisfies ConnectionLostEvent)
   })
 
   client.on('connection:restored', async (data: any) => {
     const timestamp = typeof data?.timestamp === 'number' ? data.timestamp : Date.now()
+    const attempts = typeof data?.attempts === 'number' ? data.attempts : undefined
     await refreshSelfInfo()
-    emit('connection:restored', { timestamp })
+    emit('connection:restored', { timestamp, attempts } satisfies ConnectionRestoredEvent)
   })
 
   client.on('message', async (data: MessageEvent) => {

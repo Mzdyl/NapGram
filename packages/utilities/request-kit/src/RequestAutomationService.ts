@@ -58,6 +58,7 @@ export class RequestAutomationService {
         logger.error('Scheduled cleanup failed:', err)
       })
     }, this.CLEANUP_INTERVAL)
+    ;(this.cleanupInterval as { unref?: () => void })?.unref?.()
 
     logger.info(`Cleanup scheduler started (interval: ${this.CLEANUP_INTERVAL / 1000 / 60 / 60}h, expiry: ${this.EXPIRY_DAYS}d)`)
   }

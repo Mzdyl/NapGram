@@ -30,6 +30,7 @@ export default class Instance {
   private _userBotError?: string
 
   public readonly log: AppLogger
+  private readonly listeners = new Map<string, Set<(...args: any[]) => void>>()
   private readonly personalUserBotService: PersonalUserBotService
   private readonly connectionSupervisor: ConnectionSupervisor
 
@@ -57,6 +58,41 @@ export default class Instance {
     this.log = getLogger(`Instance - ${this.id}`)
     this.personalUserBotService = new PersonalUserBotService(this)
     this.connectionSupervisor = new ConnectionSupervisor(this, this.personalUserBotService, supervisorOptions)
+  }
+
+  public on(event: string, listener: (...args: any[]) => void) {
+    let set = this.listeners.get(event)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(event, set)
+    }
+    set.add(listener)
+    return this
+  }
+
+  public off(event: string, listener: (...args: any[]) => void) {
+    const set = this.listeners.get(event)
+    if (!set)
+      return this
+    set.delete(listener)
+    if (set.size === 0)
+      this.listeners.delete(event)
+    return this
+  }
+
+  public emit(event: string, ...args: any[]) {
+    const set = this.listeners.get(event)
+    if (!set || set.size === 0)
+      return false
+    for (const listener of Array.from(set)) {
+      try {
+        listener(...args)
+      }
+      catch (err) {
+        this.log.warn({ err, event }, 'Instance event listener failed')
+      }
+    }
+    return true
   }
 
   private dbRetry<T>(action: () => Promise<T>, context: string) {
@@ -268,6 +304,8 @@ export default class Instance {
   }
 
   set isSetup(isSetup: boolean) {
+    if (this._isSetup === isSetup)
+      return
     this._isSetup = isSetup
     this.updateDb({ isSetup })
   }

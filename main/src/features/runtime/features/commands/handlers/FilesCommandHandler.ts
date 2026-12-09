@@ -8,6 +8,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { createTempFile } from '../../../../../infrastructure/temp.js'
 import { findReadableNapCatPath, unwrapNapCatPayload } from '../../../../../shared/media/napcat.js'
+import { napCatMediaMountRoot } from '../../../../../shared/utils/napcatMedia.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { parseNonceInstanceId, toInlineKeyboardMarkup } from '../services/AddGroupPicker.js'
@@ -21,6 +22,7 @@ const PAGE_SIZE = 8
 const MAX_SESSIONS = 100
 const SESSION_TTL_MS = 30 * 60 * 1000
 const MAX_FILE_SIZE_BYTES = 1500 * 1024 * 1024 // 1.5 GB
+const LARGE_FILE_GET_FILE_SKIP_BYTES = 32 * 1024 * 1024 // 32 MB
 const API_LIST_TIMEOUT_MS = 15_000
 const API_GET_FILE_TIMEOUT_MS = 120_000
 const HTTP_DOWNLOAD_TIMEOUT_MS = 300_000
@@ -67,6 +69,7 @@ interface FileBrowserSession {
   files: GroupFileItem[]
   fsInfo?: GroupFileSystemInfo
   page: number
+  navigating?: boolean
   createdAt: number
   expiresAt: number
 }
@@ -75,6 +78,7 @@ export interface FilesHandlerDeps {
   fetchImpl?: typeof fetch
   createTempFile?: typeof createTempFile
   findReadableNapCatPath?: (filePath: string) => Promise<string | undefined>
+  hasLocalNapCatMount?: () => Promise<boolean>
   now?: () => number
 }
 
@@ -199,11 +203,26 @@ function toAsyncIterable(streamRes: any): AsyncIterable<any> | undefined {
   return undefined
 }
 
+async function defaultHasLocalNapCatMount(): Promise<boolean> {
+  const candidates = [napCatMediaMountRoot(), '/app/.config/QQ']
+  for (const dir of candidates) {
+    try {
+      await fs.promises.access(dir)
+      return true
+    }
+    catch {
+      // not mounted
+    }
+  }
+  return false
+}
+
 export class FilesCommandHandler {
   private readonly sessions = new Map<string, FileBrowserSession>()
   private readonly fetchImpl: typeof fetch
   private readonly createTempFileFn: typeof createTempFile
   private readonly findReadableNapCatPathFn: (filePath: string) => Promise<string | undefined>
+  private readonly hasLocalNapCatMountFn: () => Promise<boolean>
   private readonly now: () => number
   private activeDownloads = 0
 
@@ -214,6 +233,7 @@ export class FilesCommandHandler {
     this.fetchImpl = deps.fetchImpl ?? globalThis.fetch
     this.createTempFileFn = deps.createTempFile ?? createTempFile
     this.findReadableNapCatPathFn = deps.findReadableNapCatPath ?? (filePath => findReadableNapCatPath(filePath))
+    this.hasLocalNapCatMountFn = deps.hasLocalNapCatMount ?? defaultHasLocalNapCatMount
     this.now = deps.now ?? (() => Date.now())
   }
 
@@ -290,70 +310,85 @@ export class FilesCommandHandler {
       return true
     }
 
-    if (parsed.action === 'd') {
-      const folder = session.folders[parsed.index]
-      if (!folder) {
-        await this.safeAnswer(ctx, { text: '❌ 文件夹不存在，请刷新列表', alert: true })
+    if (parsed.action === 'd' || parsed.action === 'u' || parsed.action === 'r') {
+      if (session.navigating) {
+        await this.safeAnswer(ctx, { text: '⏳ 正在加载目录，请稍候…' })
         return true
       }
+      session.navigating = true
       try {
-        const listing = await this.fetchDirectory(session.groupId, folder.folder_id)
-        session.stack.push({
-          folderId: session.currentFolderId,
-          folderName: session.currentFolderName,
-        })
-        session.currentFolderId = folder.folder_id
-        session.currentFolderName = folder.folder_name
-        session.folders = listing.folders
-        session.files = listing.files
-        session.page = 0
-        const rendered = this.renderSession(session)
-        await this.editBrowserMessage(ctx.chatId, ctx.messageId, rendered.text, rendered.buttons)
-        await this.safeAnswer(ctx)
-      }
-      catch (error) {
-        logger.warn(error, `[files] Failed to open folder ${folder.folder_id}`)
-        await this.safeAnswer(ctx, { text: '❌ 打开文件夹失败，请重试', alert: true })
-      }
-      return true
-    }
+        if (parsed.action === 'd') {
+          const folder = session.folders[parsed.index]
+          if (!folder) {
+            await this.safeAnswer(ctx, { text: '❌ 文件夹不存在，请刷新列表', alert: true })
+            return true
+          }
+          try {
+            const listing = await this.fetchDirectory(session.groupId, folder.folder_id)
+            session.stack.push({
+              folderId: session.currentFolderId,
+              folderName: session.currentFolderName,
+            })
+            session.currentFolderId = folder.folder_id
+            session.currentFolderName = folder.folder_name
+            session.folders = listing.folders
+            session.files = listing.files
+            session.page = 0
+            const rendered = this.renderSession(session)
+            await this.editBrowserMessage(ctx.chatId, ctx.messageId, rendered.text, rendered.buttons)
+            await this.safeAnswer(ctx)
+          }
+          catch (error) {
+            logger.warn(error, `[files] Failed to open folder ${folder.folder_id}`)
+            await this.safeAnswer(ctx, { text: '❌ 打开文件夹失败，请重试', alert: true })
+          }
+          return true
+        }
 
-    if (parsed.action === 'u') {
-      const parent = session.stack.pop()
-      const targetFolderId = parent?.folderId
-      const targetFolderName = parent?.folderName ?? '根目录'
-      try {
-        const listing = await this.fetchDirectory(session.groupId, targetFolderId)
-        session.currentFolderId = targetFolderId
-        session.currentFolderName = targetFolderName
-        session.folders = listing.folders
-        session.files = listing.files
-        session.page = 0
-        const rendered = this.renderSession(session)
-        await this.editBrowserMessage(ctx.chatId, ctx.messageId, rendered.text, rendered.buttons)
-        await this.safeAnswer(ctx)
-      }
-      catch (error) {
-        logger.warn(error, `[files] Failed to navigate up to folder ${targetFolderId ?? 'root'}`)
-        await this.safeAnswer(ctx, { text: '❌ 返回上级失败，请重试', alert: true })
-      }
-      return true
-    }
+        if (parsed.action === 'u') {
+          const parent = session.stack[session.stack.length - 1]
+          const targetFolderId = parent?.folderId
+          const targetFolderName = parent?.folderName ?? '根目录'
+          try {
+            const listing = await this.fetchDirectory(session.groupId, targetFolderId)
+            if (session.stack.length > 0) {
+              session.stack.pop()
+            }
+            session.currentFolderId = targetFolderId
+            session.currentFolderName = targetFolderName
+            session.folders = listing.folders
+            session.files = listing.files
+            session.page = 0
+            const rendered = this.renderSession(session)
+            await this.editBrowserMessage(ctx.chatId, ctx.messageId, rendered.text, rendered.buttons)
+            await this.safeAnswer(ctx)
+          }
+          catch (error) {
+            logger.warn(error, `[files] Failed to navigate up to folder ${targetFolderId ?? 'root'}`)
+            await this.safeAnswer(ctx, { text: '❌ 返回上级失败，请重试', alert: true })
+          }
+          return true
+        }
 
-    if (parsed.action === 'r') {
-      try {
-        const listing = await this.fetchDirectory(session.groupId, session.currentFolderId)
-        session.folders = listing.folders
-        session.files = listing.files
-        const rendered = this.renderSession(session)
-        await this.editBrowserMessage(ctx.chatId, ctx.messageId, rendered.text, rendered.buttons)
-        await this.safeAnswer(ctx, { text: '🔄 已刷新' })
+        if (parsed.action === 'r') {
+          try {
+            const listing = await this.fetchDirectory(session.groupId, session.currentFolderId)
+            session.folders = listing.folders
+            session.files = listing.files
+            const rendered = this.renderSession(session)
+            await this.editBrowserMessage(ctx.chatId, ctx.messageId, rendered.text, rendered.buttons)
+            await this.safeAnswer(ctx, { text: '🔄 已刷新' })
+          }
+          catch (error) {
+            logger.warn(error, `[files] Failed to refresh folder ${session.currentFolderId ?? 'root'}`)
+            await this.safeAnswer(ctx, { text: '❌ 刷新失败，请重试', alert: true })
+          }
+          return true
+        }
       }
-      catch (error) {
-        logger.warn(error, `[files] Failed to refresh folder ${session.currentFolderId ?? 'root'}`)
-        await this.safeAnswer(ctx, { text: '❌ 刷新失败，请重试', alert: true })
+      finally {
+        session.navigating = false
       }
-      return true
     }
 
     if (parsed.action === 'f') {
@@ -392,12 +427,12 @@ export class FilesCommandHandler {
     await this.safeAnswer(ctx, { text: '⏳ 正在拉取文件，请稍候…' })
     this.activeDownloads++
 
-    const tempFile = await this.createTempFileFn({
-      prefix: 'qfile-',
-      postfix: safeExtFromFilename(file.file_name),
-    })
-
+    let tempFile: Awaited<ReturnType<typeof createTempFile>> | undefined
     try {
+      tempFile = await this.createTempFileFn({
+        prefix: 'qfile-',
+        postfix: safeExtFromFilename(file.file_name),
+      })
       let localPath: string | undefined
 
       // Path 1: get_group_file_url -> streaming HTTP download straight to disk
@@ -416,28 +451,33 @@ export class FilesCommandHandler {
 
       // Path 2 (fallback): get_file local zero-copy path OR download_file_stream chunk-by-chunk
       if (!localPath) {
-        const fileRes = await this.fetchGetFile(file.file_id)
-        const remoteFilePath = typeof fileRes?.file === 'string' ? fileRes.file : undefined
-        if (remoteFilePath && remoteFilePath.startsWith('/')) {
-          const readable = await this.findReadableNapCatPathFn(remoteFilePath)
-          if (readable) {
-            localPath = readable
-          }
-        }
+        const shouldSkipGetFile = file.file_size > LARGE_FILE_GET_FILE_SKIP_BYTES
+          && !(await this.hasLocalNapCatMountFn())
 
-        if (!localPath) {
-          const fallbackUrl = typeof fileRes?.url === 'string' && /^https?:\/\//i.test(fileRes.url)
-            ? fileRes.url
-            : undefined
-          if (fallbackUrl && fallbackUrl !== directUrl) {
-            try {
-              const bytesWritten = await this.streamHttpToFile(fallbackUrl, tempFile.path)
-              if (bytesWritten > 0) {
-                localPath = tempFile.path
-              }
+        if (!shouldSkipGetFile) {
+          const fileRes = await this.fetchGetFile(file.file_id)
+          const remoteFilePath = typeof fileRes?.file === 'string' ? fileRes.file : undefined
+          if (remoteFilePath && remoteFilePath.startsWith('/')) {
+            const readable = await this.findReadableNapCatPathFn(remoteFilePath)
+            if (readable) {
+              localPath = readable
             }
-            catch (error) {
-              logger.debug(error, `[files] get_file URL fallback failed for ${file.file_name}`)
+          }
+
+          if (!localPath) {
+            const fallbackUrl = typeof fileRes?.url === 'string' && /^https?:\/\//i.test(fileRes.url)
+              ? fileRes.url
+              : undefined
+            if (fallbackUrl && fallbackUrl !== directUrl) {
+              try {
+                const bytesWritten = await this.streamHttpToFile(fallbackUrl, tempFile.path)
+                if (bytesWritten > 0) {
+                  localPath = tempFile.path
+                }
+              }
+              catch (error) {
+                logger.debug(error, `[files] get_file URL fallback failed for ${file.file_name}`)
+              }
             }
           }
         }
@@ -480,8 +520,12 @@ export class FilesCommandHandler {
       )
     }
     finally {
-      this.activeDownloads = Math.max(0, this.activeDownloads - 1)
-      await tempFile.cleanup()
+      try {
+        await tempFile?.cleanup()
+      }
+      finally {
+        this.activeDownloads = Math.max(0, this.activeDownloads - 1)
+      }
     }
   }
 
@@ -535,6 +579,10 @@ export class FilesCommandHandler {
             ? naplink.api.downloadFileStream(fileId, { chunkSize: 65536 })
             : undefined
 
+    if (streamRes && typeof (streamRes as any).result?.catch === 'function') {
+      (streamRes as any).result.catch(() => {})
+    }
+
     const packets = toAsyncIterable(streamRes)
     if (!packets)
       return 0
@@ -543,6 +591,10 @@ export class FilesCommandHandler {
     let totalBytes = 0
     try {
       for await (const packet of packets) {
+        if (packet?.type === 'error' || packet?.data_type === 'error') {
+          const errMsg = packet?.message || packet?.error || packet?.data || 'NapCat file stream error'
+          throw new Error(typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg))
+        }
         if (packet?.data_type === 'file_chunk' && typeof packet.data === 'string' && packet.data.length > 0) {
           const chunk = Buffer.from(packet.data, 'base64')
           if (chunk.byteLength === 0)
@@ -557,6 +609,12 @@ export class FilesCommandHandler {
       return totalBytes
     }
     finally {
+      try {
+        (packets as any)?.close?.()
+      }
+      catch {
+        // ignore close errors
+      }
       await fh.close()
     }
   }

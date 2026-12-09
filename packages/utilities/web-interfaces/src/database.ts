@@ -257,8 +257,25 @@ column_name,
       const { sql: rawSql, readOnly } = querySchema.parse(request.body)
       const auth = (request as any).auth
 
+      const trimmedSql = rawSql.trim()
+      const normalizedSql = trimmedSql.replace(/;\s*$/, '').trim()
+      if (!normalizedSql) {
+        return reply.code(400).send({
+          success: false,
+          error: 'SQL 不能为空',
+        })
+      }
+
+      // 拒绝包含多条语句的分号
+      if (normalizedSql.includes(';')) {
+        return reply.code(403).send({
+          success: false,
+          error: '不允许执行包含多条语句的 SQL',
+        })
+      }
+
       // 只读模式检查
-      if (readOnly && !/^\s*SELECT/i.test(rawSql.trim())) {
+      if (readOnly && !/^\s*SELECT\b/i.test(normalizedSql)) {
         return reply.code(403).send({
           success: false,
           error: '只读模式下仅允许 SELECT 查询',
@@ -269,8 +286,8 @@ column_name,
       const dangerousKeywords = ['DROP', 'TRUNCATE', 'ALTER', 'CREATE']
 
       for (const keyword of dangerousKeywords) {
-        const regex = new RegExp(`\\b${keyword} \\b`, 'i')
-        if (regex.test(rawSql)) {
+        const regex = new RegExp(`\\b${keyword}\\b`, 'i')
+        if (regex.test(normalizedSql)) {
           return reply.code(403).send({
             success: false,
             error: `不允许执行包含 ${keyword} 的操作`,
@@ -278,9 +295,29 @@ column_name,
         }
       }
 
-      // 执行查询
-      const resultRaw = await db.execute(sql.raw(rawSql))
-      const result = resultRaw as any[]
+      // 执行查询（只读模式在 READ ONLY 事务内执行，由数据库强制拦截写操作）
+      let resultRaw: any
+      if (readOnly) {
+        if (typeof (db as any).transaction === 'function') {
+          resultRaw = await (db as any).transaction(async (tx: any) => {
+            await tx.execute(sql.raw('SET LOCAL TRANSACTION READ ONLY'))
+            return await tx.execute(sql.raw(normalizedSql))
+          })
+        }
+        else {
+          await db.execute(sql.raw('BEGIN TRANSACTION READ ONLY'))
+          try {
+            resultRaw = await db.execute(sql.raw(normalizedSql))
+          }
+          finally {
+            await db.execute(sql.raw('ROLLBACK')).catch(() => {})
+          }
+        }
+      }
+      else {
+        resultRaw = await db.execute(sql.raw(normalizedSql))
+      }
+      const result = Array.isArray(resultRaw) ? resultRaw : ((resultRaw as any)?.rows ?? [])
       const rowCount = Array.isArray(result) ? result.length : 0
 
       // 记录审计日志

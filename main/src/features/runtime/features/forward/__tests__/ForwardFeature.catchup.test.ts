@@ -384,8 +384,12 @@ function historyMessage(id: number, timeMs: number, options: { userId?: string, 
   }
 }
 
-function buildFeature(pairs: any[], qqOverrides: Record<string, unknown> = {}) {
-  const instance = createInstance(pairs)
+function buildFeature(
+  pairs: any[],
+  qqOverrides: Record<string, unknown> = {},
+  instanceOverrides: Record<string, unknown> = {},
+) {
+  const instance = { ...createInstance(pairs), ...instanceOverrides }
   const tgBot = createTgBot()
   const qqClient = createQqClient(qqOverrides)
   instance.tgBot = tgBot
@@ -690,5 +694,33 @@ describe('startup catch-up', () => {
     finally {
       fromNapCatSpy.mockRestore()
     }
+  })
+
+  it('skips catch-up when instance has DISABLE_FORWARD or pair has DISABLE_FORWARD / forwardMode[0] === 0', async () => {
+    const flags = (await import('../../../../../domain/constants/flags.js')).default
+    const watermarkAt = NOW - 5 * 60 * 1000
+    state.cursors = [{ lastMsgTime: watermarkAt, lastMsgId: '600' }]
+
+    // 1. Instance-level DISABLE_FORWARD skips everything
+    const getGroupHistoryDisabledInst = mock().mockResolvedValue({ messages: [historyMessage(601, NOW - 1000)] })
+    const { feature: instDisabledFeature } = buildFeature(
+      [createPair()],
+      { getGroupMsgHistory: getGroupHistoryDisabledInst },
+      { flags: flags.DISABLE_FORWARD },
+    )
+    expect(await instDisabledFeature.catchUpMissedMessages('startup')).toBe(0)
+    expect(getGroupHistoryDisabledInst).not.toHaveBeenCalled()
+
+    // 2. Pair-level DISABLE_FORWARD and forwardMode '01' are both filtered out
+    const getGroupHistoryFilteredPairs = mock().mockResolvedValue({ messages: [historyMessage(602, NOW - 1000)] })
+    const { feature: pairFilteredFeature } = buildFeature(
+      [
+        createPair({ id: 10, flags: flags.DISABLE_FORWARD }),
+        createPair({ id: 11, forwardMode: '01' }),
+      ],
+      { getGroupMsgHistory: getGroupHistoryFilteredPairs },
+    )
+    expect(await pairFilteredFeature.catchUpMissedMessages('startup')).toBe(0)
+    expect(getGroupHistoryFilteredPairs).not.toHaveBeenCalled()
   })
 })

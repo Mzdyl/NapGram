@@ -53,29 +53,9 @@ export function enableQQMediaDownloadDiagnostics(qqClient: IQQClient, log: AppLo
   }
 
   if (rawGetFile) {
-    qq.getFile = async (fileId: string) => {
+    qq.getFile = async (fileId: string, options?: { timeoutMs?: number, retries?: number }) => {
       const normalizedId = typeof fileId === 'string' ? fileId.replace(/^\//, '') : fileId
-
-      if (rawDownloadFileStreamToFile) {
-        try {
-          const streamed = await rawDownloadFileStreamToFile(normalizedId, { chunkSize: 64 * 1024 })
-          const localPath = streamed?.path
-          if (typeof localPath === 'string' && localPath.startsWith('/')) {
-            log.debug(`stream-first getFile success (fileId=${normalizedId}, path=${localPath})`)
-            return {
-              ...(streamed?.info ? { info: streamed.info } : {}),
-              file: localPath,
-              path: localPath,
-            }
-          }
-          log.warn(`stream-first getFile no local path (fileId=${normalizedId})`)
-        }
-        catch (error) {
-          log.warn(`stream-first getFile failed (fileId=${normalizedId}), fallback get_file: ${String((error as Error)?.message || error)}`)
-        }
-      }
-
-      const result = await rawGetFile(normalizedId)
+      const result = await rawGetFile(normalizedId, options)
       if (!result) {
         log.warn(`get_file returned empty (fileId=${normalizedId})`)
       }

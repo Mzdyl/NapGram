@@ -137,7 +137,11 @@ function createInstance(overrides: Record<string, any> = {}) {
 }
 
 function createForwardMap() {
-  return { reload: mock().mockResolvedValue(undefined) } as any
+  return {
+    reload: mock().mockResolvedValue(undefined),
+    findByQQ: mock().mockReturnValue(undefined),
+    findByTG: mock().mockReturnValue(undefined),
+  } as any
 }
 
 function pairRow(overrides: Record<string, any> = {}) {
@@ -619,6 +623,25 @@ describe('PairLifecycleService — passive wiring', () => {
 
     service.stop()
     expect(tgBot.dispatcher.offChatMemberUpdate).toHaveBeenCalledWith(handler)
+  })
+
+  it('attaches and detaches chat_member descriptor via addUpdateHandler/removeUpdateHandler when available', () => {
+    const tgBot = createTgBot({
+      dispatcher: {
+        addUpdateHandler: mock(),
+        removeUpdateHandler: mock(),
+      },
+    })
+    const service = PairLifecycleService.attach(createInstance(), createForwardMap(), createQQClient() as any, tgBot)
+
+    expect(tgBot.dispatcher.addUpdateHandler).toHaveBeenCalledTimes(1)
+    const descriptor = tgBot.dispatcher.addUpdateHandler.mock.calls[0][0]
+    expect(descriptor.name).toBe('chat_member')
+    expect(typeof descriptor.callback).toBe('function')
+    expect(descriptor.callback({ isSelf: false, type: 'kicked', chat: { id: -1002002 } })).toBe('continue')
+
+    service.stop()
+    expect(tgBot.dispatcher.removeUpdateHandler).toHaveBeenCalledWith(descriptor)
   })
 
   it('does not blow up when the TG dispatcher has no chat-member API', () => {

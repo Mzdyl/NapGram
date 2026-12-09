@@ -1,6 +1,6 @@
 import type { UnifiedMessage } from '@napgram/message-kit'
 import type { Instance, IQQClient, Telegram } from '../../../runtime-types.js'
-import { db, eq, schema } from '../../../capabilities/db.js'
+import { and, db, eq, schema } from '../../../capabilities/db.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { isInstanceAdmin } from '../../../admin-access.js'
 import { getLogger } from '../../../capabilities/logging.js'
@@ -81,7 +81,11 @@ function chatKey(chatId: string | number | bigint): string {
  * 会话的配对全部标失效（一个 chat 在正常部署里只会有一条）。`markPairInactive` 是幂等的
  * （DB 侧 `flags & PAIR_INACTIVE_FLAG = 0` 当闸门），这里失败也绝不影响命令本身。
  */
-async function markChatPairsInactive(chatId: string | number | bigint, cause: string): Promise<void> {
+async function markChatPairsInactive(
+  chatId: string | number | bigint,
+  cause: string,
+  instanceId?: number,
+): Promise<void> {
   let tgChatId: bigint
   try {
     const raw = telegramSend.normalizeTelegramChatId(chatId)
@@ -93,6 +97,10 @@ async function markChatPairsInactive(chatId: string | number | bigint, cause: st
   }
 
   try {
+    const whereClause = instanceId !== undefined
+      ? and(eq(schema.forwardPair.tgChatId, tgChatId), eq(schema.forwardPair.instanceId, Number(instanceId)))
+      : eq(schema.forwardPair.tgChatId, tgChatId)
+
     const rows = await db
       .select({
         id: schema.forwardPair.id,
@@ -104,7 +112,7 @@ async function markChatPairsInactive(chatId: string | number | bigint, cause: st
         instanceId: schema.forwardPair.instanceId,
       })
       .from(schema.forwardPair)
-      .where(eq(schema.forwardPair.tgChatId, tgChatId))
+      .where(whereClause)
 
     if (!rows.length) {
       logger.debug(`[MessageUtils] no pair bound to tgChatId=${String(tgChatId)}，only logging the failure`)
@@ -201,6 +209,7 @@ export class MessageUtils {
     chatId: string | number | bigint,
     text: string,
     replyTo?: string | number | bigint,
+    instanceId?: number,
   ): Promise<void> {
     const key = chatKey(chatId)
     const state = chatFailureState.get(key)
@@ -244,7 +253,7 @@ export class MessageUtils {
 
       // 永久错误：把指向这个会话的 pair 标失效，下一次连发送都不会再发生
       if (cause)
-        await markChatPairsInactive(chatId, cause)
+        await markChatPairsInactive(chatId, cause, instanceId)
     }
   }
 }

@@ -201,7 +201,6 @@ export class QQAccountHealthMonitor {
       clearInterval(this.timer)
       this.timer = undefined
     }
-    this.probing = false
   }
 
   /**
@@ -242,6 +241,23 @@ export class QQAccountHealthMonitor {
     this.probing = true
     try {
       const probe = await this.probeAccount(client)
+
+      if (this.disposed) {
+        return this.finish({ checked: false, online: true, consecutiveOffline: this.offlineStreak, notified: null, skipped: 'disposed' })
+      }
+      if (
+        (typeof clientIsConnected === 'function' && clientIsConnected.call(client) === false)
+        || (this.host as { isSetup?: boolean }).isSetup === false
+      ) {
+        this.offlineStreak = 0
+        return this.finish({
+          checked: false,
+          online: false,
+          consecutiveOffline: 0,
+          notified: null,
+          skipped: 'ws-disconnected',
+        })
+      }
 
       if (probe.online) {
         const wasNotified = this.offlineNotified
@@ -304,9 +320,9 @@ export class QQAccountHealthMonitor {
   }
 
   private async readAccountStatus(client: IQQClient): Promise<{ online: boolean, reason?: string }> {
-    const getStatus = (client as { getStatus?: () => Promise<unknown> }).getStatus
+    const getStatus = (client as { getStatus?: (timeoutMs?: number) => Promise<unknown> }).getStatus
     if (typeof getStatus === 'function') {
-      const status = normalizeAccountStatus(await getStatus.call(client))
+      const status = normalizeAccountStatus(await getStatus.call(client, this.probeTimeoutMs))
       if (status.recognized) {
         return { online: status.online, reason: status.detail }
       }

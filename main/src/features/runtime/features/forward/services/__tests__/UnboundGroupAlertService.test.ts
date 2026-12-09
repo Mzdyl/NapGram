@@ -2,7 +2,9 @@ import type { UnifiedMessage } from '@napgram/message-kit'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { instanceRegistry } from '../../../../instance-registry.js'
+import { PAIR_INACTIVE_FLAG } from '../PairLifecycleService.js'
 import { UnboundGroupAlertService } from '../UnboundGroupAlertService.js'
 
 function createGroupMsg(overrides: Partial<UnifiedMessage> = {}): UnifiedMessage {
@@ -77,6 +79,7 @@ describe('UnboundGroupAlertService', () => {
     expect(alert?.reason).toBe('at-me')
     expect(alert?.text).toBe([
       '🔔 未绑定 QQ 群提醒（有人 @了你）',
+      '🤖 账号：实例 #7（123456）',
       '📍 群聊：My Dev Group (90001)',
       '👤 发送者：AliceCard (55501)',
       '💬 内容：@Me 看下这个[图片]',
@@ -265,5 +268,84 @@ describe('UnboundGroupAlertService', () => {
       content: [{ type: 'at', data: { userId: '123456' } }],
     }))
     expect(qqClient.getGroupInfo).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores messages sent by a sibling instance QQ UIN', async () => {
+    const { service } = buildService()
+    const spy = spyOn(instanceRegistry, 'getAll').mockReturnValue([
+      { id: 7, qqClient: { uin: '123456' } },
+      { id: 8, qqClient: { uin: '55501' } },
+    ] as any)
+    try {
+      const alert = await service.evaluate(createGroupMsg({
+        sender: { id: '55501', name: 'SiblingBot' },
+        content: [{ type: 'at', data: { userId: '123456' } }],
+      }))
+      expect(alert).toBeNull()
+    }
+    finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('suppresses at-all and keyword alerts when a sibling instance has an active pair for the group, but still allows at-me', async () => {
+    process.env.UNBOUND_GROUP_ALERT_KEYWORDS = '紧急'
+    const { service } = buildService()
+    const siblingMap = {
+      findByQQ: mock((q: any) => {
+        const id = typeof q === 'object' ? String(q.id) : String(q)
+        return id === '90001' ? { id: 99, qqRoomId: 90001n, qqChatType: 'group', flags: 0 } : undefined
+      }),
+    }
+    const inactiveSiblingMap = {
+      findByQQ: mock((q: any) => {
+        const id = typeof q === 'object' ? String(q.id) : String(q)
+        return id === '90002' ? { id: 100, qqRoomId: 90002n, qqChatType: 'group', flags: PAIR_INACTIVE_FLAG } : undefined
+      }),
+    }
+    const spy = spyOn(instanceRegistry, 'getAll').mockReturnValue([
+      { id: 7, qqClient: { uin: '123456' } },
+      { id: 8, qqClient: { uin: '888888' }, forwardPairs: siblingMap },
+      { id: 9, qqClient: { uin: '999999' }, forwardPairs: inactiveSiblingMap },
+    ] as any)
+
+    try {
+      // Group 90001 actively bound by sibling #8 -> at-all and keyword suppressed
+      expect(await service.evaluate(createGroupMsg({
+        chat: { id: '90001', type: 'group' },
+        content: [{ type: 'text', data: { text: '@全体成员 公告' } }],
+      }))).toBeNull()
+
+      expect(await service.evaluate(createGroupMsg({
+        chat: { id: '90001', type: 'group' },
+        content: [{ type: 'text', data: { text: '紧急事件' } }],
+      }))).toBeNull()
+
+      // Direct @me for instance #7 still triggers!
+      const atMeAlert = await service.evaluate(createGroupMsg({
+        chat: { id: '90001', type: 'group' },
+        content: [{ type: 'at', data: { userId: '123456' } }],
+      }))
+      expect(atMeAlert?.reason).toBe('at-me')
+
+      // Group 90002 only has an INACTIVE pair on sibling #9 -> at-all still triggers
+      const inactiveGroupAlert = await service.evaluate(createGroupMsg({
+        chat: { id: '90002', type: 'group' },
+        content: [{ type: 'text', data: { text: '@全体成员 公告' } }],
+      }))
+      expect(inactiveGroupAlert?.reason).toBe('at-all')
+    }
+    finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('includes instance nickname and UIN in the alert identity label when available', async () => {
+    const { service, qqClient } = buildService({ selfUin: '777888' })
+    qqClient.nickname = 'WorkQQ'
+    const alert = await service.evaluate(createGroupMsg({
+      content: [{ type: 'at', data: { userId: '777888' } }],
+    }))
+    expect(alert?.text).toContain('🤖 账号：实例 #7（WorkQQ / 777888）')
   })
 })

@@ -117,9 +117,9 @@ describe('instance Branches', () => {
     const ownerSetCalls = (mockUpdate as any).mock.results[0]?.value?.set?.mock?.calls ?? []
     expect(ownerSetCalls[0]?.[0]).toEqual({ owner: BigInt(123) })
 
-    instance.isSetup = true
+    instance.isSetup = false
     const setupSetCalls = (mockUpdate as any).mock.results[1]?.value?.set?.mock?.calls ?? []
-    expect(setupSetCalls[0]?.[0]).toEqual({ isSetup: true })
+    expect(setupSetCalls[0]?.[0]).toEqual({ isSetup: false })
 
     instance.workMode = 'group'
     const workModeSetCalls = (mockUpdate as any).mock.results[2]?.value?.set?.mock?.calls ?? []

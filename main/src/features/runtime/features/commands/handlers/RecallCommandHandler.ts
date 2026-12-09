@@ -110,7 +110,8 @@ export class RecallCommandHandler {
     }
 
     // 检查权限
-    const isAdmin = this.context.permissionChecker.isAdmin(String(senderId))
+    const rawSenderId = String(senderId)
+    const isAdmin = this.context.permissionChecker.isAdmin(rawSenderId.includes(':') ? rawSenderId : `tg:u:${rawSenderId}`)
     if (!isAdmin) {
       await this.context.replyTG(chatId, '批量撤回需要管理员权限')
       return
@@ -295,8 +296,16 @@ export class RecallCommandHandler {
         })
 
     const primaryRecord = records[0]
-    const isAdmin = this.context.permissionChecker.isAdmin(String(senderId))
-    const isSelf = records.some(r => (r?.tgSenderId ? String(r.tgSenderId) === String(senderId) : false))
+    const rawSenderId = String(senderId)
+    const scopedSenderId = rawSenderId.includes(':')
+      ? rawSenderId
+      : (msg.platform === 'qq' ? `qq:u:${rawSenderId}` : `tg:u:${rawSenderId}`)
+    const isAdmin = this.context.permissionChecker.isAdmin(scopedSenderId)
+    const isSelf = records.some(r =>
+      msg.platform === 'qq'
+        ? (r?.qqSenderId !== undefined && r?.qqSenderId !== null ? String(r.qqSenderId) === String(senderId) : false)
+        : (r?.tgSenderId !== undefined && r?.tgSenderId !== null ? String(r.tgSenderId) === String(senderId) : false),
+    )
 
     if (!isAdmin && !isSelf) {
       await this.replyCommand(msg, '无权限撤回他人消息', mode)

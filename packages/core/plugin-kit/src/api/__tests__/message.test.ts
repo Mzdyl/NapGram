@@ -1037,4 +1037,27 @@ describe('message Conversion Coverage', () => {
       toNapCatSpy.mockRestore()
     }
   })
+
+  it('uses tgBot.sendText directly when available instead of getChat', async () => {
+    const sendText = mock().mockResolvedValue({ id: 777 })
+    const getChat = mock().mockRejectedValue(new Error('MtInvalidPeerTypeError'))
+    messageAPI = new MessageAPIImpl(() => ({
+      id: 1,
+      tgBot: {
+        sendText,
+        getChat,
+      } as any,
+    }))
+
+    const result = await messageAPI.send({
+      instanceId: 1,
+      channelId: 'tg:123456789',
+      content: 'Alert to positive user ID',
+      threadId: 42,
+    })
+
+    expect(sendText).toHaveBeenCalledWith(123456789, 'Alert to positive user ID', { replyTo: 42 })
+    expect(getChat).not.toHaveBeenCalled()
+    expect(result.messageId).toBe('tg:123456789:777')
+  })
 })

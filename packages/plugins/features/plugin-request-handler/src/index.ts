@@ -65,13 +65,19 @@ const plugin = definePlugin({
             return `🤖 ${typeText}申请已${actionText}\n━━━━━━━━━━━━━━━━\n👤 用户：${request.userId}${groupLine}\n💬 验证消息：${request.comment || '(无)'}${reasonText}\n⏰ 时间：${time}`;
         };
 
+        const normalizeOwnerTgId = (raw: unknown): string | undefined => {
+            if (raw === undefined || raw === null) return undefined;
+            const trimmed = String(raw).trim().replace(/^tg:(?:u:)?/i, '');
+            return trimmed && trimmed !== '0' ? trimmed : undefined;
+        };
+
         const sendTelegramNotification = async (instance: InstanceInfo | null, message: string) => {
             if (!instance) {
                 ctx.logger.warn('Instance not found for request notification');
                 return;
             }
 
-            const ownerTgId = instance.ownerTgId;
+            const ownerTgId = normalizeOwnerTgId(instance.ownerTgId);
             if (!ownerTgId) {
                 ctx.logger.warn({ instanceId: instance.id }, 'Instance owner not set, cannot send request notification');
                 return;

@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test'
-import { findBoundQQChat, findBoundQQGroup, resolveTargetUser, sendPoke } from '../helpers/qq-helpers.js'
+import { findBoundQQChat, findBoundQQGroup, resolveTargetUser, sendLike, sendPoke } from '../helpers/qq-helpers.js'
 
 interface FakeEventOptions {
   pair?: any
@@ -65,9 +65,28 @@ describe('findBoundQQChat / findBoundQQGroup', () => {
     expect(findBoundQQGroup(event)).toEqual({ qqGroupId: '20002', apiKey: 'k' })
   })
 
-  it('未绑定时报未绑定', () => {
+  it('未绑定时报未绑定且不泄露其他会话绑定列表', () => {
     const event = createEvent({ pair: null })
-    expect(findBoundQQChat(event).error).toContain('未绑定任何 QQ 会话')
+    event.instance.forwardPairs.getAll = () => [{ tgChatId: -100999, tgThreadId: 7 }]
+    const res = findBoundQQChat(event)
+    expect(res.error).toContain('未绑定任何 QQ 会话')
+    expect(res.error).not.toContain('[TG:')
+    expect(res.error).not.toContain('-100999')
+  })
+
+  it('Forum Topic 下传入 allowFallback = false，非 Topic 传入 true', () => {
+    const findByTG = mock(() => null)
+    const topicEvent = createEvent({ pair: null })
+    topicEvent.threadId = 88
+    topicEvent.instance.forwardPairs.findByTG = findByTG
+    findBoundQQChat(topicEvent)
+    expect(findByTG).toHaveBeenCalledWith('-100123', 88, false)
+
+    const normalEvent = createEvent({ pair: null })
+    normalEvent.threadId = undefined
+    normalEvent.instance.forwardPairs.findByTG = findByTG
+    findBoundQQChat(normalEvent)
+    expect(findByTG).toHaveBeenCalledWith('-100123', undefined, true)
   })
 })
 
@@ -290,5 +309,21 @@ describe('resolveTargetUser - DB priority & RichHeader fallback', () => {
 
     const target = await resolveTargetUser(event, [])
     expect(target).toBeUndefined()
+  })
+
+  it('sendLike falls through to explicit QQ UIN and count in args when reply target cannot be resolved', async () => {
+    const sendLikeApi = mock(async () => undefined)
+    const event = createEvent({
+      qq: { sendLike: sendLikeApi },
+      rawReply: {
+        id: 42,
+        sender: { id: 999000111 },
+        entities: [],
+      },
+    })
+
+    const result = await sendLike(event, ['123456789', '5'])
+    expect(result.success).toBe(true)
+    expect(sendLikeApi).toHaveBeenCalledWith('123456789', 5)
   })
 })

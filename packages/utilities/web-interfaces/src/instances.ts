@@ -215,6 +215,7 @@ export default async function (fastify: FastifyInstance) {
     type: z.enum(['napcat', 'qqofficial']).default('napcat'),
     name: optionalString,
     wsUrl: optionalString,
+    wsToken: optionalString,
     webuiUrl: optionalString,
     webuiToken: optionalString,
     uin: toOptionalBigInt,
@@ -243,6 +244,7 @@ export default async function (fastify: FastifyInstance) {
     type: z.enum(['napcat', 'qqofficial']).default('napcat'),
     name: optionalString,
     wsUrl: optionalString,
+    wsToken: optionalString,
     webuiUrl: optionalString,
     webuiToken: optionalString,
     uin: toOptionalBigInt,
@@ -368,6 +370,7 @@ export default async function (fastify: FastifyInstance) {
           type: body.qqBot.type,
           name: body.qqBot.name || null,
           wsUrl: body.qqBot.wsUrl || null,
+          ...(body.qqBot.wsToken !== undefined ? { wsToken: body.qqBot.wsToken } : {}),
           ...(body.qqBot.webuiUrl !== undefined ? { webuiUrl: body.qqBot.webuiUrl } : {}),
           ...(body.qqBot.webuiToken !== undefined ? { webuiToken: body.qqBot.webuiToken } : {}),
           uin: body.qqBot.uin ?? null,
@@ -454,9 +457,12 @@ export default async function (fastify: FastifyInstance) {
               type: body.qqBot.type,
               name: body.qqBot.name || null,
               wsUrl: body.qqBot.wsUrl || null,
+              ...(body.qqBot.wsToken !== undefined ? { wsToken: body.qqBot.wsToken } : {}),
               ...(body.qqBot.webuiUrl !== undefined ? { webuiUrl: body.qqBot.webuiUrl } : {}),
               ...(body.qqBot.webuiToken !== undefined ? { webuiToken: body.qqBot.webuiToken } : {}),
               uin: body.qqBot.uin ?? null,
+              ...(body.qqBot.officialAppId !== undefined ? { officialAppId: body.qqBot.officialAppId } : {}),
+              ...(body.qqBot.officialAppSecret !== undefined ? { officialAppSecret: body.qqBot.officialAppSecret } : {}),
             })
             .where(eq(schema.qqBot.id, currentInstance.qqBotId))
           qqBotId = currentInstance.qqBotId
@@ -466,6 +472,7 @@ export default async function (fastify: FastifyInstance) {
             type: body.qqBot.type,
             name: body.qqBot.name || null,
             wsUrl: body.qqBot.wsUrl || null,
+            ...(body.qqBot.wsToken !== undefined ? { wsToken: body.qqBot.wsToken } : {}),
             ...(body.qqBot.webuiUrl !== undefined ? { webuiUrl: body.qqBot.webuiUrl } : {}),
             ...(body.qqBot.webuiToken !== undefined ? { webuiToken: body.qqBot.webuiToken } : {}),
             uin: body.qqBot.uin ?? null,
@@ -519,7 +526,7 @@ export default async function (fastify: FastifyInstance) {
           details: error.issues,
         })
       }
-      return reply.code(404).send(
+      return reply.code(500).send(
         ApiResponse.error('Instance update failed'),
       )
     }
@@ -667,6 +674,7 @@ export default async function (fastify: FastifyInstance) {
         type: body.type,
         name: body.name || null,
         wsUrl: body.wsUrl || null,
+        ...(body.wsToken !== undefined ? { wsToken: body.wsToken } : {}),
         ...(body.webuiUrl !== undefined ? { webuiUrl: body.webuiUrl } : {}),
         ...(body.webuiToken !== undefined ? { webuiToken: body.webuiToken } : {}),
         uin: body.uin ?? null,
@@ -799,7 +807,7 @@ export default async function (fastify: FastifyInstance) {
         state.status = 'done'
         pendingLogins.delete(instanceId)
 
-        await runtimeContext.startUserBot(instanceId)
+        await runtimeContext.syncInstance(instanceId, { userSessionId })
       }
       catch (error: any) {
         state.status = 'error'
@@ -901,8 +909,8 @@ export default async function (fastify: FastifyInstance) {
         state.status = 'ready'
         state.abort = undefined
 
-        // 与手机号登录保持一致：拉起来即可用
-        await runtimeContext.startUserBot(instanceId)
+        // 与手机号登录保持一致：同步 userSessionId 并拉起 UserBot
+        await runtimeContext.syncInstance(instanceId, { userSessionId })
       }
       catch (error: any) {
         state.status = 'error'

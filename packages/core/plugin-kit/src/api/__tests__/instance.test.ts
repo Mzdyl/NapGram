@@ -156,4 +156,17 @@ describe('instanceAPI', () => {
     const api = createInstanceAPI(() => [])
     expect(api).toBeInstanceOf(InstanceAPIImpl)
   })
+
+  it('treats owner 0 or "0" as unset ownerTgId', async () => {
+    const api = createInstanceAPI(() => [
+      { id: 1, name: 'ZeroNum', owner: 0 },
+      { id: 2, name: 'ZeroStr', ownerTgId: '0' },
+      { id: 3, name: 'ValidOwner', owner: 987654 },
+    ])
+
+    const list = await api.list()
+    expect(list[0].ownerTgId).toBeUndefined()
+    expect(list[1].ownerTgId).toBeUndefined()
+    expect(list[2].ownerTgId).toBe('987654')
+  })
 })

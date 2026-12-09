@@ -127,7 +127,7 @@ export class CommandsFeature {
   private addGroupPicker?: AddGroupPickerHandler
   private addFriendPicker?: AddFriendPickerHandler
   private callbackQuerySubscribed = false
-  private callbackQueryHandler?: ((ctx: any) => void) | { name: 'callback_query', callback: (ctx: any) => void }
+  private callbackQueryHandler?: ((ctx: any) => any) | { name: 'callback_query', callback: (ctx: any) => any }
 
   constructor(
     private readonly instance: Instance,
@@ -557,16 +557,16 @@ export class CommandsFeature {
   }
 
   /** TG 按钮点击入口：处理 /addgroup、/addfriend、/qqlogin、/files 的回调数据，其余数据不插手 */
-  private async handleTgCallbackQuery(ctx: any): Promise<void> {
+  private async handleTgCallbackQuery(ctx: any): Promise<boolean> {
     const dataStr = typeof ctx?.dataStr === 'string' ? ctx.dataStr : null
     if (!dataStr)
-      return
+      return false
 
     if (dataStr.startsWith(`${QQLOGIN_CALLBACK_PREFIX}:`)) {
       if (!this.qqLoginHandler)
-        return
+        return false
       try {
-        await this.qqLoginHandler.handleCallback(this.toAddGroupCallbackContext(ctx))
+        return await this.qqLoginHandler.handleCallback(this.toAddGroupCallbackContext(ctx))
       }
       catch (error) {
         logger.warn(error, '[Commands] qqlogin callback query failed')
@@ -576,15 +576,15 @@ export class CommandsFeature {
         catch (answerError) {
           logger.debug(answerError, 'answerCallbackQuery failed')
         }
+        return true
       }
-      return
     }
 
     if (dataStr.startsWith(`${QFILE_CALLBACK_PREFIX}:`)) {
       if (!this.filesHandler)
-        return
+        return false
       try {
-        await this.filesHandler.handleCallback(this.toAddGroupCallbackContext(ctx))
+        return await this.filesHandler.handleCallback(this.toAddGroupCallbackContext(ctx))
       }
       catch (error) {
         logger.warn(error, '[Commands] qfile callback query failed')
@@ -594,15 +594,15 @@ export class CommandsFeature {
         catch (answerError) {
           logger.debug(answerError, 'answerCallbackQuery failed')
         }
+        return true
       }
-      return
     }
 
     const parsed = parseAddTargetCallbackData(dataStr)
     if (parsed) {
       const nonceInstanceId = parseNonceInstanceId(parsed.nonce)
       if (nonceInstanceId !== undefined && nonceInstanceId !== this.instance.id)
-        return
+        return false
     }
 
     const picker = dataStr.startsWith(`${ADD_GROUP_CALLBACK_PREFIX}:`)
@@ -611,10 +611,10 @@ export class CommandsFeature {
         ? this.getAddFriendPicker()
         : undefined
     if (!picker)
-      return
+      return false
 
     try {
-      await picker.handleCallback(this.toAddGroupCallbackContext(ctx))
+      return await picker.handleCallback(this.toAddGroupCallbackContext(ctx))
     }
     catch (error) {
       logger.warn(error, '[Commands] picker callback query failed')
@@ -624,6 +624,7 @@ export class CommandsFeature {
       catch (answerError) {
         logger.debug(answerError, 'answerCallbackQuery failed')
       }
+      return true
     }
   }
 
@@ -1017,8 +1018,9 @@ export class CommandsFeature {
       return
     }
 
-    const handler = (ctx: any) => {
-      void this.handleTgCallbackQuery(ctx)
+    const handler = async (ctx: any) => {
+      const handled = await this.handleTgCallbackQuery(ctx)
+      return handled ? undefined : 'continue'
     }
 
     if (typeof dispatcher.addUpdateHandler === 'function') {
@@ -1157,6 +1159,17 @@ export class CommandsFeature {
         return false
 
       const tgThreadId = new ThreadIdExtractor().extractFromRaw((tgMsg as any)?.raw || tgMsg)
+      if ((tgMsg.chat as any)?.type !== 'private') {
+        const ownForwardPairs = this.instance?.forwardPairs as ForwardMap | undefined
+        const ownPair = ownForwardPairs && typeof (ownForwardPairs as any).findByTG === 'function'
+          ? ownForwardPairs.findByTG(chatId, tgThreadId, !tgThreadId)
+          : undefined
+        if (!ownPair && await this.isTgChatOwnedBySiblingInstance(chatId, tgThreadId)) {
+          logger.debug(`[Commands] Ignored TG command in chat ${chatId} (thread ${tgThreadId ?? 'none'}): owned by sibling instance`)
+          return false
+        }
+      }
+
       if (await this.isSlashCommandDisabled({ platform: 'tg', chatId, threadId: tgThreadId })) {
         logger.debug(`Ignored TG slash command (DISABLE_SLASH_COMMAND): ${text.slice(0, 100)}`)
         return false
@@ -1223,7 +1236,7 @@ export class CommandsFeature {
       commandName = commandName.toLowerCase()
       const args = parts.slice(1 + shiftArgs)
 
-      if (await this.blockCommandByPolicy(commandName, { platform: 'tg', chatId, tgMsg, parts, threadId: undefined })) {
+      if (await this.blockCommandByPolicy(commandName, { platform: 'tg', chatId, tgMsg, parts, threadId: tgThreadId })) {
         logger.debug(`Ignored TG command for command policy: ${commandName}`)
         return false
       }
@@ -1250,7 +1263,7 @@ export class CommandsFeature {
 
       if (!permissionCheck.allowed) {
         logger.warn(`User ${senderId} denied access to command: ${commandName}`)
-        await this.replyTG(chatId, `❌ ${permissionCheck.reason || '权限不足'}`)
+        await this.replyTG(chatId, `❌ ${permissionCheck.reason || '权限不足'}`, tgThreadId)
 
         // 记录审计日志
         await this.logAudit({
@@ -1274,7 +1287,11 @@ export class CommandsFeature {
 
       // 如果有回复但回复对象不完整，尝试获取完整消息
       let replenishedReply: Message | undefined
-      const replyToId = ((tgMsg as any).replyTo as any)?.messageId || (tgMsg.replyToMessage as any)?.id
+      const isForumTopicRootHeader = Boolean((tgMsg as any)?.replyToMessage?.isForumTopic)
+        && !(tgMsg as any)?.raw?.replyTo?.replyToTopId
+      const replyToId = isForumTopicRootHeader
+        ? undefined
+        : (((tgMsg as any).replyTo as any)?.messageId || (tgMsg.replyToMessage as any)?.id)
 
       if (replyToId && (!tgMsg.replyToMessage || !(tgMsg.replyToMessage as any).text)) {
         try {
@@ -1513,9 +1530,15 @@ export class CommandsFeature {
       // 能够将包含 markdown 语法的动态字符串解析为 InputText
       let msgContent = text
       if (typeof text === 'string') {
-        const parts: any = [text]
-        parts.raw = [text]
-        msgContent = md(parts as TemplateStringsArray)
+        try {
+          const parts: any = [text]
+          parts.raw = [text]
+          msgContent = md(parts as TemplateStringsArray)
+        }
+        catch (mdError) {
+          logger.debug(mdError, `[Commands] Markdown parse failed in replyTG, falling back to plain text`)
+          msgContent = text
+        }
       }
 
       const sent = await this.tgBot.sendText(normalizedChatId, msgContent, telegramSend.buildTelegramTextSendParams(threadId))
@@ -1525,6 +1548,25 @@ export class CommandsFeature {
       logger.warn(`Failed to send reply to ${chatId}: ${error}`)
       return undefined
     }
+  }
+
+  private async isTgChatOwnedBySiblingInstance(chatId: string | number | bigint, threadId?: bigint): Promise<boolean> {
+    try {
+      const { instanceRegistry } = await import('../../instance-registry.js')
+      const allInstances = instanceRegistry?.getAll?.() ?? []
+      for (const other of allInstances) {
+        if (!other || other === this.instance || other.id === this.instance.id)
+          continue
+        const otherMap = (other as any).forwardPairs as ForwardMap | undefined
+        if (otherMap && typeof (otherMap as any).findByTG === 'function' && otherMap.findByTG(chatId, threadId, !threadId)) {
+          return true
+        }
+      }
+    }
+    catch (error) {
+      logger.debug(error, '[Commands] Failed to check sibling instance ownership')
+    }
+    return false
   }
 
   /**

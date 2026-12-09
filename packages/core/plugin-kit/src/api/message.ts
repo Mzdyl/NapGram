@@ -340,11 +340,6 @@ export class MessageAPIImpl implements MessageAPI {
       if (!instance.tgBot)
         throw new Error('Telegram bot not available on instance')
       const tgBot: PluginTgBotLike = instance.tgBot
-      if (typeof tgBot.getChat !== 'function')
-        throw new Error('Telegram bot chat API not available on instance')
-      const chat = await tgBot.getChat(Number(target.channelId))
-      if (typeof chat.sendMessage !== 'function')
-        throw new Error('Telegram chat sendMessage not available on instance')
       const text = segmentsToText(params.segments)
       const sendParams: { replyTo?: number } = {}
       if (params.replyTo) {
@@ -358,7 +353,19 @@ export class MessageAPIImpl implements MessageAPI {
       }
       else if (params.threadId)
         sendParams.replyTo = params.threadId
-      const sent = await chat.sendMessage(text, sendParams)
+
+      let sent: { id?: string | number } | undefined
+      if (typeof (tgBot as any).sendText === 'function') {
+        sent = await (tgBot as any).sendText(Number(target.channelId), text, sendParams)
+      }
+      else {
+        if (typeof tgBot.getChat !== 'function')
+          throw new Error('Telegram bot chat API not available on instance')
+        const chat = await tgBot.getChat(Number(target.channelId))
+        if (typeof chat.sendMessage !== 'function')
+          throw new Error('Telegram chat sendMessage not available on instance')
+        sent = await chat.sendMessage(text, sendParams)
+      }
       const messageId = `tg:${target.channelId}:${String(sent?.id ?? '')}`
       return { messageId, timestamp }
     }
