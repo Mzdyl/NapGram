@@ -485,6 +485,14 @@ describe('Telegram client connect/disconnect & logging', () => {
     expect(getChatMock).not.toHaveBeenCalled()
     expect(photo).toBeInstanceOf(Uint8Array)
 
+    // TelegramChat.editMessage supports both positional (messageId, text) and payload object
+    ;(getChatMock as any).mockResolvedValueOnce({ id: -100123, type: 'chat' })
+    const tgChat = await bot.getChat(-100123)
+    await tgChat.editMessage(8, 'positional')
+    expect(editMessageMock).toHaveBeenCalledWith({ chatId: -100123, message: 8, text: 'positional' })
+    await tgChat.editMessage({ chatId: -100123, message: 9, text: 'payload-obj' })
+    expect(editMessageMock).toHaveBeenCalledWith({ chatId: -100123, message: 9, text: 'payload-obj' })
+
     await bot.disconnect()
   })
 })

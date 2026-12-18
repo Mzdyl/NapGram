@@ -486,12 +486,15 @@ function collectTgEditCandidates(
     }
   }
 
-  push('chat.editMessage', chat)
+  // Object-native clients (Telegram / mtcute TelegramClient) accept `{ chatId, message, text }`.
+  // Prefer them before wrapper `chat.editMessage` so custom wrappers taking positional args
+  // don't burn a failing `400 MESSAGE_ID_INVALID` call first.
   push('chat.parent.editMessage', chat?.parent)
   push('tgBot.editMessage', tgBot)
   for (const { label, client } of tgClientCandidates(chat, tgBot)) {
     push(`${label}.editMessage`, client)
   }
+  push('chat.editMessage', chat)
 
   return candidates
 }

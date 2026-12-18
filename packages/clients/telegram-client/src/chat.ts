@@ -30,10 +30,20 @@ export default class TelegramChat {
     return await this.client.sendText(this.id as any, text, params)
   }
 
-  public async editMessage(messageId: number, text: any) {
+  public async editMessage(
+    messageIdOrParams: number | { chatId?: number | string | bigint, message: number, text: any },
+    text?: any,
+  ) {
+    if (messageIdOrParams && typeof messageIdOrParams === 'object' && 'message' in messageIdOrParams) {
+      return await this.client.editMessage({
+        chatId: (messageIdOrParams.chatId ?? this.id) as any,
+        message: messageIdOrParams.message,
+        text: messageIdOrParams.text,
+      })
+    }
     return await this.client.editMessage({
       chatId: this.id as any,
-      message: messageId,
+      message: messageIdOrParams,
       text,
     })
   }

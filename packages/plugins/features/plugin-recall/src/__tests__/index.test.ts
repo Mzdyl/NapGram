@@ -1043,5 +1043,25 @@ describe('plugin-recall', () => {
       expect(dbMocks.query.message.findMany).not.toHaveBeenCalled()
       expect(dbMocks.query.message.findFirst).not.toHaveBeenCalled()
     })
+
+    it('prefers object-native client/parent editMessage before chat wrapper to avoid MESSAGE_ID_INVALID', async () => {
+      const chatEdit = mock().mockRejectedValue(new Error('400 MESSAGE_ID_INVALID'))
+      const parentEdit = mock().mockResolvedValue({ id: TG_MSG_ID })
+      fakeChat.editMessage = chatEdit
+      fakeChat.parent = { editMessage: parentEdit }
+      dbMocks.query.message.findFirst.mockResolvedValueOnce({
+        id: 52,
+        tgChatId: BigInt(-10088),
+        tgMsgId: BigInt(TG_MSG_ID),
+        seq: 4901,
+      })
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '4901', chatId: '-10088', chatType: 'group' })
+
+      expect(parentEdit).toHaveBeenCalledTimes(1)
+      expect(chatEdit).not.toHaveBeenCalled()
+      expect(ctx.logger.warn).not.toHaveBeenCalled()
+    })
   })
 })
