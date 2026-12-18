@@ -94,6 +94,8 @@ export interface HeaderCardHealRequest {
    * 这样 edit 之后身份回来了、原来的内容也没丢。
    */
   fallbackText: string
+  /** 可选前置校验（如检查 DB `ignoreDelete` 是否已被撤回），返回 false 时跳过自愈 */
+  shouldHeal?: () => Promise<boolean> | boolean
   /** 日志上下文（`qqMsgId=...`），只进日志，不参与判定 */
   context?: string
 }
@@ -159,6 +161,38 @@ export function hasWebPageMedia(message: any): boolean {
   if (rawMedia?._ === 'messageMediaWebPage')
     return true
   return false
+}
+
+const DEFAULT_RECALL_TOMBSTONE_TEXTS = ['对方已撤回', '消息已被撤回']
+
+/**
+ * 判别消息是否已经被撤回插件原地改写为墓碑（删除线实体或撤回提示文案）。
+ * 撤回改写会去掉 Rich Header 链接预览，若不识别，8 秒后自愈定时器会把撤回消息覆写回未撤回文本。
+ */
+export function isRecalledTombstoneMessage(message: any, extraMarkers: string[] = []): boolean {
+  if (!message || typeof message !== 'object')
+    return false
+
+  const entities = [
+    ...(Array.isArray(message.entities) ? message.entities : []),
+    ...(Array.isArray(message.raw?.entities) ? message.raw.entities : []),
+  ]
+  for (const entity of entities) {
+    const kind = String(entity?.kind ?? entity?.type ?? entity?._ ?? '')
+    if (kind === 'strikethrough' || kind === 'messageEntityStrike')
+      return true
+  }
+
+  const text = typeof message.text === 'string'
+    ? message.text
+    : (typeof message.raw?.message === 'string' ? message.raw.message : '')
+  if (!text)
+    return false
+
+  const markers = [...DEFAULT_RECALL_TOMBSTONE_TEXTS, ...extraMarkers]
+    .map(m => String(m ?? '').trim())
+    .filter(Boolean)
+  return markers.some(marker => text.includes(marker))
 }
 
 /**
@@ -292,6 +326,19 @@ export class HeaderCardSelfHealer {
     const context = request.context ? `, ${request.context}` : ''
     const where = `chat=${String(chatId)}, msg=${messageId}${context}`
 
+    if (typeof request.shouldHeal === 'function') {
+      try {
+        const allowed = await request.shouldHeal()
+        if (!allowed) {
+          this.logger.debug(`[Forward] 卡片校验跳过：消息已撤回或无需自愈（${where}）`)
+          return 'skipped'
+        }
+      }
+      catch {
+        // 预检查询失败时不阻断正常卡片自愈
+      }
+    }
+
     let message: any
     try {
       const read = await client.getMessages(chatId, [messageId])
@@ -321,6 +368,12 @@ export class HeaderCardSelfHealer {
     if (hasWebPageMedia(message)) {
       this.logger.debug(`[Forward] 卡片已带 webpage 描述符，预览仍在服务端处理中，不补文字头（${where}）`)
       return 'accepted'
+    }
+
+    const customMarker = typeof process !== 'undefined' ? process.env?.RECALL_TOMBSTONE_PLACEHOLDER : undefined
+    if (isRecalledTombstoneMessage(message, customMarker ? [customMarker] : [])) {
+      this.logger.debug(`[Forward] 卡片校验跳过：原消息已被撤回留痕，不覆盖撤回内容（${where}）`)
+      return 'skipped'
     }
 
     const text = buildHeaderCardFallbackText(request.fallbackText)

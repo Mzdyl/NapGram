@@ -8,6 +8,7 @@ import {
   HeaderCardSelfHealer,
   HEADER_CARD_HEAL_FAILURE_THRESHOLD,
   HEADER_CARD_VERIFY_DELAY_MS,
+  isRecalledTombstoneMessage,
   isWebPagePreview,
   scheduleHeaderCardCheck,
 } from '../HeaderCardSelfHeal.js'
@@ -284,6 +285,31 @@ describe('headerCardSelfHeal / 发送 ≠ 成功', () => {
       ;(globalThis as any).setTimeout = original
     }
   })
+
+  it('⑤ 已被撤回墓碑化（删除线/已撤回文案/shouldHeal=false）的消息不触发自愈覆盖', async () => {
+    chat.client.getMessages.mockResolvedValueOnce([{
+      id: 77,
+      media: null,
+      text: 'hello\n\n🗑️ 对方已撤回',
+      entities: [{ kind: 'strikethrough', offset: 0, length: 5 }],
+    }])
+    await sender.sendToTelegram(chat, textMessage('hello'), groupPair, undefined, mode)
+    await healer.waitForIdle()
+    expect(chat.client.editMessage).not.toHaveBeenCalled()
+    expect(healer.failureCount).toBe(0)
+
+    chat.client.getMessages.mockClear()
+    const outcome = await healer.verify({
+      client: chat.client,
+      chatId: 100,
+      messageId: 78,
+      fallbackText: '🔴QQUser:\nhello',
+      shouldHeal: async () => false,
+    })
+    expect(outcome).toBe('skipped')
+    expect(chat.client.getMessages).not.toHaveBeenCalled()
+    expect(chat.client.editMessage).not.toHaveBeenCalled()
+  })
 })
 
 describe('headerCardSelfHeal / 判据', () => {
@@ -321,5 +347,19 @@ describe('headerCardSelfHeal / 判据', () => {
     const first = buildHeaderCardFallbackText(long)
     expect(first.length).toBeLessThanOrEqual(4_096)
     expect(first.startsWith('🔴若木:')).toBe(true)
+  })
+
+  it('撤回墓碑判定：删除线实体与撤回文案都能识别', () => {
+    expect(isRecalledTombstoneMessage({
+      text: '当然',
+      entities: [{ _: 'messageEntityStrike', offset: 0, length: 2 }],
+    })).toBe(true)
+    expect(isRecalledTombstoneMessage({
+      text: '原消息\n\n🗑️ 对方已撤回',
+    })).toBe(true)
+    expect(isRecalledTombstoneMessage({
+      text: '普通纯文本',
+      entities: [{ _: 'messageEntityBold', offset: 0, length: 2 }],
+    })).toBe(false)
   })
 })

@@ -18,7 +18,7 @@ import {
 import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegramStickerWebp } from '@napgram/media-kit'
 import { Transformer } from '@napi-rs/image'
 import { normalizeUserIdentity } from '@napgram/env-kit'
-import { db, schema } from '../../../capabilities/db.js'
+import { and, db, eq, schema } from '../../../capabilities/db.js'
 import { env, flags } from '../../../capabilities/env.js'
 import { getLogger } from '../../../capabilities/logging.js'
 import { formatSenderLabel } from '../utils/emoji.js'
@@ -683,13 +683,37 @@ export class TelegramSender {
     const scheduleHeaderCardVerify = (sent: any, caption: string, label: string): void => {
       try {
         const chatId = (sent as any)?.chat?.id ?? (chat as any)?.chat?.id ?? (chat as any)?.id
+        const messageId = (sent as any)?.id
         this.headerCardSelfHealer.scheduleVerify({
           client: (chat as any)?.client,
           chatId,
-          messageId: (sent as any)?.id,
+          messageId,
           // 文字头 = 昵称 + 卡片那条原来的正文：身份回来了，
           // 原来的内容（`[发送了图片]` / 用户自己的话）也一个字不丢
           fallbackText: [label, caption].filter(Boolean).join('\n'),
+          shouldHeal: async () => {
+            if (typeof (db as any)?.select !== 'function' || !schema?.message)
+              return true
+            try {
+              const tgChatId = BigInt(String(chatId))
+              const tgMsgId = BigInt(messageId)
+              const conditions = [
+                eq(schema.message.tgChatId, tgChatId),
+                eq(schema.message.tgMsgId, tgMsgId),
+              ]
+              if (this.instance?.id !== undefined)
+                conditions.push(eq(schema.message.instanceId, this.instance.id))
+              const rows = await db
+                .select({ ignoreDelete: schema.message.ignoreDelete })
+                .from(schema.message)
+                .where(and(...conditions))
+                .limit(1)
+              return rows?.[0]?.ignoreDelete !== true
+            }
+            catch {
+              return true
+            }
+          },
           context: `qqMsgId=${msg.id || '-'}, nicknameMode=${nicknameMode}`,
         })
       }
