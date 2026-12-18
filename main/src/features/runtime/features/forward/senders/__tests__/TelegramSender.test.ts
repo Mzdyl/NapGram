@@ -1838,6 +1838,44 @@ describe('telegramSender / 图片取不到时必须可见', () => {
     expect(chat.sendMessage).toHaveBeenCalledWith('[图片获取失败]', expect.any(Object))
     expect(extractSentTelegramMessages(sent).map((m: any) => m.id)).toContain(6110)
   })
+
+  it('reuses cached qq-gif mp4 without hitting remote CDN for repeat mface stickers', async () => {
+    chat.sendMessage.mockReset()
+    chat.client.sendMedia.mockReset()
+    chat.client.sendMedia.mockResolvedValue({ id: 7001 })
+
+    const sender = new TelegramSender(instance)
+    const gifUrl = 'https://gxh.vip.qq.com/club/item/parcel/item/0f/0f15181cacf58ed95f3b3da9f765622a/raw300.gif'
+    const fakeMp4 = bytesFromUtf8('cached-mp4-bytes')
+    const cacheGetSpy = spyOn((sender as any).stickerCache, 'get').mockImplementation(async (key: string, ext: string) => {
+      if (key.startsWith('qq-gif-') && ext === '.mp4')
+        return fakeMp4
+      return undefined
+    })
+    const resolveSpy = spyOn((sender as any).fileNormalizer, 'resolveMediaInput')
+
+    const msg: any = {
+      id: '1007289234',
+      sender: { id: '2316954406', name: '槿～辰' },
+      content: [{
+        type: 'image',
+        data: { url: gifUrl, file: gifUrl, isSticker: true },
+      }],
+    }
+
+    const sent = await sender.sendToTelegram(chat, msg, { qqChatType: 'private' }, undefined, '00')
+
+    expect(cacheGetSpy).toHaveBeenCalled()
+    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(1)
+    expect(chat.client.sendMedia.mock.calls[0][1]).toEqual(expect.objectContaining({
+      type: 'video',
+      isAnimated: true,
+      file: fakeMp4,
+    }))
+    expect(chat.sendMessage).not.toHaveBeenCalled()
+    expect(extractSentTelegramMessages(sent).map((m: any) => m.id)).toContain(7001)
+  })
 })
 
 /**

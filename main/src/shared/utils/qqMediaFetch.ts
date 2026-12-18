@@ -19,12 +19,16 @@ import { errorMessage } from './errors.js'
 import { withTimeout as withBudget } from './promise.js'
 import { truncateCodeUnits } from './text.js'
 
-/** 直连下载预算：8s（超过就当失败，回退 NapCat）。 */
-export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 8_000
+/** 直连下载预算：10s（单次尝试上限 ~3.5s，遇到坏 CDN 节点/卡死连接可在预算内重试最多 3 次）。 */
+export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 10_000
 /** 视频直连预算：体积比图片大一个量级，给 20s（仍远小于原来的 30s × 4）。 */
 export const QQ_MEDIA_VIDEO_TIMEOUT_MS = 20_000
 /** NapCat `get_file` 预算：8s，且只调用 1 次（不再重试）。 */
 export const QQ_MEDIA_NAPCAT_TIMEOUT_MS = 8_000
+/** 单次直连尝试的最大超时上限（图片/语音）；遇到无响应节点时快速切换新连接而不是一次耗完总预算。 */
+const QQ_MEDIA_SINGLE_ATTEMPT_CAP_MS = 3_500
+/** 允许在剩余预算内重试超时/瞬断的最少剩余毫秒数。 */
+const QQ_MEDIA_MIN_RETRY_REMAINING_MS = 800
 /** HTTP 下载最大字节限制（60MB），防止大文件把 512MB 容器打进 OOM。 */
 export const QQ_MEDIA_MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 
@@ -240,10 +244,34 @@ function isTransientMediaNetworkError(error: unknown): boolean {
   return TRANSIENT_NETWORK_ERROR_RE.test(errorMessage(error))
 }
 
+function isRetryableTimeoutError(error: unknown): boolean {
+  if (!error)
+    return false
+  const name = String((error as any)?.name ?? '')
+  if (name === 'TimeoutError' || name === 'AbortError')
+    return true
+  return /\btimed out\b/i.test(errorMessage(error))
+}
+
+function isRetryableMediaError(error: unknown): boolean {
+  if (isTransientMediaNetworkError(error))
+    return true
+  return isRetryableTimeoutError(error)
+}
+
+function computeAttemptTimeoutMs(totalBudgetMs: number, remainingMs: number, hasMoreRetries: boolean): number {
+  if (!hasMoreRetries || remainingMs <= QQ_MEDIA_MIN_RETRY_REMAINING_MS || totalBudgetMs < 2_000)
+    return Math.max(1, remainingMs)
+  const cap = totalBudgetMs > 12_000
+    ? Math.max(QQ_MEDIA_SINGLE_ATTEMPT_CAP_MS, Math.floor(totalBudgetMs * 0.5))
+    : QQ_MEDIA_SINGLE_ATTEMPT_CAP_MS
+  return Math.max(1, Math.min(remainingMs, cap))
+}
+
 /**
  * 直连下载媒体字节。
  * - 403/401 时补一次 QQ Referer + UA 重试；
- * - 瞬时网络断开（ECONNRESET 等）在剩余预算内补试一次；
+ * - 瞬时网络断开（ECONNRESET 等）或命中黑洞/卡死 CDN 节点超时时，在总预算内截断单次等待并重开连接重试；
  * - 商城表情 `raw300.gif` 返回 404 时，在同预算内回退 `300x300.png` → `200x200.png`。
  */
 export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions = {}): Promise<Uint8Array> {
@@ -269,26 +297,41 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
     const candidateUrl = candidates[cIdx]!
     let response: Response | undefined
     let emptyBody = false
+    let authRetried = false
+    const maxNetworkAttempts = timeoutMs >= 2_000 ? 3 : 2
 
-    for (const headers of [undefined, QQ_MEDIA_HEADERS]) {
-      const remainingMs = Math.max(1, deadlineAt - Date.now())
+    for (let netAttempt = 0; netAttempt < maxNetworkAttempts; netAttempt++) {
+      const remainingMs = deadlineAt - Date.now()
+      if (remainingMs <= 0)
+        break
+
+      const hasMoreRetries = netAttempt + 1 < maxNetworkAttempts
+      const attemptTimeoutMs = computeAttemptTimeoutMs(timeoutMs, remainingMs, hasMoreRetries)
+      const attemptDeadlineAt = Date.now() + attemptTimeoutMs
+      const headers = authRetried ? QQ_MEDIA_HEADERS : undefined
+
       attempt += 1
       response = undefined
       try {
         // AbortSignal.timeout 负责真正中断请求；withTimeout 兜住「fetch 不认 signal」的实现，
-        // 保证总预算在调用方一定成立。
+        // 单次尝试设上限，避免命中少数无响应 CDN IP 时把整段预算全部卡死。
         response = await withTimeout(
           Promise.resolve(fetchImpl(candidateUrl, {
-            signal: AbortSignal.timeout(remainingMs),
+            signal: AbortSignal.timeout(attemptTimeoutMs),
+            cache: 'no-store',
             ...(headers ? { headers } : {}),
           })),
-          remainingMs,
+          attemptTimeoutMs,
           `fetch(${truncateCodeUnits(candidateUrl, 80)})`,
         )
       }
       catch (error) {
         lastError = error
-        if (headers === undefined && isTransientMediaNetworkError(error) && deadlineAt - Date.now() > 500) {
+        const leftAfterErr = deadlineAt - Date.now()
+        if (hasMoreRetries && isRetryableMediaError(error) && leftAfterErr >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
+          options.logger?.debug?.(
+            `[qq-media] attempt ${attempt} retryable error${label} (${leftAfterErr}ms left): ${errorMessage(error)}`,
+          )
           continue
         }
         break
@@ -297,24 +340,37 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
       if (response.ok) {
         let buffer: Uint8Array
         try {
+          const readBudgetMs = Math.max(1, Math.min(deadlineAt - Date.now(), attemptDeadlineAt - Date.now()))
           buffer = await withTimeout(
             readResponseBytesWithLimit(response, maxBytes),
-            Math.max(1, deadlineAt - Date.now()),
+            readBudgetMs,
             `readBody(${truncateCodeUnits(candidateUrl, 80)})`,
           )
         }
         catch (error) {
           void response.body?.cancel?.().catch?.(() => {})
-          throw new MediaFetchError(`failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(candidateUrl, 160)} (${errorMessage(error)})`, {
-            url,
-            elapsedMs: Date.now() - startedAt,
-            cause: error,
-          })
+          const readErr = new MediaFetchError(
+            `failed to read body after ${Date.now() - startedAt}ms: ${truncateCodeUnits(candidateUrl, 160)} (${errorMessage(error)})`,
+            {
+              url,
+              elapsedMs: Date.now() - startedAt,
+              cause: error,
+            },
+          )
+          lastError = readErr
+          const leftAfterRead = deadlineAt - Date.now()
+          if (hasMoreRetries && isRetryableMediaError(error) && leftAfterRead >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
+            options.logger?.debug?.(
+              `[qq-media] body read stalled on attempt ${attempt}${label} (${leftAfterRead}ms left), retrying fresh connection: ${errorMessage(error)}`,
+            )
+            continue
+          }
+          throw readErr
         }
 
         if (buffer.length > 0) {
-          if (cIdx > 0) {
-            options.logger?.debug?.(`[qq-media] fallback url succeeded${label}: ${truncateCodeUnits(candidateUrl, 160)} (${buffer.length} bytes)`)
+          if (cIdx > 0 || netAttempt > 0) {
+            options.logger?.debug?.(`[qq-media] recovered download${label} (attempt=${attempt}): ${truncateCodeUnits(candidateUrl, 160)} (${buffer.length} bytes)`)
           }
           options.logger?.debug?.(`[qq-media] direct download ok${label}: ${buffer.length} bytes in ${Date.now() - startedAt}ms`)
           return buffer
@@ -328,8 +384,11 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
       void response.body?.cancel?.().catch?.(() => {})
       lastError = new Error(`Download failed: ${response.status} ${response.statusText}`)
       // 只有鉴权类拒绝值得补 Referer 再试一次
-      if (response.status !== 401 && response.status !== 403)
-        break
+      if ((response.status === 401 || response.status === 403) && !authRetried) {
+        authRetried = true
+        continue
+      }
+      break
     }
 
     const canFallback = cIdx + 1 < candidates.length

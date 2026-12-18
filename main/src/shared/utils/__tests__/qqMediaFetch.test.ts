@@ -103,4 +103,49 @@ describe('qqMediaFetch', () => {
     })).rejects.toThrow(/timed out/i)
     expect(cancelStalled).toHaveBeenCalledTimes(1)
   })
+
+  it('caps per-attempt timeout and retries TimeoutError / stalled readBody onto a healthy connection', async () => {
+    const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+    let calls = 0
+    const fetchImpl = mock(async (_input: any, init?: RequestInit) => {
+      calls += 1
+      if (calls === 1) {
+        // 模拟黑洞 CDN 节点：直到 abort/timeout 也不回包
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err: any = new Error('The operation timed out.')
+            err.name = 'TimeoutError'
+            reject(err)
+          })
+        })
+      }
+      if (calls === 2) {
+        // 模拟响应头返回 200 但 body 流卡死
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers(),
+          body: {
+            getReader: () => ({
+              read: () => new Promise(() => {}),
+              cancel: mock().mockResolvedValue(undefined),
+              releaseLock: () => {},
+            }),
+            cancel: mock().mockResolvedValue(undefined),
+          },
+        }
+      }
+      return new Response(gifBytes, { status: 200, headers: { 'content-type': 'image/gif' } })
+    })
+
+    const mface = 'https://gxh.vip.qq.com/club/item/parcel/item/fd/fd67a6ef7b0e69143d2389de910c6f28/raw300.gif'
+    const result = await fetchQqMedia(mface, {
+      fetchImpl: fetchImpl as any,
+      timeoutMs: 9_000,
+    })
+
+    expect(calls).toBe(3)
+    expect(result).toEqual(gifBytes)
+  }, 12_000)
 })

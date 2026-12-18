@@ -71,8 +71,12 @@ export async function resolveQqMedia(
     }
     catch (error) {
       failures.push(`direct: ${errorMessage(error)}`)
+      const hasFallback = Boolean(resolveNapCatFileId(data))
+        || [data.file, data.url, data.path].some(v => typeof v === 'string' && v.startsWith('/'))
       logger?.warn?.(
-        `[${kind}] direct download failed after ${Date.now() - startedAt}ms (${describeMediaSource(data)}), falling back to NapCat get_file`,
+        hasFallback
+          ? `[${kind}] direct download failed after ${Date.now() - startedAt}ms (${describeMediaSource(data)}), falling back to NapCat get_file`
+          : `[${kind}] direct download failed after ${Date.now() - startedAt}ms (${describeMediaSource(data)})`,
       )
     }
   }

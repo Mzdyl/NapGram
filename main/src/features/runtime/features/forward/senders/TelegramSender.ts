@@ -1064,6 +1064,73 @@ export class TelegramSender {
   }
 
   /**
+   * 尝试在拉取远端媒体之前直接命中本地成品缓存（`qq-gif-*.mp4` / `qq-sticker-*.webp`）：
+   * 同一张商城表情已经转码落盘时直接复用，避免无意义请求抖动的腾讯 CDN。
+   */
+  private async trySendCachedStickerOrAnimation(
+    chat: any,
+    content: MessageContent,
+    captionText: any,
+    sendMediaWithTtlRetry: (input: any) => Promise<any>,
+    qqMsgId?: string,
+  ): Promise<any | undefined> {
+    const data: any = (content as any).data || {}
+    const keySource = data.file ?? data.url
+    if (!keySource || !env.CACHE_DIR)
+      return undefined
+
+    const stickerLike = content.type === 'sticker' || data.isSticker === true
+    const isSpoiler = data.isSpoiler === true
+    const gifKey = qqMediaCacheKey('qq-gif', keySource)
+    if (gifKey && !isSpoiler) {
+      const cachedMp4 = await this.stickerCache.get(gifKey, '.mp4')
+      if (cachedMp4 && cachedMp4.length > 0) {
+        try {
+          this.logger.debug(`[Forward] QQ animation cache hit before download (${cachedMp4.length}B): ${gifKey}`)
+          return await sendMediaWithTtlRetry({
+            type: 'video',
+            isAnimated: true,
+            file: cachedMp4,
+            fileName: 'animation.mp4',
+            fileMime: 'video/mp4',
+            supportsStreaming: false,
+          })
+        }
+        catch (err) {
+          this.logger.warn(err, `[Forward] Cached qq-gif send failed, falling back to normal download (QQ msg ${qqMsgId || ''})`)
+        }
+      }
+    }
+
+    if (stickerLike && !captionText && data.isAnimated !== true && !isSpoiler) {
+      const stickerKey = qqMediaCacheKey('qq-sticker', keySource)
+      if (stickerKey) {
+        const cachedWebp = await this.stickerCache.get(stickerKey, '.webp')
+        if (cachedWebp && cachedWebp.length > 0) {
+          try {
+            const sticker: any = {
+              type: 'sticker',
+              file: cachedWebp,
+              fileName: 'sticker.webp',
+              fileMime: 'image/webp',
+            }
+            const emoji = this.pickStickerEmoji(data)
+            if (emoji)
+              sticker.alt = emoji
+            this.logger.debug(`[Forward] QQ sticker cache hit before download (${cachedWebp.length}B): ${stickerKey}`)
+            return await sendMediaWithTtlRetry(sticker)
+          }
+          catch (err) {
+            this.logger.warn(err, `[Forward] Cached qq-sticker send failed, falling back to normal download (QQ msg ${qqMsgId || ''})`)
+          }
+        }
+      }
+    }
+
+    return undefined
+  }
+
+  /**
    * 静态贴纸的 webp 字节：先查 `CACHE_DIR/qq-sticker-<id>.webp`，命中就**一次编码都不跑**。
    *
    * 键来自 NapCat 的 `elem.file`（md5/uuid：同一条表情重复转发是同一串）。取不到稳定键
@@ -1274,24 +1341,9 @@ export class TelegramSender {
     captionAboveMedia: boolean = false,
   ) {
     const commonParams: any = telegramSend.applyTelegramReplyTo({}, this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId))
-    let fileSrc: any
-
-    try {
-      fileSrc = await this.fileNormalizer.resolveMediaInput(content, this.instance?.tgBot?.downloadMedia?.bind(this.instance.tgBot))
-    }
-    catch (err) {
-      if (isMediaFetchError(err)) {
-        return await this.sendMediaFailureNotice(chat, content, commonParams, err, qqMsgId, captionInput, onNoticeSent)
-      }
-      this.logger.warn(`Failed to process media, fallback to placeholder: ${errorMessage(err)}`)
-      fileSrc = (content as any).data?.file || (content as any).data?.url
-    }
-
-    if (typeof fileSrc === 'string' && fileSrc.startsWith('/')) {
-      this.logger.debug(`Using local file path for mtcute: ${fileSrc}`)
-      const fileName = basename(fileSrc);
-      (content as any).data.fileName = fileName
-    }
+    const ttlSeconds = env.TG_MEDIA_TTL_SECONDS && env.TG_MEDIA_TTL_SECONDS > 0 ? env.TG_MEDIA_TTL_SECONDS : undefined
+    // mtcute 0.32.7 没有 animation 类型：动图是 video+isAnimated，TTL 走 video
+    const ttlAllowedTypes = new Set(['photo', 'video', 'voice'])
 
     // caption = 用户正文（卡片落地后昵称只在卡片上；卡片失败时 takeCaption 已把文字头并进来）。
     // 只在媒体上挂纯文本 —— 带 web preview 的富头卡片塞进 caption 会变成一张超大卡片。
@@ -1307,6 +1359,78 @@ export class TelegramSender {
         formattingParams = params
         this.logger.debug(`Using caption for media: ${typeof text === 'string' ? text : text.text}`)
       }
+    }
+
+    const params: any = {
+      ...commonParams,
+      ...formattingParams,
+      caption: captionText, // 昵称 + 正文与媒体同一条消息
+      // 仅在「文字在前」或「昵称退回文字头」时置顶 caption。mtcute 这个名字不统一：
+      // sendMedia 的这个参数叫 `invert`（send-media.d.ts:44，实现里映射到 TL 的 invertMedia，
+      // send-media.js:63），sendMediaGroup 那边才叫 `invertMedia`。写错就静默失效。
+      ...(captionText && captionAboveMedia ? { invert: true } : {}),
+    }
+
+    const sendMediaWithTtlRetry = async (input: any) => {
+      if (ttlSeconds && typeof input?.type === 'string' && ttlAllowedTypes.has(input.type)) {
+        input.ttlSeconds = ttlSeconds
+      }
+      try {
+        // mtcute handles string (path) and Uint8Array automatically
+        return await chat.client.sendMedia(chat.id, input, params)
+      }
+      catch (e) {
+        if (input?.ttlSeconds) {
+          this.logger.warn(e, 'sendMedia failed with ttlSeconds, retrying without ttlSeconds')
+          delete input.ttlSeconds
+          return await chat.client.sendMedia(chat.id, input, params)
+        }
+        throw e
+      }
+    }
+
+    const isStickerLike = content.type === 'sticker'
+      || (content.type === 'image' && (content as any).data?.isSticker === true)
+    if (isStickerLike) {
+      const cachedSent = await this.trySendCachedStickerOrAnimation(
+        chat,
+        content,
+        captionText,
+        sendMediaWithTtlRetry,
+        qqMsgId,
+      )
+      if (cachedSent)
+        return cachedSent
+    }
+
+    let fileSrc: any
+
+    try {
+      fileSrc = await this.fileNormalizer.resolveMediaInput(content, this.instance?.tgBot?.downloadMedia?.bind(this.instance.tgBot))
+    }
+    catch (err) {
+      if (isMediaFetchError(err)) {
+        if (!isStickerLike && content.type === 'image') {
+          const cachedSent = await this.trySendCachedStickerOrAnimation(
+            chat,
+            content,
+            captionText,
+            sendMediaWithTtlRetry,
+            qqMsgId,
+          )
+          if (cachedSent)
+            return cachedSent
+        }
+        return await this.sendMediaFailureNotice(chat, content, commonParams, err, qqMsgId, captionInput, onNoticeSent)
+      }
+      this.logger.warn(`Failed to process media, fallback to placeholder: ${errorMessage(err)}`)
+      fileSrc = (content as any).data?.file || (content as any).data?.url
+    }
+
+    if (typeof fileSrc === 'string' && fileSrc.startsWith('/')) {
+      this.logger.debug(`Using local file path for mtcute: ${fileSrc}`)
+      const fileName = basename(fileSrc);
+      (content as any).data.fileName = fileName
     }
 
     try {
@@ -1440,38 +1564,6 @@ export class TelegramSender {
       }
 
       if (chain.length > 0) {
-        const ttlSeconds = env.TG_MEDIA_TTL_SECONDS && env.TG_MEDIA_TTL_SECONDS > 0 ? env.TG_MEDIA_TTL_SECONDS : undefined
-        // mtcute 0.32.7 没有 animation 类型：动图是 video+isAnimated，TTL 走 video
-        const ttlAllowedTypes = new Set(['photo', 'video', 'voice'])
-
-        const params: any = {
-          ...commonParams,
-          ...formattingParams,
-          caption: captionText, // 昵称 + 正文与媒体同一条消息
-          // 仅在「文字在前」或「昵称退回文字头」时置顶 caption。mtcute 这个名字不统一：
-          // sendMedia 的这个参数叫 `invert`（send-media.d.ts:44，实现里映射到 TL 的 invertMedia，
-          // send-media.js:63），sendMediaGroup 那边才叫 `invertMedia`。写错就静默失效。
-          ...(captionText && captionAboveMedia ? { invert: true } : {}),
-        }
-
-        const sendMediaWithTtlRetry = async (input: any) => {
-          if (ttlSeconds && typeof input?.type === 'string' && ttlAllowedTypes.has(input.type)) {
-            input.ttlSeconds = ttlSeconds
-          }
-          try {
-            // mtcute handles string (path) and Uint8Array automatically
-            return await chat.client.sendMedia(chat.id, input, params)
-          }
-          catch (e) {
-            if (input?.ttlSeconds) {
-              this.logger.warn(e, 'sendMedia failed with ttlSeconds, retrying without ttlSeconds')
-              delete input.ttlSeconds
-              return await chat.client.sendMedia(chat.id, input, params)
-            }
-            throw e
-          }
-        }
-
         let sentMsg: any
         const failures: Array<{ label: string, error: any }> = []
         for (const step of chain) {
