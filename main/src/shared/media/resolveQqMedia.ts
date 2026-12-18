@@ -12,7 +12,7 @@ import {
   resolveNapCatFileId,
 } from '../utils/qqMediaFetch.js'
 import { errorMessage } from '../utils/errors.js'
-import { mediaFileCodeCandidates } from '../utils/napcatMedia.js'
+import { isNapCatThumbnailPath, mediaFileCodeCandidates, napCatVideoOriCandidates } from '../utils/napcatMedia.js'
 import { downloadMediaDirect } from './download.js'
 import { fetchMediaByCode, fetchNapCatFileById, findReadableNapCatPath } from './napcat.js'
 
@@ -100,9 +100,16 @@ export async function resolveQqMedia(
 
   // ② 本地可读路径：先原样读，再按 `NAPCAT_NT_DATA_MOUNT` 换前缀读
   //    （NapCat 与 NapGram 共卷时命中；未挂载时这里必然失败，直接进 ③）
+  const thumbCandidates: string[] = []
   for (const candidate of [data.file, data.url, data.path]) {
     if (typeof candidate !== 'string' || !candidate.startsWith('/'))
       continue
+    // 绝不把 NapCat 缩略图（如 Video/.../Thumb/<hash>_0.png 或 File/Thumb/..._750.jpg）直接当本体读出
+    if (isNapCatThumbnailPath(candidate)) {
+      thumbCandidates.push(candidate)
+      failures.push(`local: ${candidate} skipped (thumbnail path)`)
+      continue
+    }
     const readable = await findReadableNapCatPath(candidate, deps)
     if (readable)
       return readable
@@ -118,6 +125,16 @@ export async function resolveQqMedia(
       const found = await fetchMediaByCode(client, kind, code, failures, deps)
       if (found)
         return found
+    }
+    // 兜底：get_file 也拿不到时，尝试从视频缩略图路径推导同目录 Ori/<hash>.mp4
+    if (kind === 'video') {
+      for (const thumb of thumbCandidates) {
+        for (const oriCandidate of napCatVideoOriCandidates(thumb)) {
+          const readableOri = await findReadableNapCatPath(oriCandidate, deps)
+          if (readableOri)
+            return readableOri
+        }
+      }
     }
   }
   else {

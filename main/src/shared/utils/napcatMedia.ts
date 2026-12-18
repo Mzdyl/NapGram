@@ -21,6 +21,29 @@ const NT_DATA_MARKER = '/nt_data/'
 /** NapCat 把 QQ 数据放在这个前缀下（`/app/.config/QQ/nt_qq_*`）。 */
 const NAPCAT_QQ_PREFIX = '/app/.config/QQ'
 
+/** NapCat 容器内的缩略图目录/命名（如 `nt_data/Video/2026-12/Thumb/xxx_0.png` 或 `nt_data/File/Thumb/xxx_750.jpg`），绝非媒体本体。 */
+export function isNapCatThumbnailPath(value: unknown): boolean {
+  if (typeof value !== 'string')
+    return false
+  const normalized = value.trim().replace(/\\/g, '/')
+  if (!normalized)
+    return false
+  if (/\/(?:Thumb|ThumbTemp|\.thumb)\//i.test(normalized))
+    return true
+  return /\/nt_data\/Video\//i.test(normalized) && /_\d+\.(?:png|jpe?g|webp)$/i.test(normalized)
+}
+
+/** 若是视频缩略图路径（`.../nt_data/Video/<月>/Thumb/<hash>_0.png`），推导出同目录下的原视频候选路径（`.../Ori/<hash>.mp4`）。 */
+export function napCatVideoOriCandidates(thumbPath: unknown): string[] {
+  if (typeof thumbPath !== 'string')
+    return []
+  const normalized = thumbPath.trim().replace(/\\/g, '/')
+  const match = /^(.*\/nt_data\/Video\/[^/]+)\/(?:Thumb|ThumbTemp)\/([0-9A-Za-z]{16,})(?:_\d+)?\.(?:png|jpe?g|webp)$/i.exec(normalized)
+  if (!match)
+    return []
+  return [`${match[1]}/Ori/${match[2]}.mp4`]
+}
+
 /**
  * 挂载点：`NAPCAT_NT_DATA_MOUNT` 优先（可指向 bind 或命名卷），否则用默认值。
  * 未挂载时这里只是「多试一次读不到」，不会让链路失败。

@@ -23,7 +23,8 @@ const fileIOMocks = {
   readBytes: mock(),
   write: mock(),
 }
-mock.module('@napgram/runtime-kit', () => ({ runtimeFileIO: fileIOMocks }))
+const actualRuntimeKit = await import('@napgram/runtime-kit')
+mock.module('@napgram/runtime-kit', () => ({ ...actualRuntimeKit, runtimeFileIO: fileIOMocks }))
 
 class TransformerMock {
   constructor(_input: Uint8Array) {}
@@ -238,5 +239,40 @@ describe('mediaFeature / QQ 视频取字节', () => {
 
     expect(bytesToUtf8(result as Uint8Array)).toBe('guessed-video')
     expect(qqClient.callApiWithOptions.mock.calls[0][1]).toEqual({ file: VIDEO_CODE })
+  })
+
+  it('⑤ 本地挂载目录里只有缩略图时绝不把 Thumb png 当视频返回，改从 Ori 或 get_file 取本体', async () => {
+    const MOUNTED_THUMB = '/app/napcat-data/Video/2026-11/Thumb/9b76719cfc54f68039e0a9218c4b2fc8_0.png'
+    fileIOMocks.access.mockImplementation(async (path: string) => {
+      if (path === MOUNTED_THUMB)
+        return undefined
+      throw new Error('ENOENT')
+    })
+    qqClient.callApiWithOptions.mockResolvedValue({
+      file: VIDEO_BODY,
+      url: 'https://multimedia.nt.qq.com.cn/download?fileid=real-video',
+    })
+    ;(globalThis.fetch as any).mockResolvedValue(okResponse(new TextEncoder().encode('real-video-bytes')))
+
+    const result = await mediaFeature.processVideo({
+      type: 'video',
+      data: { file: VIDEO_THUMB, path: VIDEO_THUMB },
+    })
+
+    expect(bytesToUtf8(result as Uint8Array)).toBe('real-video-bytes')
+    expect(result).not.toBe(MOUNTED_THUMB)
+
+    // 当 get_file 也失败但同目录 Ori/<hash>.mp4 已挂载可读时，自动推导出 Ori 视频路径
+    qqClient.callApiWithOptions.mockRejectedValue(new Error('get_file timeout'))
+    fileIOMocks.access.mockImplementation(async (path: string) => {
+      if (path === MOUNTED_THUMB || path === MOUNTED_VIDEO_BODY)
+        return undefined
+      throw new Error('ENOENT')
+    })
+    const oriResult = await mediaFeature.processVideo({
+      type: 'video',
+      data: { file: VIDEO_THUMB, path: VIDEO_THUMB },
+    })
+    expect(oriResult).toBe(MOUNTED_VIDEO_BODY)
   })
 })

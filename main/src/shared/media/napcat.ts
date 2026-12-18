@@ -4,6 +4,7 @@ import { runtimeFileIO } from '@napgram/runtime-kit'
 import {
   bytesFromBase64,
   describeNapCatResponse,
+  isNapCatThumbnailPath,
   looksLikeStillImage,
   mediaFileCodeCandidates,
   napCatMediaPathCandidates,
@@ -171,7 +172,7 @@ export async function sourceFromNapCatResponse(
     if (typeof value !== 'string' || !value.startsWith('/'))
       continue
     // 缩略图目录/命名不进视频候选：`.../Thumb/xxx_0.png` 不是视频本体
-    if (kind === 'video' && (/\/Thumb\//i.test(value) || /_\d+\.(?:png|jpe?g|webp)$/i.test(value))) {
+    if (kind === 'video' && isNapCatThumbnailPath(value)) {
       failures.push(`${label}: ${key}=${value} is a thumbnail, not the video body`)
       continue
     }
@@ -241,6 +242,10 @@ export async function fetchMediaByCode(
     const local = streamed?.path
     if (!local || typeof local !== 'string')
       return undefined
+    if (kind === 'video' && isNapCatThumbnailPath(local)) {
+      failures.push(`${label}: stream returned thumbnail path (${local}), not the video body`)
+      return undefined
+    }
     try {
       const readable = (await findReadableNapCatPath(local, deps)) ?? local
       const bytes = await readLocalFileBytesWithLimit(fileIO, readable)
@@ -392,8 +397,8 @@ export async function fetchNapCatFileById(
             }
           }
 
-          // 本地路径（兼容跨容器挂载路径映射）
-          if (typeof fileUrl === 'string' && fileUrl.startsWith('/')) {
+          // 本地路径（兼容跨容器挂载路径映射；忽略 Thumb 缩略图避免把预览图当成文件/视频本体）
+          if (typeof fileUrl === 'string' && fileUrl.startsWith('/') && !isNapCatThumbnailPath(fileUrl)) {
             const readable = await findReadableNapCatPath(fileUrl, deps)
             if (readable) {
               try {

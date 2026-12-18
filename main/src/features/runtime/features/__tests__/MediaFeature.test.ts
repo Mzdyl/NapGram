@@ -8,7 +8,8 @@ const fileIOMocks = {
   readBytes: mock(),
   write: mock(),
 }
-mock.module('@napgram/runtime-kit', () => ({ runtimeFileIO: fileIOMocks }))
+const actualRuntimeKit = await import('@napgram/runtime-kit')
+mock.module('@napgram/runtime-kit', () => ({ ...actualRuntimeKit, runtimeFileIO: fileIOMocks }))
 const nativeImageMocks = {
   constructor: mock(),
   metadataSync: mock().mockReturnValue({ width: 100, height: 100 }),

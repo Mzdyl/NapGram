@@ -3,10 +3,12 @@ import {
   bytesFromBase64,
   DEFAULT_NAPCAT_MEDIA_MOUNT,
   describeNapCatResponse,
+  isNapCatThumbnailPath,
   looksLikeStillImage,
   MAX_BASE64_DECODED_BYTES,
   mediaFileCodeCandidates,
   napCatMediaPathCandidates,
+  napCatVideoOriCandidates,
   pickBase64FromResponse,
 } from '../napcatMedia.js'
 
@@ -96,5 +98,14 @@ describe('base64 / 回包摘要', () => {
     expect(looksLikeStillImage(new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0]))).toBe(true)
     expect(looksLikeStillImage(new Uint8Array([0x00, 0x00, 0x00, 0x18]))).toBe(false)
     expect(looksLikeStillImage(undefined)).toBe(false)
+  })
+
+  it('识别 NapCat File/Thumb 与 Video/Thumb 缩略图路径并推导 Ori/<hash>.mp4', () => {
+    expect(isNapCatThumbnailPath(VIDEO_THUMB)).toBe(true)
+    expect(isNapCatThumbnailPath('/app/.config/QQ/nt_qq_1/nt_data/File/Thumb/719d75d1b8816c7a_750.jpg')).toBe(true)
+    expect(isNapCatThumbnailPath('/app/.config/QQ/nt_qq_1/nt_data/Video/2026-12/Ori/9b76719cfc54f68039e0a9218c4b2fc8.mp4')).toBe(false)
+    expect(napCatVideoOriCandidates(VIDEO_THUMB)).toEqual([
+      '/app/.config/QQ/nt_qq_63c2c0f8/nt_data/Video/2026-11/Ori/9b76719cfc54f68039e0a9218c4b2fc8.mp4',
+    ])
   })
 })

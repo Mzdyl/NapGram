@@ -7,6 +7,7 @@ import type { NormalizedFile } from './FileNormalizer.js'
 import type { SelfAtMentionTarget, TelegramMentionEntity } from '../utils/render.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import { errorMessage } from '../../../../../shared/utils/errors.js'
+import { looksLikeStillImage } from '../../../../../shared/utils/napcatMedia.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import {
   describeMediaSource,
@@ -1520,6 +1521,10 @@ export class TelegramSender {
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, fileName || 'video.mp4')
         if (!normalized)
           return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId, captionInput, onNoticeSent)
+        if (looksLikeStillImage(normalized.data) || normalized.fileMime?.startsWith('image/')) {
+          this.logger.warn(`[Forward] refused to send still thumbnail as video (qqMsgId=${qqMsgId || ''}, name=${normalized.fileName}, mime=${normalized.fileMime || ''})`)
+          return await this.sendMediaFailureNotice(chat, content, commonParams, mediaUnavailableError(content, 'video'), qqMsgId, captionInput, onNoticeSent)
+        }
         chain.push({
           label: 'video',
           build: () => ({
@@ -1542,8 +1547,14 @@ export class TelegramSender {
       else if (content.type === 'file') {
         const filename = (content as any).data.filename
         const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, filename || 'file')
-        if (!normalized) {
-          this.logger.warn(`File source not available, sending placeholder. src=${fileSrc}`)
+        const isVideoFilename = typeof filename === 'string' && /\.(?:mp4|mov|mkv|webm|avi|flv|m4v)$/i.test(filename)
+        const isStillThumbnail = normalized && (looksLikeStillImage(normalized.data) || normalized.fileMime?.startsWith('image/'))
+        if (!normalized || (isVideoFilename && isStillThumbnail)) {
+          this.logger.warn(
+            isStillThumbnail
+              ? `[Forward] refused to send thumbnail image for video file ${filename} (src=${fileSrc})`
+              : `File source not available, sending placeholder. src=${fileSrc}`,
+          )
           try {
             // 降级也要保住昵称和正文：它们本来在 caption 上，媒体没了不能一起消失
             await chat.sendMessage([captionInput?.trim(), `[文件不可用] ${filename || ''}`.trim()].filter(Boolean).join('\n'), commonParams)

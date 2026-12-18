@@ -5,6 +5,7 @@ import { toTelegramAnimationMp4 } from '@napgram/media-kit'
 import { qqMediaCacheKey } from '../../../../../shared/media/cache.js'
 import { telegramSend } from '../../../../../shared/utils/index.js'
 import { errorMessage } from '../../../../../shared/utils/errors.js'
+import { looksLikeStillImage } from '../../../../../shared/utils/napcatMedia.js'
 import { basename } from '../../../../../shared/utils/path.js'
 import {
   AUDIO_FETCH_FAILED_TEXT,
@@ -163,6 +164,12 @@ export class MediaSender {
         // send them as an animated video; fall back to a still frame.
         let input: any
         if (media.type === 'video') {
+          if (looksLikeStillImage(normalized.data) || normalized.fileMime?.startsWith('image/')) {
+            const reason = `thumbnail image rejected as video (${normalized.fileName})`
+            this.logger.warn(`[Forward] media group video item rejected for QQ msg ${qqMsgId || ''}: ${reason}`)
+            failedItems.push({ content: media, reason })
+            continue
+          }
           input = { type: 'video', file: normalized.data, fileName: normalized.fileName }
         }
         else if (isGif) {

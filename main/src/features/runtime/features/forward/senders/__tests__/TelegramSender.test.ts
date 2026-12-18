@@ -1876,6 +1876,40 @@ describe('telegramSender / 图片取不到时必须可见', () => {
     expect(chat.sendMessage).not.toHaveBeenCalled()
     expect(extractSentTelegramMessages(sent).map((m: any) => m.id)).toContain(7001)
   })
+
+  it('refuses still thumbnail bytes when forwarding video or .mp4 file segments', async () => {
+    chat.sendMessage.mockReset()
+    chat.sendMessage.mockResolvedValue({ id: 7002 })
+    chat.client.sendMedia.mockReset()
+
+    const sender = new TelegramSender(instance)
+    const jpegThumb = new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+    spyOn((sender as any).fileNormalizer, 'resolveMediaInput').mockResolvedValue(jpegThumb)
+    spyOn((sender as any).fileNormalizer, 'normalizeInputFile').mockResolvedValue({
+      data: jpegThumb,
+      fileName: 'thumb.jpg',
+      fileMime: 'image/jpeg',
+    })
+
+    await sender.sendToTelegram(chat, {
+      id: 'v-thumb-1',
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'video', data: { file: 'abc.mp4' } }],
+    } as any, { qqChatType: 'private' }, undefined, '00')
+
+    expect(chat.client.sendMedia).not.toHaveBeenCalled()
+    expect(chat.sendMessage).toHaveBeenCalledWith('[视频获取失败]', expect.any(Object))
+
+    chat.sendMessage.mockClear()
+    await sender.sendToTelegram(chat, {
+      id: 'f-thumb-1',
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'file', data: { filename: 'gemini_generated_video_aef57dfb.mp4', file: 'gemini_generated_video_aef57dfb.mp4' } }],
+    } as any, { qqChatType: 'private' }, undefined, '00')
+
+    expect(chat.client.sendMedia).not.toHaveBeenCalled()
+    expect(chat.sendMessage).toHaveBeenCalledWith('[文件不可用] gemini_generated_video_aef57dfb.mp4', expect.any(Object))
+  })
 })
 
 /**

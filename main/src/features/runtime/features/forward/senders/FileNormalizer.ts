@@ -2,6 +2,7 @@ import type { MessageContent } from '@napgram/message-kit'
 import type { MediaFeatureSource } from './mediaSource.js'
 import { concatBytes } from '../../../../../shared/utils/binary.js'
 import { errorMessage } from '../../../../../shared/utils/errors.js'
+import { isNapCatThumbnailPath } from '../../../../../shared/utils/napcatMedia.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
 import {
   detectMediaType,
@@ -205,11 +206,11 @@ export class FileNormalizer {
       const fileName = contentData.filename || 'file'
       const originalLocal = contentData.file
 
-      // 优先本地可读路径（已挂载 temp 卷 / nt_data 卷时可命中）
-      if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/'))
+      // 优先本地可读路径（已挂载 temp 卷 / nt_data 卷时可命中；缩略图目录绝不当成文件本体）
+      if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/') && !isNapCatThumbnailPath(contentData.file))
         fileSrc = await findReadableNapCatPath(contentData.file, { fileIO: this.fileIO })
 
-      // 优先远程 URL（NapCat raw_message 中的真实链接）
+      // 优先远程 URL（NapCat raw_message 中的真实链接；本地 Thumb 缩略图路径绝不覆盖 file_id 拉取）
       if (!fileSrc && contentData.url) {
         if (/^https?:\/\//.test(contentData.url)) {
           try {
@@ -219,7 +220,7 @@ export class FileNormalizer {
             this.logger.warn(err, `Failed to download file via url=${contentData.url}, try next fallback`)
           }
         }
-        else {
+        else if (!isNapCatThumbnailPath(contentData.url)) {
           fileSrc = contentData.url // 可能是本地路径
         }
       }
@@ -228,15 +229,17 @@ export class FileNormalizer {
       if (!fileSrc && fileId && media?.fetchFileById) {
         const fetched = await media.fetchFileById(fileId)
         if (fetched) {
-          fileSrc = fetched.buffer || fetched.path || fetched.url
+          const candidate = fetched.buffer || (!isNapCatThumbnailPath(fetched.path) ? fetched.path : undefined) || fetched.url
+          if (candidate)
+            fileSrc = candidate
         }
         else {
           this.logger.warn(`fetchFileById returned empty for fileId=${fileId}`)
         }
       }
 
-      // 退回：file 字段（可能是本地路径）
-      if (!fileSrc && contentData.file) {
+      // 退回：file 字段（可能是本地路径；跳过缩略图路径）
+      if (!fileSrc && contentData.file && !isNapCatThumbnailPath(contentData.file)) {
         fileSrc = contentData.file
       }
 
@@ -250,8 +253,10 @@ export class FileNormalizer {
         && media?.fetchFileById
       ) {
         const fetched = await media.fetchFileById(fileSrc)
-        if (fetched)
-          fileSrc = fetched.buffer || fetched.path || fetched.url || fileSrc
+        if (fetched) {
+          const candidate = fetched.buffer || (!isNapCatThumbnailPath(fetched.path) ? fetched.path : undefined) || fetched.url
+          fileSrc = candidate || fileSrc
+        }
       }
 
       // 本地路径不可读时，再尝试 NapCat get_file/file_id 兜底
@@ -263,7 +268,9 @@ export class FileNormalizer {
           this.logger.warn(`Local file missing, try fetchFileById. path=${fileSrc}, fileId=${fileId}`)
           const fetched = await media.fetchFileById(fileId)
           if (fetched) {
-            fileSrc = fetched.buffer || fetched.path || fetched.url || fileSrc
+            const candidate = fetched.buffer || (!isNapCatThumbnailPath(fetched.path) ? fetched.path : undefined) || fetched.url
+            if (candidate)
+              fileSrc = candidate
           }
           else {
             this.logger.warn(`fetchFileById returned empty for fileId=${fileId}`)
@@ -271,8 +278,8 @@ export class FileNormalizer {
         }
       }
 
-      // 如果远程/兜底依然失败，保留原始本地路径作为最后尝试
-      if (!fileSrc && originalLocal) {
+      // 如果远程/兜底依然失败，保留原始非缩略图本地路径作为最后尝试
+      if (!fileSrc && originalLocal && !isNapCatThumbnailPath(originalLocal)) {
         fileSrc = originalLocal
       }
 

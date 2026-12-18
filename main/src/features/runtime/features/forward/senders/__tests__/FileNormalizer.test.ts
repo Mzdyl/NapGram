@@ -212,6 +212,26 @@ describe('fileNormalizer', () => {
       const content = { type: 'image', data: { url: 'http://e.com/i.jpg' } } as any
       expect(await normNoMedia.resolveMediaInput(content)).toBe('http://e.com/i.jpg')
     })
+
+    it('skips NapCat File/Thumb thumbnail path in file.url and fetches real video via fetchFileById', async () => {
+      const thumbUrl = '/app/.config/QQ/nt_qq_1d82862/nt_data/File/Thumb/719d75d1b8816c7add181ed18820284b_750.jpg'
+      accessSpy.mockResolvedValue(undefined)
+      mediaFeature.fetchFileById.mockResolvedValue({ buffer: bytesFromUtf8('real-mp4-video') })
+
+      const content = {
+        type: 'file',
+        data: {
+          file: 'gemini_generated_video_aef57dfb.mp4',
+          filename: 'gemini_generated_video_aef57dfb.mp4',
+          fileId: 'real-file-id-123',
+          url: thumbUrl,
+        },
+      } as any
+
+      const result = await normalizer.resolveMediaInput(content)
+      expect(mediaFeature.fetchFileById).toHaveBeenCalledWith('real-file-id-123')
+      expect(bytesToUtf8(result as Uint8Array)).toBe('real-mp4-video')
+    })
   })
 
   describe('isGifMedia', () => {

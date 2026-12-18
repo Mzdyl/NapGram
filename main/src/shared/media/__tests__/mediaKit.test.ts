@@ -27,6 +27,8 @@ mock.module('../../utils/napcatMedia.js', () => ({
   pickBase64FromResponse: (payload: any) => payload?.base64,
   bytesFromBase64: (b64: string) => new Uint8Array(Buffer.from(b64, 'base64')),
   looksLikeStillImage: () => false,
+  isNapCatThumbnailPath: (p: unknown) => typeof p === 'string' && /\/(?:Thumb|ThumbTemp|\.thumb)\//i.test(p),
+  napCatVideoOriCandidates: () => [],
   describeNapCatResponse: () => '{}',
 }))
 
