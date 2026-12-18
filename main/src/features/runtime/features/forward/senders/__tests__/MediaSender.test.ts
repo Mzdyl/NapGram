@@ -655,4 +655,113 @@ describe('mediaSender / 位置坐标系', () => {
     expect(res).toEqual({ id: 202 })
     expect(extractSentTelegramMessages(res)).toHaveLength(2)
   })
+
+  it('sends batches containing non-album items sequentially via sendMedia instead of sendMediaGroup', async () => {
+    const { extractSentTelegramMessages } = await import('../MediaSender.js')
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = {
+      id: 100,
+      client: {
+        sendMediaGroup: mock(),
+        sendMedia: mock()
+          .mockResolvedValueOnce({ id: 301 })
+          .mockResolvedValueOnce({ id: 302 }),
+      },
+    }
+
+    fileNormalizer.normalizeInputFile.mockResolvedValue({ data: 'file', fileName: 'item.gif' })
+    fileNormalizer.isGifMedia
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true)
+    richHeaderBuilder.buildReplyTo
+      .mockReturnValueOnce(77)
+      .mockReturnValue(undefined)
+
+    const res = await sender.sendMediaGroup(
+      chat,
+      [
+        { type: 'image', data: { file: 'img-a' } },
+        { type: 'image', data: { file: 'anim-b.gif' } },
+      ] as any,
+      'mixed caption',
+      77,
+      { id: 1 },
+      'qq-mixed',
+      undefined,
+      undefined,
+      true,
+    )
+
+    expect(chat.client.sendMediaGroup).not.toHaveBeenCalled()
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(chat.client.sendMedia.mock.calls[0][2]).toMatchObject({
+      caption: 'mixed caption',
+      invert: true,
+    })
+    expect(res).toEqual({ id: 301 })
+    expect(extractSentTelegramMessages(res)).toHaveLength(2)
+  })
+
+  it('falls back to sequential sendMedia when sendMediaGroup throws and survives partial item failure', async () => {
+    const { extractSentTelegramMessages } = await import('../MediaSender.js')
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = {
+      id: 100,
+      client: {
+        sendMediaGroup: mock().mockRejectedValue(new Error('400 MEDIA_EMPTY')),
+        sendMedia: mock()
+          .mockResolvedValueOnce({ id: 401 })
+          .mockRejectedValueOnce(new Error('400 MEDIA_EMPTY')),
+      },
+    }
+
+    fileNormalizer.normalizeInputFile.mockResolvedValue({ data: 'file', fileName: 'a.jpg' })
+    fileNormalizer.isGifMedia.mockReturnValue(false)
+    richHeaderBuilder.buildReplyTo.mockReturnValue(undefined)
+
+    const res = await sender.sendMediaGroup(
+      chat,
+      [
+        { type: 'image', data: { file: 'img-a' } },
+        { type: 'image', data: { file: 'img-b' } },
+      ] as any,
+      'caption preserved',
+      undefined,
+      undefined,
+      'qq-fallback',
+    )
+
+    expect(chat.client.sendMediaGroup).toHaveBeenCalledTimes(1)
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(chat.client.sendMedia.mock.calls[0][2]).toMatchObject({ caption: 'caption preserved' })
+    expect(res).toEqual({ id: 401 })
+    expect(extractSentTelegramMessages(res)).toHaveLength(1)
+  })
+
+  it('returns null when sendMediaGroup throws and all sequential sendMedia attempts also fail', async () => {
+    const sender = new MediaSender(fileNormalizer as any, richHeaderBuilder as any)
+    const chat = {
+      id: 100,
+      client: {
+        sendMediaGroup: mock().mockRejectedValue(new Error('400 MEDIA_EMPTY')),
+        sendMedia: mock().mockRejectedValue(new Error('400 MEDIA_EMPTY')),
+      },
+    }
+
+    fileNormalizer.normalizeInputFile.mockResolvedValue({ data: 'file', fileName: 'a.jpg' })
+    fileNormalizer.isGifMedia.mockReturnValue(false)
+    richHeaderBuilder.buildReplyTo.mockReturnValue(undefined)
+
+    const res = await sender.sendMediaGroup(
+      chat,
+      [
+        { type: 'image', data: { file: 'img-a' } },
+        { type: 'image', data: { file: 'img-b' } },
+      ] as any,
+      '',
+    )
+
+    expect(chat.client.sendMedia).toHaveBeenCalledTimes(2)
+    expect(res).toBeNull()
+  })
 })

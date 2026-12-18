@@ -211,6 +211,7 @@ export class MediaSender {
 
     const allSentMessages: any[] = []
     try {
+      const canSendSingle = typeof chat.client?.sendMedia === 'function'
       for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
         const batch = batches[batchIdx]
         const batchReplyTo = batchIdx === 0
@@ -219,33 +220,32 @@ export class MediaSender {
         const batchHasCaption = batchIdx === 0 && Boolean(fullCaption)
         const sendParams: any = telegramSend.applyTelegramReplyTo({}, batchReplyTo)
 
-        if (batch.length === 1 && batches.length > 1 && typeof chat.client?.sendMedia === 'function') {
-          const singleInput = batch[0]
-          const singleParams = {
-            ...sendParams,
-            ...(singleInput.caption
-              ? {
-                  caption: singleInput.caption,
-                  ...(captionAboveMedia ? { invert: true } : {}),
-                }
-              : {}),
-          }
-          let sentSingle: any
-          try {
-            sentSingle = await chat.client.sendMedia(chat.id, singleInput, singleParams)
-          }
-          catch (err) {
-            if (ttlSeconds && singleInput?.ttlSeconds) {
-              this.logger.warn(err, 'sendMedia failed with ttlSeconds, retrying without ttlSeconds')
-              delete singleInput.ttlSeconds
-              sentSingle = await chat.client.sendMedia(chat.id, singleInput, singleParams)
-            }
-            else {
-              throw err
-            }
-          }
+        if (batch.length === 1 && batches.length > 1 && canSendSingle) {
+          const sentSingle = await this.sendSingleMediaWithRetry(
+            chat,
+            batch[0],
+            sendParams,
+            captionAboveMedia,
+            ttlSeconds,
+          )
           if (sentSingle)
             allSentMessages.push(sentSingle)
+          continue
+        }
+
+        // Telegram sendMultiMedia (sendMediaGroup) rejects GIF (isAnimated) and document items with 400 MEDIA_EMPTY
+        if (!batch.every(item => this.isAlbumCompatibleInput(item)) && canSendSingle) {
+          this.logger.debug(`[Forward] QQ message ${qqMsgId || ''} batch ${batchIdx + 1}/${batches.length} contains non-album media, sending sequentially`)
+          const sentSeq = await this.sendBatchSequentially(
+            chat,
+            batch,
+            batchIdx,
+            pair,
+            replyToMsgId,
+            captionAboveMedia,
+            ttlSeconds,
+          )
+          allSentMessages.push(...sentSeq)
           continue
         }
 
@@ -257,16 +257,36 @@ export class MediaSender {
           sentMessages = await chat.client.sendMediaGroup(chat.id, batch, sendParams)
         }
         catch (err) {
+          let activeErr: unknown = err
           if (ttlSeconds) {
             this.logger.warn(err, 'sendMediaGroup failed with ttlSeconds, retrying without ttlSeconds')
             for (const item of batch) {
               if (item && typeof item === 'object')
                 delete item.ttlSeconds
             }
-            sentMessages = await chat.client.sendMediaGroup(chat.id, batch, sendParams)
+            try {
+              sentMessages = await chat.client.sendMediaGroup(chat.id, batch, sendParams)
+            }
+            catch (retryErr) {
+              activeErr = retryErr
+            }
           }
-          else {
-            throw err
+
+          if (sentMessages === undefined) {
+            if (!canSendSingle)
+              throw activeErr
+            this.logger.warn(activeErr, `sendMediaGroup failed for QQ message ${qqMsgId || ''}, falling back to sequential sendMedia`)
+            const sentSeq = await this.sendBatchSequentially(
+              chat,
+              batch,
+              batchIdx,
+              pair,
+              replyToMsgId,
+              captionAboveMedia,
+              ttlSeconds,
+            )
+            allSentMessages.push(...sentSeq)
+            continue
           }
         }
         if (Array.isArray(sentMessages))
@@ -287,6 +307,76 @@ export class MediaSender {
       this.logger.error(err, 'Failed to send Media Group:')
       return null
     }
+  }
+
+  private isAlbumCompatibleInput(item: any): boolean {
+    return item?.type === 'photo' || (item?.type === 'video' && item?.isAnimated !== true)
+  }
+
+  private async sendSingleMediaWithRetry(
+    chat: any,
+    singleInput: any,
+    baseParams: any,
+    captionAboveMedia: boolean,
+    ttlSeconds?: number,
+  ): Promise<any> {
+    const singleParams = {
+      ...baseParams,
+      ...(singleInput?.caption
+        ? {
+            caption: singleInput.caption,
+            ...(captionAboveMedia ? { invert: true } : {}),
+          }
+        : {}),
+    }
+    try {
+      return await chat.client.sendMedia(chat.id, singleInput, singleParams)
+    }
+    catch (err) {
+      if (ttlSeconds && singleInput?.ttlSeconds) {
+        this.logger.warn(err, 'sendMedia failed with ttlSeconds, retrying without ttlSeconds')
+        delete singleInput.ttlSeconds
+        return await chat.client.sendMedia(chat.id, singleInput, singleParams)
+      }
+      throw err
+    }
+  }
+
+  private async sendBatchSequentially(
+    chat: any,
+    batch: any[],
+    batchIdx: number,
+    pair: any,
+    replyToMsgId: number | undefined,
+    captionAboveMedia: boolean,
+    ttlSeconds?: number,
+  ): Promise<any[]> {
+    const sentItems: any[] = []
+    let lastErr: unknown
+    for (let itemIdx = 0; itemIdx < batch.length; itemIdx++) {
+      const itemReplyTo = batchIdx === 0 && itemIdx === 0
+        ? this.richHeaderBuilder.buildReplyTo(pair, replyToMsgId)
+        : this.richHeaderBuilder.buildReplyTo(pair, undefined)
+      const itemParams = telegramSend.applyTelegramReplyTo({}, itemReplyTo)
+      try {
+        const sent = await this.sendSingleMediaWithRetry(
+          chat,
+          batch[itemIdx],
+          itemParams,
+          captionAboveMedia,
+          ttlSeconds,
+        )
+        if (sent)
+          sentItems.push(sent)
+      }
+      catch (err) {
+        lastErr = err
+        this.logger.warn(err, `Sequential sendMedia fallback failed for batch item ${itemIdx + 1}/${batch.length}`)
+      }
+    }
+    if (sentItems.length === 0 && lastErr !== undefined)
+      throw lastErr
+    return sentItems
   }
 
   private splitMediaBatches(mediaInputs: any[]): any[][] {
