@@ -812,7 +812,7 @@ describe('personalSyncService — TG 会话不可访问与成员核对', () => {
     const tgBot = {
       sendText,
       getChat: mock().mockImplementation(async (chatId: number) => ({
-        chat: { title: chatId === -100111 ? 'QQ 群 Active' : '原群标题' },
+        chat: { title: chatId === -100111 ? 'QQ 群 Active' : chatId === -100222 ? 'QQ 群 Active2' : '原群标题' },
         editTitle,
         setProfilePhoto: mock().mockResolvedValue(undefined),
       })),
@@ -822,21 +822,22 @@ describe('personalSyncService — TG 会话不可访问与成员核对', () => {
     const missingFriend = dissolvedPair({ id: 202, qqChatType: 'private', autoCreated: true, qqRoomId: BigInt(99999), tgChatId: BigInt(-100999) })
     const lockedGroup = dissolvedPair({ id: 203, qqChatType: 'group', autoCreated: false, flags: 131072, qqRoomId: BigInt(77777), tgChatId: BigInt(-100777) })
     const activeGroup = dissolvedPair({ id: 204, qqChatType: 'group', autoCreated: true, qqRoomId: BigInt(11111), tgChatId: BigInt(-100111), qqDisplayName: 'Active' })
+    const activeGroup2 = dissolvedPair({ id: 205, qqChatType: 'group', autoCreated: true, qqRoomId: BigInt(22222), tgChatId: BigInt(-100222), qqDisplayName: 'Active2' })
     const reload = mock().mockResolvedValue(undefined)
-    const forwardMap = { getAll: mock().mockReturnValue([manualGroup, missingFriend, lockedGroup, activeGroup]), reload } as any
+    const forwardMap = { getAll: mock().mockReturnValue([manualGroup, missingFriend, lockedGroup, activeGroup, activeGroup2]), reload } as any
     const qqClient = {
       isOnline: mock().mockResolvedValue(true),
-      getGroupList: mock().mockResolvedValue([{ id: '11111', name: 'Active' }]),
+      getGroupList: mock().mockResolvedValue([{ id: '11111', name: 'Active' }, { id: '22222', name: 'Active2' }]),
       getFriendList: mock().mockResolvedValue([{ id: '12345', name: 'AliveFriend' }]),
-      getGroupInfo: mock().mockResolvedValue({ name: 'Active' }),
+      getGroupInfo: mock().mockImplementation(async (id: string) => ({ name: id === '22222' ? 'Active2' : 'Active' })),
     } as any
 
     const service = new PersonalSyncService(instance, forwardMap, qqClient)
     await service.syncAll()
 
-    // 3 dead pairs deleted, active pair kept
+    // 3 dead pairs deleted, active pairs kept (groups processed before private)
     expect(deleteStatements()).toHaveLength(3)
-    expect(deleteStatements().map(q => q.values[0])).toEqual([201, 202, 203])
+    expect(deleteStatements().map(q => q.values[0])).toEqual([201, 203, 202])
     expect(editTitle).toHaveBeenCalledWith('[已解散] 原群标题')
     expect(editTitle).toHaveBeenCalledWith('[已删除好友] 原群标题')
     // lockedGroup (203) had NAME_LOCKED so editTitle was called only twice (for 201 and 202)
@@ -845,19 +846,52 @@ describe('personalSyncService — TG 会话不可访问与成员核对', () => {
     expect(reload).toHaveBeenCalledTimes(1)
   })
 
-  it('skips membership reconciliation if getGroupList returns empty without explicit isOnline() === true', async () => {
-    const pair = dissolvedPair({ id: 301, qqChatType: 'group', autoCreated: true, qqRoomId: BigInt(88888) })
-    const forwardMap = { getAll: mock().mockReturnValue([pair]) } as any
+  it('skips membership reconciliation when getGroupList or getFriendList returns empty even if isOnline() === true', async () => {
+    const groupPair = dissolvedPair({ id: 301, qqChatType: 'group', autoCreated: true, qqRoomId: BigInt(88888) })
+    const friendPair = dissolvedPair({ id: 302, qqChatType: 'private', autoCreated: false, qqRoomId: BigInt(2316954406), tgChatId: BigInt(-1002658577865) })
+    const forwardMap = { getAll: mock().mockReturnValue([groupPair, friendPair]) } as any
     const qqClient = {
+      isOnline: mock().mockResolvedValue(true),
       getGroupList: mock().mockResolvedValue([]),
+      getFriendList: mock().mockResolvedValue([]),
       getGroupInfo: mock().mockResolvedValue({ name: '被解散的群' }),
     } as any
+    const editTitle = mock()
+    const sendText = mock()
     const tgBot = {
-      getChat: mock().mockResolvedValue({ chat: { title: 'QQ 群 被解散的群' }, editTitle: mock(), setProfilePhoto: mock() }),
+      sendText,
+      getChat: mock().mockResolvedValue({ chat: { title: '原标题' }, editTitle, setProfilePhoto: mock() }),
     }
     const service = new PersonalSyncService(personalInstance(tgBot), forwardMap, qqClient)
     await service.syncAll()
 
     expect(deleteStatements()).toHaveLength(0)
+    expect(editTitle).not.toHaveBeenCalledWith(expect.stringContaining('[已'))
+    expect(sendText).not.toHaveBeenCalled()
+  })
+
+  it('triggers mass-deletion circuit breaker when more than 50% of pairs of a kind appear missing', async () => {
+    const p1 = dissolvedPair({ id: 401, qqChatType: 'private', qqRoomId: BigInt(1001), tgChatId: BigInt(-1001) })
+    const p2 = dissolvedPair({ id: 402, qqChatType: 'private', qqRoomId: BigInt(1002), tgChatId: BigInt(-1002) })
+    const p3 = dissolvedPair({ id: 403, qqChatType: 'private', qqRoomId: BigInt(1003), tgChatId: BigInt(-1003) })
+    const p4 = dissolvedPair({ id: 404, qqChatType: 'private', qqRoomId: BigInt(1004), tgChatId: BigInt(-1004) })
+    const forwardMap = { getAll: mock().mockReturnValue([p1, p2, p3, p4]), reload: mock() } as any
+    const qqClient = {
+      isOnline: mock().mockResolvedValue(true),
+      getFriendList: mock().mockResolvedValue([{ id: '1004', name: 'OnlyOneReturned' }]),
+    } as any
+    const editTitle = mock()
+    const sendText = mock()
+    const tgBot = {
+      sendText,
+      getChat: mock().mockResolvedValue({ chat: { title: '好友' }, editTitle, setProfilePhoto: mock() }),
+    }
+    const service = new PersonalSyncService(personalInstance(tgBot), forwardMap, qqClient)
+    await service.syncAll()
+
+    // 3/4 missing (>50%) -> abort batch entirely
+    expect(deleteStatements()).toHaveLength(0)
+    expect(editTitle).not.toHaveBeenCalledWith(expect.stringContaining('[已'))
+    expect(sendText).not.toHaveBeenCalled()
   })
 })

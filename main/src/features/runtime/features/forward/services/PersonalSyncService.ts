@@ -410,13 +410,19 @@ export class PersonalSyncService {
       try {
         const groups = await client.getGroupList()
         if (Array.isArray(groups)) {
-          const canReconcile = groups.length > 0
-            || (typeof client.isOnline === 'function' && (await client.isOnline().catch(() => false)) === true)
-          if (canReconcile) {
+          // NapCat 偶发在 online=true 时异常返回空数组 `[]`（status=ok, retcode=0）。
+          // 空列表绝不能当成「所有群都解散了」，否则会瞬间删光全部群配对。
+          if (groups.length > 0) {
             groupIdSet = new Set(
               groups
                 .map((g: any) => toAbsRoomId(g?.id ?? g?.group_id ?? g?.groupId))
                 .filter(Boolean),
+            )
+          }
+          else {
+            logger.warn(
+              { instanceId: this.instance.id },
+              'Skipping QQ group reconciliation: getGroupList returned empty array',
             )
           }
         }
@@ -431,13 +437,18 @@ export class PersonalSyncService {
       try {
         const friends = await client.getFriendList()
         if (Array.isArray(friends)) {
-          const canReconcile = friends.length > 0
-            || (typeof client.isOnline === 'function' && (await client.isOnline().catch(() => false)) === true)
-          if (canReconcile) {
+          // 与群列表相同：online=true 时 NapCat 仍可能异常返回空好友列表（已实发导致实例 0 私聊配对被清空）。
+          if (friends.length > 0) {
             friendIdSet = new Set(
               friends
                 .map((f: any) => toAbsRoomId(f?.id ?? f?.user_id ?? f?.userId ?? f?.uin))
                 .filter(Boolean),
+            )
+          }
+          else {
+            logger.warn(
+              { instanceId: this.instance.id },
+              'Skipping QQ friend reconciliation: getFriendList returned empty array',
             )
           }
         }
@@ -450,28 +461,62 @@ export class PersonalSyncService {
     if (!groupIdSet && !friendIdSet)
       return deletedIds
 
-    for (const pair of all) {
+    const scopedPairs = all.filter((pair) => {
       if (pair.instanceId !== this.instance.id)
-        continue
+        return false
       const qqChatType = String(pair.qqChatType ?? 'group')
-      if (qqChatType === 'channel')
-        continue
+      return qqChatType !== 'channel' && Boolean(toAbsRoomId(pair.qqRoomId))
+    })
 
+    const totalGroups = scopedPairs.filter(p => String(p.qqChatType ?? 'group') !== 'private').length
+    const totalFriends = scopedPairs.filter(p => String(p.qqChatType ?? 'group') === 'private').length
+
+    const missingGroups: TypedForwardPair[] = []
+    const missingFriends: TypedForwardPair[] = []
+
+    for (const pair of scopedPairs) {
+      const qqChatType = String(pair.qqChatType ?? 'group')
       const absRoomId = toAbsRoomId(pair.qqRoomId)
       if (!absRoomId)
         continue
+      if (qqChatType !== 'private' && groupIdSet && !groupIdSet.has(absRoomId)) {
+        missingGroups.push(pair)
+      }
+      else if (qqChatType === 'private' && friendIdSet && !friendIdSet.has(absRoomId)) {
+        missingFriends.push(pair)
+      }
+    }
 
-      const isMissingGroup = qqChatType !== 'private' && groupIdSet && !groupIdSet.has(absRoomId)
-      const isMissingFriend = qqChatType === 'private' && friendIdSet && !friendIdSet.has(absRoomId)
-      if (!isMissingGroup && !isMissingFriend)
-        continue
+    // 熔断保护：单轮疑似缺失超过该类型总配对数的 50%（且 >= 2）时，高度怀疑协议端返回了残缺列表，
+    // 直接放弃本轮该类型的删除与改名，防止批量误删。
+    const shouldAbortBatch = (kind: 'group' | 'private', missingCount: number, totalCount: number): boolean => {
+      if (missingCount >= 2 && missingCount * 2 > totalCount) {
+        logger.warn(
+          { instanceId: this.instance.id, kind, missingCount, totalCount },
+          `Aborting QQ ${kind} reconciliation: mass-deletion guard triggered (${missingCount}/${totalCount})`,
+        )
+        return true
+      }
+      return false
+    }
 
-      const prefix = isMissingGroup ? '[已解散] ' : '[已删除好友] '
+    const targets: Array<{ pair: TypedForwardPair, kind: 'group' | 'private' }> = []
+    if (!shouldAbortBatch('group', missingGroups.length, totalGroups)) {
+      for (const pair of missingGroups)
+        targets.push({ pair, kind: 'group' })
+    }
+    if (!shouldAbortBatch('private', missingFriends.length, totalFriends)) {
+      for (const pair of missingFriends)
+        targets.push({ pair, kind: 'private' })
+    }
+
+    for (const { pair, kind } of targets) {
+      const prefix = kind === 'group' ? '[已解散] ' : '[已删除好友] '
       await this.prefixReachableTgTitle(pair, prefix)
       const deleted = await this.deleteForwardPairRow(pair)
       if (deleted) {
         deletedIds.add(pair.id)
-        await this.notifyOwnerPairRemoved(pair, isMissingGroup ? 'group' : 'private')
+        await this.notifyOwnerPairRemoved(pair, kind)
       }
     }
 
