@@ -813,7 +813,8 @@ export class ForwardFeature {
    * `TelegramSender` 只负责媒体降级（自己的 `logger.warn`），配对本身和 QQ 侧用户
    * 都不知道发生了什么：CHANNEL_PRIVATE 之类的错误码一到，配对就一直往死目标发。
    * 这里补上另一半：不可重试码 → `markPairDegraded` 落 flags（每 pair 只落一次、
-   * 由 DB 条件保证），并回一条 QQ 文本；同一 pair 5 分钟内只回执一次。
+   * 由 DB 条件保证），并按配对 + 错误码记录告警日志。
+   * 严禁向 QQ 会话/私聊对象主动回发内部错误提示，避免在用户不知情时骚扰对方。
    */
   private async notifyTgSendFailure(pair: ForwardPairRecord, error: unknown): Promise<void> {
     const cause = classifySendFailure(error)
@@ -854,30 +855,8 @@ export class ForwardFeature {
 
     const now = Date.now()
     const last = this.tgSendFailureHintedAt.get(pairKey)
-    if (last !== undefined && now - last < TG_SEND_FAIL_HINT_WINDOW_MS)
-      return
-
-    // 别把「消息过长」这类原因写成「请检查权限」，那会把用户带偏。
-    const hint = cause ?? '可重试错误'
-    const text = `❌ 消息发送到 Telegram 失败（${hint}）`
-      + `${degraded ? '，配对已标记降级' : ''}`
-    try {
-      await this.qqClient.sendMessage(String(pair.qqRoomId), {
-        id: `tg-send-failure-${now}`,
-        platform: 'qq',
-        sender: { id: String(this.qqClient.uin), name: this.qqClient.nickname, isBot: true },
-        chat: {
-          id: String(pair.qqRoomId),
-          type: pair.qqChatType === 'private' ? 'private' : pair.qqChatType === 'channel' ? 'channel' : 'group',
-        },
-        content: [{ type: 'text', data: { text } }],
-        timestamp: now,
-      } as any)
+    if (last === undefined || now - last >= TG_SEND_FAIL_HINT_WINDOW_MS)
       this.tgSendFailureHintedAt.set(pairKey, now)
-    }
-    catch (e) {
-      logger.warn({ error: e, pairId: pair?.id }, '[Forward][QQ->TG] failed to send the QQ-side failure receipt')
-    }
   }
 
   constructor(
@@ -1561,12 +1540,11 @@ export class ForwardFeature {
   }
 
   /**
-   * 「消息算出空正文 → 什么都没发」的 QQ 侧提示。
+   * 「消息算出空正文 → 什么都没发」的告警记录。
    *
-   * 只有 `sendToTelegram` 返回 null 时才走到这里：正常文本 / 媒体 / 合并转发
-   * 都有自己的兜底（占位文本），空正文是唯一「发之前都正常、发之后什么都没有」的情况，
-   * 十有八九是换算/渲染这一侧把内容吃掉了，所以要让发消息的人看见。
-   * 同一配对 5 分钟内只提示一次，避免一串空消息刷屏。
+   * 严禁向 QQ 会话/私聊对象主动回发 `⚠️ 消息内容为空，未发送`：
+   * 桥接内部故障不应在用户不知情的情况下给别人发消息。
+   * 调用方已打印包含 qqMsgId / segmentTypes 的结构化 warn，这里仅做每配对节流记录。
    */
   private async notifyEmptyBodyDropped(pair: ForwardPairRecord): Promise<void> {
     const pairKey = String(pair?.id ?? pair?.qqRoomId ?? 'unknown')
@@ -1574,25 +1552,11 @@ export class ForwardFeature {
     const last = this.emptyBodyHintedAt.get(pairKey)
     if (last !== undefined && now - last < TG_SEND_FAIL_HINT_WINDOW_MS)
       return
-    // 先占窗口：提示发不出去时也不该被同一批消息反复重试。
     this.emptyBodyHintedAt.set(pairKey, now)
-
-    try {
-      await this.qqClient.sendMessage(String(pair.qqRoomId), {
-        id: `empty-body-${now}`,
-        platform: 'qq',
-        sender: { id: String(this.qqClient.uin), name: this.qqClient.nickname, isBot: true },
-        chat: {
-          id: String(pair.qqRoomId),
-          type: pair.qqChatType === 'private' ? 'private' : pair.qqChatType === 'channel' ? 'channel' : 'group',
-        },
-        content: [{ type: 'text', data: { text: '⚠️ 消息内容为空，未发送' } }],
-        timestamp: now,
-      } as any)
-    }
-    catch (e) {
-      logger.warn({ error: e, pairId: pair?.id }, '[Forward][QQ->TG] failed to send the empty-body receipt')
-    }
+    logger.warn(
+      { pairId: pair?.id, qqRoomId: String(pair?.qqRoomId ?? '') },
+      '[Forward][QQ->TG] dropped empty message without notifying QQ chat',
+    )
   }
 
   private isRecallCommandText(text: string): boolean {

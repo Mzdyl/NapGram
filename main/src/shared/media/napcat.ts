@@ -402,6 +402,11 @@ export async function fetchNapCatFileById(
             const readable = await findReadableNapCatPath(fileUrl, deps)
             if (readable) {
               try {
+                const stat = await fileIO.stat(readable).catch(() => undefined)
+                if (stat && typeof stat.size === 'number' && stat.size > QQ_MEDIA_MAX_DOWNLOAD_BYTES) {
+                  // 大文件不读进内存，直接返回路径交给上层做磁盘流式上传或超限提示
+                  return { path: readable }
+                }
                 return { buffer: await readLocalFileBytesWithLimit(fileIO, readable), path: readable }
               }
               catch {

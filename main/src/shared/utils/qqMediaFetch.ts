@@ -31,6 +31,8 @@ const QQ_MEDIA_SINGLE_ATTEMPT_CAP_MS = 3_500
 const QQ_MEDIA_MIN_RETRY_REMAINING_MS = 800
 /** HTTP 下载最大字节限制（60MB），防止大文件把 512MB 容器打进 OOM。 */
 export const QQ_MEDIA_MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
+/** Telegram MTProto 非会员单文件上传上限（4000 × 512KB = 2000MiB，仅磁盘流式上传可用）。 */
+export const TG_MTPROTO_MAX_UPLOAD_BYTES = 2000 * 1024 * 1024
 
 /** 图片彻底拿不到时发给 TG 的占位文案（用户必须看得出来「这里原本有图」）。 */
 export const IMAGE_FETCH_FAILED_TEXT = '[图片获取失败]'

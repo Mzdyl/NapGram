@@ -232,6 +232,52 @@ describe('fileNormalizer', () => {
       expect(mediaFeature.fetchFileById).toHaveBeenCalledWith('real-file-id-123')
       expect(bytesToUtf8(result as Uint8Array)).toBe('real-mp4-video')
     })
+
+    it('resolves bare filename from shared CACHE_DIR matching size and returns stream descriptor for >60MiB files', async () => {
+      const largeSize = 214_869_146
+      accessSpy.mockResolvedValue(undefined)
+      fileIOMocks.stat.mockResolvedValue({ size: largeSize })
+      mediaFeature.fetchFileById.mockClear()
+
+      const content = {
+        type: 'file',
+        data: {
+          file: '猫猫的奇幻冒险1.mp4',
+          filename: '猫猫的奇幻冒险1.mp4',
+          fileId: 'fid-large-mp4',
+          size: largeSize,
+        },
+      } as any
+
+      const result = await normalizer.resolveMediaInput(content)
+      expect(result).toEqual({
+        streamPath: '/app/.config/QQ/NapCat/temp/猫猫的奇幻冒险1.mp4',
+        fileName: '猫猫的奇幻冒险1.mp4',
+        fileSize: largeSize,
+      })
+      expect(mediaFeature.fetchFileById).not.toHaveBeenCalled()
+      expect(readFileSpy).not.toHaveBeenCalled()
+    })
+
+    it('skips cached file when size does not match declared size', async () => {
+      accessSpy.mockResolvedValue(undefined)
+      fileIOMocks.stat.mockResolvedValue({ size: 1234 })
+      mediaFeature.fetchFileById.mockResolvedValue({ buffer: bytesFromUtf8('fresh-file') })
+
+      const content = {
+        type: 'file',
+        data: {
+          file: 'report.mp4',
+          filename: 'report.mp4',
+          fileId: 'fid-real',
+          size: 9999,
+        },
+      } as any
+
+      const result = await normalizer.resolveMediaInput(content)
+      expect(mediaFeature.fetchFileById).toHaveBeenCalledWith('fid-real')
+      expect(bytesToUtf8(result as Uint8Array)).toBe('fresh-file')
+    })
   })
 
   describe('isGifMedia', () => {

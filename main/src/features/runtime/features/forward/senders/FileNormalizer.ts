@@ -4,6 +4,8 @@ import { concatBytes } from '../../../../../shared/utils/binary.js'
 import { errorMessage } from '../../../../../shared/utils/errors.js'
 import { isNapCatThumbnailPath } from '../../../../../shared/utils/napcatMedia.js'
 import { basename, parsePath } from '../../../../../shared/utils/path.js'
+import { QQ_MEDIA_MAX_DOWNLOAD_BYTES } from '../../../../../shared/utils/qqMediaFetch.js'
+import { bunEnv } from '../../../../../shared/utils/runtime.js'
 import {
   detectMediaType,
   fetchRemoteMediaBytes,
@@ -25,6 +27,23 @@ export interface NormalizedFile {
   fileName: string
   data: Uint8Array
   fileMime?: string
+}
+
+/** 超过内存预算（60MiB）的本地文件描述符：交由 mtcute 按 `file:<path>` 磁盘流式上传。 */
+export interface StreamableLocalFile {
+  streamPath: string
+  fileName: string
+  fileSize: number
+}
+
+export function isStreamableLocalFile(value: unknown): value is StreamableLocalFile {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && typeof (value as any).streamPath === 'string'
+    && (value as any).streamPath.startsWith('/')
+    && typeof (value as any).fileSize === 'number',
+  )
 }
 
 /**
@@ -205,10 +224,18 @@ export class FileNormalizer {
       const fileId = contentData.fileId || contentData.file_id
       const fileName = contentData.filename || 'file'
       const originalLocal = contentData.file
+      const expectedSize = typeof contentData.size === 'number' && Number.isFinite(contentData.size) && contentData.size > 0
+        ? contentData.size
+        : undefined
 
       // 优先本地可读路径（已挂载 temp 卷 / nt_data 卷时可命中；缩略图目录绝不当成文件本体）
       if (contentData.file && typeof contentData.file === 'string' && contentData.file.startsWith('/') && !isNapCatThumbnailPath(contentData.file))
         fileSrc = await findReadableNapCatPath(contentData.file, { fileIO: this.fileIO })
+
+      // 次优：NapCat 只给了裸文件名（如 `猫猫的奇幻冒险1.mp4`），直接查共享 CACHE_DIR（并核对 size 防同名误命中）
+      if (!fileSrc && typeof contentData.file === 'string') {
+        fileSrc = await this.findCachedTempFile(contentData.file, expectedSize)
+      }
 
       // 优先远程 URL（NapCat raw_message 中的真实链接；本地 Thumb 缩略图路径绝不覆盖 file_id 拉取）
       if (!fileSrc && contentData.url) {
@@ -281,6 +308,13 @@ export class FileNormalizer {
       // 如果远程/兜底依然失败，保留原始非缩略图本地路径作为最后尝试
       if (!fileSrc && originalLocal && !isNapCatThumbnailPath(originalLocal)) {
         fileSrc = originalLocal
+      }
+
+      // 大于内存上限（60MiB）的本地文件直接返回路径描述符，交由 mtcute 按磁盘流式上传，防止 OOM
+      if (typeof fileSrc === 'string' && fileSrc.startsWith('/') && !isNapCatThumbnailPath(fileSrc)) {
+        const streamable = await this.maybeStreamLocalFile(fileSrc, fileName)
+        if (streamable)
+          return streamable
       }
 
       // 包装流
@@ -385,6 +419,51 @@ export class FileNormalizer {
       chunks.push(chunk instanceof Uint8Array ? chunk : typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk as ArrayBuffer))
     }
     return concatBytes(...chunks)
+  }
+
+  /**
+   * NapCat 文件段常只给裸文件名（如 `猫猫的奇幻冒险1.mp4`）而不给本地路径，
+   * 实际文件已落在共享 CACHE_DIR（`/app/.config/QQ/NapCat/temp`）里。
+   * 严格限制裸文件名防路径穿越，并用 expectedSize 防止误命中同名旧文件。
+   */
+  private async findCachedTempFile(rawName: string, expectedSize?: number): Promise<string | undefined> {
+    const trimmed = rawName.trim()
+    if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.includes('/') || trimmed.includes('\\') || /^https?:\/\//i.test(trimmed))
+      return undefined
+    if (basename(trimmed) !== trimmed)
+      return undefined
+    const cacheDir = (bunEnv?.CACHE_DIR?.trim() || '/app/.config/QQ/NapCat/temp').replace(/\/+$/, '')
+    const candidate = `${cacheDir}/${trimmed}`
+    try {
+      await this.fileIO.access(candidate)
+      const stat = await this.fileIO.stat(candidate)
+      if (!stat || typeof stat.size !== 'number' || stat.size <= 0)
+        return undefined
+      if (expectedSize !== undefined && stat.size !== expectedSize)
+        return undefined
+      return candidate
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  /** 若本地文件超过内存下载预算（60MiB），返回磁盘流式上传描述符，避免整文件读入内存。 */
+  private async maybeStreamLocalFile(filePath: string, fallbackName: string): Promise<StreamableLocalFile | undefined> {
+    try {
+      const stat = await this.fileIO.stat(filePath)
+      if (stat && typeof stat.size === 'number' && stat.size > QQ_MEDIA_MAX_DOWNLOAD_BYTES) {
+        return {
+          streamPath: filePath,
+          fileName: basename(fallbackName || filePath) || 'file',
+          fileSize: stat.size,
+        }
+      }
+    }
+    catch {
+      // ignore stat failure and let caller fallback
+    }
+    return undefined
   }
 
   /**

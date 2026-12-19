@@ -14,6 +14,7 @@ import {
   IMAGE_FETCH_FAILED_TEXT,
   isMediaFetchError,
   MediaFetchError,
+  TG_MTPROTO_MAX_UPLOAD_BYTES,
 } from '../../../../../shared/utils/qqMediaFetch.js'
 import { isAnimatedStickerSource, toStaticPng, toTelegramAnimationMp4, toTelegramStickerWebp } from '@napgram/media-kit'
 import { Transformer } from '@napi-rs/image'
@@ -25,7 +26,7 @@ import { formatSenderLabel } from '../utils/emoji.js'
 import { formatForwardBrief } from '../utils/forwardBrief.js'
 import { containsQqFaceLink, describeHeaderCardBody, isTextTooLongError, materializeSelfAtMention, normalizeQqFaceLinks, renderContent, splitTelegramText, TELEGRAM_TEXT_LIMIT, unescapeLiteralNewlines, wrapSelfAtMention } from '../utils/render.js'
 import { AudioConverter } from './AudioConverter.js'
-import { FileNormalizer } from './FileNormalizer.js'
+import { FileNormalizer, isStreamableLocalFile } from './FileNormalizer.js'
 import { HeaderCardSelfHealer } from './HeaderCardSelfHeal.js'
 import { attachSentTelegramMessages, extractSentTelegramMessages, MediaSender } from './MediaSender.js'
 import { RichHeaderBuilder } from './RichHeaderBuilder.js'
@@ -1570,32 +1571,106 @@ export class TelegramSender {
       }
       else if (content.type === 'file') {
         const filename = (content as any).data.filename
-        const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, filename || 'file')
-        const isVideoFilename = typeof filename === 'string' && /\.(?:mp4|mov|mkv|webm|avi|flv|m4v)$/i.test(filename)
-        const isStillThumbnail = normalized && (looksLikeStillImage(normalized.data) || normalized.fileMime?.startsWith('image/'))
-        if (!normalized || (isVideoFilename && isStillThumbnail)) {
-          this.logger.warn(
-            isStillThumbnail
-              ? `[Forward] refused to send thumbnail image for video file ${filename} (src=${fileSrc})`
-              : `File source not available, sending placeholder. src=${fileSrc}`,
-          )
-          try {
-            // 降级也要保住昵称和正文：它们本来在 caption 上，媒体没了不能一起消失
-            await chat.sendMessage([captionInput?.trim(), `[文件不可用] ${filename || ''}`.trim()].filter(Boolean).join('\n'), commonParams)
+        const declaredSize = Number((content as any).data.size)
+        const formatMb = (bytes: number) => Math.max(1, Math.round(bytes / (1024 * 1024)))
+        const maxUploadMb = Math.round(TG_MTPROTO_MAX_UPLOAD_BYTES / (1024 * 1024))
+
+        if (isStreamableLocalFile(fileSrc)) {
+          if (fileSrc.fileSize > TG_MTPROTO_MAX_UPLOAD_BYTES) {
+            const sizeMb = formatMb(fileSrc.fileSize)
+            this.logger.warn(`[Forward] file exceeds Telegram MTProto upload limit (${fileSrc.fileSize} > ${TG_MTPROTO_MAX_UPLOAD_BYTES} bytes): ${fileSrc.fileName}`)
+            const noticeText = [captionInput?.trim(), `[文件过大 ${sizeMb}MB > ${maxUploadMb}MB，请直接查看 QQ] ${fileSrc.fileName}`.trim()].filter(Boolean).join('\n')
+            try {
+              const sentNotice = await chat.sendMessage(noticeText, commonParams)
+              if (sentNotice) {
+                onNoticeSent?.(sentNotice)
+                return sentNotice
+              }
+            }
+            catch (e) {
+              this.logger.warn(e, 'Failed to send oversized file notice:')
+            }
+            return null
           }
-          catch (e) {
-            this.logger.warn(e, 'Failed to send file placeholder:')
-          }
-          return null
+          const sizeMb = formatMb(fileSrc.fileSize)
+          this.logger.info(`[Forward] streaming large file to TG: name=${fileSrc.fileName}, size=${sizeMb}MB, path=${fileSrc.streamPath}`)
+          chain.push({
+            label: 'document',
+            build: () => ({
+              type: 'document',
+              file: `file:${fileSrc.streamPath}`,
+              fileName: fileSrc.fileName,
+              fileSize: fileSrc.fileSize,
+            }),
+          })
         }
-        chain.push({
-          label: 'document',
-          build: () => ({
-            type: 'document',
-            file: normalized.data,
-            fileName: normalized.fileName,
-          }),
-        })
+        else {
+          const normalized = await this.fileNormalizer.normalizeInputFile(fileSrc, filename || 'file')
+          const isVideoFilename = typeof filename === 'string' && /\.(?:mp4|mov|mkv|webm|avi|flv|m4v)$/i.test(filename)
+          const isStillThumbnail = normalized && (looksLikeStillImage(normalized.data) || normalized.fileMime?.startsWith('image/'))
+          if (!normalized || (isVideoFilename && isStillThumbnail)) {
+            const sourceSummary = describeMediaSource((content as any).data)
+            const isOverLimit = Number.isFinite(declaredSize) && declaredSize > TG_MTPROTO_MAX_UPLOAD_BYTES
+            const reasonLine = isOverLimit
+              ? `[文件过大 ${formatMb(declaredSize)}MB > ${maxUploadMb}MB，请直接查看 QQ] ${filename || ''}`.trim()
+              : `[文件不可用] ${filename || ''}`.trim()
+            this.logger.warn(
+              isStillThumbnail
+                ? `[Forward] refused to send thumbnail image for video file ${filename} (source=${sourceSummary}, bytes=${normalized.data.byteLength})`
+                : `File source not available, sending placeholder. source=${sourceSummary}`,
+            )
+            // 若拿到了视频文件的静态缩略图，先发预览图并附带说明，避免直接丢掉封面；
+            // 返回实际已发送的消息对象，防止上层误判为「空正文未发送」。
+            if (isVideoFilename && isStillThumbnail) {
+              const previewCaption = [
+                captionInput?.trim(),
+                isOverLimit ? reasonLine : `${reasonLine}（仅获取到预览图）`,
+              ].filter(Boolean).join('\n')
+              try {
+                const sentPreview = await chat.client.sendMedia(
+                  chat.id,
+                  {
+                    type: 'photo',
+                    file: normalized.data,
+                    fileName: normalized.fileName || 'preview.jpg',
+                  },
+                  {
+                    ...commonParams,
+                    ...formattingParams,
+                    caption: previewCaption,
+                  },
+                )
+                if (sentPreview) {
+                  onNoticeSent?.(sentPreview)
+                  return sentPreview
+                }
+              }
+              catch (e) {
+                this.logger.warn(e, 'Failed to send video file preview thumbnail, falling back to text placeholder:')
+              }
+            }
+            try {
+              // 降级也要保住昵称和正文：它们本来在 caption 上，媒体没了不能一起消失
+              const sentNotice = await chat.sendMessage([captionInput?.trim(), reasonLine].filter(Boolean).join('\n'), commonParams)
+              if (sentNotice) {
+                onNoticeSent?.(sentNotice)
+                return sentNotice
+              }
+            }
+            catch (e) {
+              this.logger.warn(e, 'Failed to send file placeholder:')
+            }
+            return null
+          }
+          chain.push({
+            label: 'document',
+            build: () => ({
+              type: 'document',
+              file: normalized.data,
+              fileName: normalized.fileName,
+            }),
+          })
+        }
       }
 
       if (chain.length > 0) {

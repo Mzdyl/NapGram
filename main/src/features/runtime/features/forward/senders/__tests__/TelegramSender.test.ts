@@ -595,7 +595,7 @@ describe('telegramSender', () => {
 
     expect(mockChat.sendMessage).toHaveBeenCalledWith('[文件不可用] report.txt', expect.any(Object))
     expect(mockChat.client.sendMedia).not.toHaveBeenCalled()
-    expect(result).toBeNull()
+    expect(result).toEqual({ id: 123 })
   })
 
   it('sendMediaToTG retries without ttlSeconds when sendMedia fails', async () => {
@@ -1901,14 +1901,81 @@ describe('telegramSender / 图片取不到时必须可见', () => {
     expect(chat.sendMessage).toHaveBeenCalledWith('[视频获取失败]', expect.any(Object))
 
     chat.sendMessage.mockClear()
-    await sender.sendToTelegram(chat, {
+    chat.client.sendMedia.mockResolvedValue({ id: 7003 })
+    const fileSent = await sender.sendToTelegram(chat, {
       id: 'f-thumb-1',
       sender: { id: 'q1', name: 'QQUser' },
       content: [{ type: 'file', data: { filename: 'gemini_generated_video_aef57dfb.mp4', file: 'gemini_generated_video_aef57dfb.mp4' } }],
     } as any, { qqChatType: 'private' }, undefined, '00')
 
+    // 视频文件只拿到缩略图时：先发 photo 预览图并附带说明，绝不当成视频/文件发送，且返回已发送消息避免误判空正文
+    expect(chat.client.sendMedia).toHaveBeenCalledWith(
+      chat.id,
+      expect.objectContaining({
+        type: 'photo',
+        file: jpegThumb,
+      }),
+      expect.objectContaining({
+        caption: expect.stringContaining('[文件不可用] gemini_generated_video_aef57dfb.mp4（仅获取到预览图）'),
+      }),
+    )
+    expect(chat.sendMessage).not.toHaveBeenCalled()
+    expect(extractSentTelegramMessages(fileSent).map((m: any) => m.id)).toContain(7003)
+  })
+
+  it('streams large local files (>60MiB) via file:<path> and rejects files >2000MiB with explicit notice', async () => {
+    chat.sendMessage.mockReset()
+    chat.sendMessage.mockResolvedValue({ id: 7011 })
+    chat.client.sendMedia.mockReset()
+    chat.client.sendMedia.mockResolvedValue({ id: 7010 })
+
+    const sender = new TelegramSender(instance)
+    const resolveSpy = spyOn((sender as any).fileNormalizer, 'resolveMediaInput')
+
+    // 205MiB -> disk streaming via file:<path>
+    resolveSpy.mockResolvedValueOnce({
+      streamPath: '/app/.config/QQ/NapCat/temp/猫猫的奇幻冒险1.mp4',
+      fileName: '猫猫的奇幻冒险1.mp4',
+      fileSize: 214_869_146,
+    })
+    const streamed = await sender.sendToTelegram(chat, {
+      id: 'f-stream-1',
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'file', data: { filename: '猫猫的奇幻冒险1.mp4', file: '猫猫的奇幻冒险1.mp4', size: 214_869_146 } }],
+    } as any, { qqChatType: 'private' }, undefined, '00')
+
+    expect(chat.client.sendMedia).toHaveBeenCalledWith(
+      chat.id,
+      expect.objectContaining({
+        type: 'document',
+        file: 'file:/app/.config/QQ/NapCat/temp/猫猫的奇幻冒险1.mp4',
+        fileName: '猫猫的奇幻冒险1.mp4',
+        fileSize: 214_869_146,
+      }),
+      expect.any(Object),
+    )
+    expect(extractSentTelegramMessages(streamed).map((m: any) => m.id)).toContain(7010)
+
+    // 2100MiB > 2000MiB -> clear oversized notice, returns sent notice (not null)
+    const hugeSize = 2100 * 1024 * 1024
+    chat.client.sendMedia.mockClear()
+    resolveSpy.mockResolvedValueOnce({
+      streamPath: '/app/.config/QQ/NapCat/temp/huge.mp4',
+      fileName: 'huge.mp4',
+      fileSize: hugeSize,
+    })
+    const oversized = await sender.sendToTelegram(chat, {
+      id: 'f-huge-1',
+      sender: { id: 'q1', name: 'QQUser' },
+      content: [{ type: 'file', data: { filename: 'huge.mp4', file: 'huge.mp4', size: hugeSize } }],
+    } as any, { qqChatType: 'private' }, undefined, '00')
+
     expect(chat.client.sendMedia).not.toHaveBeenCalled()
-    expect(chat.sendMessage).toHaveBeenCalledWith('[文件不可用] gemini_generated_video_aef57dfb.mp4', expect.any(Object))
+    expect(chat.sendMessage).toHaveBeenCalledWith(
+      expect.stringContaining('[文件过大 2100MB > 2000MB，请直接查看 QQ] huge.mp4'),
+      expect.any(Object),
+    )
+    expect(extractSentTelegramMessages(oversized).map((m: any) => m.id)).toContain(7011)
   })
 })
 

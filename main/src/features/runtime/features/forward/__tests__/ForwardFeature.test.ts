@@ -563,9 +563,9 @@ describe('forwardFeature', () => {
       expect(workModeWarns).toHaveLength(1)
     })
 
-    it('warns and tells the user when the message produced nothing to send', async () => {
-      // `sendToTelegram` 返回 null（正文算出空）时，以前 `if (sentMsg)` 没有 else：
-      // 零日志、零提示、零映射。现在必须留下 warn + 一条 QQ 侧提示。
+    it('warns without sending any unsolicited notice back to the QQ chat when the message produced nothing to send', async () => {
+      // 严禁向 QQ 会话/私聊对象主动发送「⚠️ 消息内容为空，未发送」——
+      // 桥接故障只能落日志告警，不能在用户不知情时给对方发消息。
       const pair = createPair()
       findPairByQQWithChatType.mockResolvedValue(pair)
       const { feature, qqClient, tgBot } = buildFeature()
@@ -581,17 +581,16 @@ describe('forwardFeature', () => {
         )
       })
       await waitFor(() => {
-        expect(qqClient.sendMessage).toHaveBeenCalledWith(
-          '20002',
-          expect.objectContaining({
-            content: [{ type: 'text', data: { text: '⚠️ 消息内容为空，未发送' } }],
-          }),
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ qqRoomId: '20002' }),
+          expect.stringContaining('without notifying QQ chat'),
         )
       })
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
       expect(mapperMocks.instances[0].saveMessage).not.toHaveBeenCalled()
     })
 
-    it('sends the empty-body hint at most once per pair within the window', async () => {
+    it('throttles empty-body warnings per pair within the window and never messages QQ', async () => {
       const pair = createPair()
       findPairByQQWithChatType.mockResolvedValue(pair)
       const { feature, qqClient, tgBot } = buildFeature()
@@ -599,7 +598,12 @@ describe('forwardFeature', () => {
       ;(feature as any).telegramSender.sendToTelegram.mockResolvedValue(null)
 
       qqClient.emit('message', createQqMessage({ id: 'empty-2' }))
-      await waitFor(() => expect(qqClient.sendMessage).toHaveBeenCalledTimes(1))
+      await waitFor(() => {
+        expect(loggerMocks.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ qqMsgId: 'empty-2' }),
+          expect.stringContaining('produced nothing to send'),
+        )
+      })
       qqClient.emit('message', createQqMessage({ id: 'empty-3' }))
       await waitFor(() => {
         expect(loggerMocks.warn).toHaveBeenCalledWith(
@@ -607,7 +611,10 @@ describe('forwardFeature', () => {
           expect.stringContaining('produced nothing to send'),
         )
       })
-      expect(qqClient.sendMessage).toHaveBeenCalledTimes(1)
+      const throttledWarns = loggerMocks.warn.mock.calls
+        .filter((call: any[]) => String(call[1] ?? '').includes('without notifying QQ chat'))
+      expect(throttledWarns).toHaveLength(1)
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
     })
 
     // 真实报文：群 1018676581 的 QQ 红包 533998329 / 418192458。NapCat 把
@@ -972,7 +979,7 @@ describe('forwardFeature', () => {
 
     /* ---- QQ→TG 发送失败（CHANNEL_PRIVATE 就是从这条路径冒出来的）---- */
 
-    it('marks the pair degraded and receipts the QQ side once for CHANNEL_PRIVATE', async () => {
+    it('marks the pair degraded and logs warning once for CHANNEL_PRIVATE without messaging QQ', async () => {
       const pair = createPair()
       findPairByQQWithChatType.mockResolvedValue(pair)
       const { feature, qqClient } = buildFeature()
@@ -990,12 +997,8 @@ describe('forwardFeature', () => {
       // 1) 配对落了 flags 位（不可重试才落）
       const statements = db.execute.mock.calls.map((call: any[]) => String(call[0]?.strings?.join('?') ?? ''))
       expect(statements.some((sql: string) => sql.includes('UPDATE "ForwardPair"') && sql.includes('"flags"'))).toBe(true)
-      // 2) QQ 侧只收到一条回执（50 条 CHANNEL_PRIVATE 不该刷 50 条）
-      const receipts = qqClient.sendMessage.mock.calls
-        .map((call: any[]) => call[1]?.content?.[0]?.data?.text)
-        .filter((text: any) => typeof text === 'string' && text.includes('Telegram 失败'))
-      expect(receipts).toHaveLength(1)
-      expect(receipts[0]).toContain('CHANNEL_PRIVATE')
+      // 2) 严禁主动给 QQ 会话/私聊对象发错误回执
+      expect(qqClient.sendMessage).not.toHaveBeenCalled()
       // 3) 告警带上了错误码与「不可重试」
       expect(loggerMocks.warn).toHaveBeenCalledWith(
         expect.objectContaining({ cause: 'CHANNEL_PRIVATE', retryable: false }),
