@@ -480,6 +480,16 @@ describe('Telegram client connect/disconnect & logging', () => {
     await bot.editMessage({ chatId: -100123, message: 5, text: 'edited' })
     expect(editMessageMock).toHaveBeenCalledWith({ chatId: -100123, message: 5, text: 'edited' })
 
+    const richHeaderMedia = { type: 'webpage', url: 'https://example.com/richHeader/1', size: 'small', required: false }
+    await bot.editMessage({ chatId: -100123, message: 10, text: 'with-card', media: richHeaderMedia, invertMedia: true })
+    expect(editMessageMock).toHaveBeenCalledWith({
+      chatId: -100123,
+      message: 10,
+      text: 'with-card',
+      media: richHeaderMedia,
+      invertMedia: true,
+    })
+
     const photo = await bot.downloadProfilePhoto(12345)
     expect(getPeerMock).toHaveBeenCalledWith(12345)
     expect(getChatMock).not.toHaveBeenCalled()
@@ -492,6 +502,14 @@ describe('Telegram client connect/disconnect & logging', () => {
     expect(editMessageMock).toHaveBeenCalledWith({ chatId: -100123, message: 8, text: 'positional' })
     await tgChat.editMessage({ chatId: -100123, message: 9, text: 'payload-obj' })
     expect(editMessageMock).toHaveBeenCalledWith({ chatId: -100123, message: 9, text: 'payload-obj' })
+    await tgChat.editMessage({ chatId: -100123, message: 11, text: 'chat-with-card', media: richHeaderMedia, invertMedia: true })
+    expect(editMessageMock).toHaveBeenCalledWith({
+      chatId: -100123,
+      message: 11,
+      text: 'chat-with-card',
+      media: richHeaderMedia,
+      invertMedia: true,
+    })
 
     await bot.disconnect()
   })

@@ -73,10 +73,19 @@ type RecallTgEntity = { _: string, offset: number, length: number }
 /** `InputText = string | TextWithEntities`，`editMessage` / `sendText` 都接受它 */
 type RecallTgInputText = string | { text: string, entities: RecallTgEntity[] }
 
+type RecallTgWebPageMedia = {
+  type: 'webpage'
+  url: string
+  size?: 'small' | 'large'
+  required?: boolean
+}
+
 type RecallTgEditPayload = {
   chatId: number
   message: number
   text: RecallTgInputText
+  media?: RecallTgWebPageMedia
+  invertMedia?: boolean
 }
 
 type RecallTgEditFn = (payload: RecallTgEditPayload) => Promise<unknown>
@@ -579,10 +588,63 @@ type RecallTgSnapshot = {
   canEditCaption: boolean
   /** 是否带链接预览（Rich Header v3 的 webpage 卡片） */
   hasWebPage: boolean
+  /** 网页预览链接（来自高层 media 或 raw.media.webpage.url） */
+  webPageUrl?: string
+  /** 网页预览卡片尺寸 */
+  webPageSize?: 'small' | 'large'
+  /** 预览是否置顶于文字上方 */
+  invertMedia?: boolean
   /** 原文字（媒体消息里就是 caption），来自 TG 而不是数据库里的 50 字摘要 */
   text: string
   senderId?: string
   isOutgoing?: boolean
+}
+
+/**
+ * 识别消息上的网页预览信息（Rich Header 卡片依赖它）。
+ *
+ * mtcute 在 `raw.media.webpage._` 为 `webPageEmpty` / `webPagePending` 时会把高层
+ * `message.media` 置为 `null`，所以必须同时检查高层 `message.media` 与原始
+ * `message.raw.media._ === 'messageMediaWebPage'`。
+ */
+function extractWebPageInfo(message: any): {
+  hasWebPage: boolean
+  webPageUrl?: string
+  webPageSize?: 'small' | 'large'
+  invertMedia?: boolean
+} {
+  const media = message?.media
+  const rawMedia = message?.raw?.media
+  const hasWebPage = media?.type === 'webpage' || rawMedia?._ === 'messageMediaWebPage'
+  if (!hasWebPage) {
+    return { hasWebPage: false }
+  }
+
+  const urlCandidates = [media?.url, media?.raw?.url, rawMedia?.webpage?.url]
+  let webPageUrl: string | undefined
+  for (const candidate of urlCandidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      webPageUrl = candidate.trim()
+      break
+    }
+  }
+
+  let webPageSize: 'small' | 'large' | undefined
+  if (rawMedia?.forceSmallMedia === true) {
+    webPageSize = 'small'
+  }
+  else if (rawMedia?.forceLargeMedia === true) {
+    webPageSize = 'large'
+  }
+  else if (media?.size === 'small' || media?.size === 'large') {
+    webPageSize = media.size
+  }
+
+  const invertMedia = typeof message?.raw?.invertMedia === 'boolean'
+    ? message.raw.invertMedia
+    : (typeof message?.invertMedia === 'boolean' ? message.invertMedia : undefined)
+
+  return { hasWebPage: true, webPageUrl, webPageSize, invertMedia }
 }
 
 /**
@@ -627,7 +689,7 @@ async function fetchTgSnapshot(
       const media = describeTgMedia((message as any).media)
       const text = typeof (message as any).text === 'string' ? (message as any).text : ''
       const senderId = (message as any).sender?.id
-      const hasWebPage = (message as any).media?.type === 'webpage'
+      const webPageInfo = extractWebPageInfo(message)
       const isOutgoing = Boolean((message as any).isOutgoing)
 
       return {
@@ -635,7 +697,10 @@ async function fetchTgSnapshot(
         isMedia: media.isMedia,
         mediaLabel: media.label,
         canEditCaption: media.canEditCaption,
-        hasWebPage,
+        hasWebPage: webPageInfo.hasWebPage,
+        webPageUrl: webPageInfo.webPageUrl,
+        webPageSize: webPageInfo.webPageSize,
+        invertMedia: webPageInfo.invertMedia,
         text,
         senderId: senderId === undefined || senderId === null ? undefined : String(senderId),
         isOutgoing,
@@ -788,7 +853,25 @@ type RecallMessageRecord = {
   tgMessageText?: string | null
   brief?: string | null
   nick?: string | null
+  qqChatType?: string | null
   richHeaderUsed?: boolean | null
+}
+
+/**
+ * 判断原文首行是否已经包含发送者前缀（如 `葛冰冰: ...` 或 `🔴葛冰冰:\n...`），
+ * 避免 `@葛冰冰 hi` 或 `葛冰冰真棒` 这类正文被误判为已带发送者头。
+ */
+function sourceAlreadyIncludesSender(source: string, nick: string): boolean {
+  if (!nick) {
+    return false
+  }
+  const firstLine = source.split('\n', 1)[0] ?? ''
+  const idx = firstLine.indexOf(nick)
+  if (idx < 0 || idx > 6) {
+    return false
+  }
+  const after = firstLine.slice(idx + nick.length)
+  return after.startsWith(':') || after.startsWith('：')
 }
 
 /**
@@ -854,7 +937,13 @@ async function handleQqRecallToTg(
   }
 
   // 多气泡场景（Rich Header 卡片 + 媒体/正文气泡）：保留卡片气泡本身，避免删掉头像/昵称卡片或重复发提示
-  if (options?.isCompanionHeaderCandidate && snapshot?.hasWebPage === true && !snapshot.isMedia) {
+  const isCompanionRichHeader = Boolean(
+    options?.isCompanionHeaderCandidate
+    && snapshot?.hasWebPage === true
+    && !snapshot.isMedia
+    && (!snapshot.webPageUrl || /\/richHeader\//i.test(snapshot.webPageUrl)),
+  )
+  if (isCompanionRichHeader) {
     ctx.logger.info({ ...logContext, action: 'untouched' }, 'Keeping companion Rich Header card bubble intact')
     return { action: 'untouched' }
   }
@@ -908,8 +997,47 @@ async function handleQqRecallToTg(
   const source = sanitizeSourceText(snapshot?.text) || sanitizeSourceText(record.tgMessageText)
 
   if (source && !foreign) {
-    const senderNick = snapshot?.hasWebPage === true ? sanitizeSourceText(record.nick) : ''
-    const senderPrefix = senderNick && !source.startsWith(senderNick) ? senderNick : undefined
+    const recordNick = sanitizeSourceText(record.nick)
+    const isPrivateMessage = record.qqChatType === 'private'
+    const isGroupMessage = record.qqChatType === 'group' || record.qqChatType === 'channel'
+    const canPreserveWebPage = Boolean(snapshot?.hasWebPage && snapshot.webPageUrl)
+
+    if (canPreserveWebPage) {
+      const cardStrikePayload = buildStrikeText(source, tombstone.placeholder)
+      if (cardStrikePayload.text.length <= 4096) {
+        const cardResult = await editTgMessage(ctx, chat, {
+          chatId: Number(record.tgChatId),
+          message: Number(record.tgMsgId),
+          text: cardStrikePayload,
+          media: {
+            type: 'webpage',
+            url: snapshot!.webPageUrl!,
+            size: snapshot!.webPageSize ?? 'small',
+            required: false,
+          },
+          invertMedia: snapshot!.invertMedia ?? true,
+        }, tgBot)
+        if (cardResult.ok) {
+          ctx.logger.info(
+            { ...logContext, action: 'tombstone', via: cardResult.via, preservedWebPage: true },
+            'Text recall tombstoned with strikethrough (Rich Header preserved)',
+          )
+          return { action: 'tombstoned', via: cardResult.via }
+        }
+        ctx.logger.warn(
+          { ...logContext, via: cardResult.via, error: cardResult.error },
+          'Tombstone edit preserving Rich Header failed, falling back to plain text with sender prefix',
+        )
+      }
+    }
+
+    const needsSenderPrefix = Boolean(
+      recordNick
+      && !isPrivateMessage
+      && (snapshot?.hasWebPage === true || isGroupMessage)
+      && !sourceAlreadyIncludesSender(source, recordNick),
+    )
+    const senderPrefix = needsSenderPrefix ? recordNick : undefined
     const strikePayload = buildStrikeText(source, tombstone.placeholder, senderPrefix)
 
     if (strikePayload.text.length > 4096) {

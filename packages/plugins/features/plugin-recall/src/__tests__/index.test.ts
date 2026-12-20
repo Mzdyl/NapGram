@@ -59,7 +59,7 @@ const TG_MSG_ID = 99
 const SELF_ID = 555
 
 /** 构造一条 mtcute 形状的 TG 消息（`media` 为 null 即纯文字） */
-function tgMessage(options: { id?: number, text?: string, media?: any, senderId?: number | null, isOutgoing?: boolean } = {}) {
+function tgMessage(options: { id?: number, text?: string, media?: any, raw?: any, senderId?: number | null, isOutgoing?: boolean } = {}) {
   const sender = options.senderId === null
     ? null
     : { id: options.senderId ?? SELF_ID }
@@ -67,6 +67,7 @@ function tgMessage(options: { id?: number, text?: string, media?: any, senderId?
     id: options.id ?? TG_MSG_ID,
     text: options.text ?? '',
     media: options.media ?? null,
+    ...(options.raw !== undefined ? { raw: options.raw } : {}),
     sender,
     ...(options.isOutgoing !== undefined ? { isOutgoing: options.isOutgoing } : {}),
   }
@@ -1062,6 +1063,237 @@ describe('plugin-recall', () => {
       expect(parentEdit).toHaveBeenCalledTimes(1)
       expect(chatEdit).not.toHaveBeenCalled()
       expect(ctx.logger.warn).not.toHaveBeenCalled()
+    })
+
+    it('detects raw webPageEmpty Rich Header and preserves webpage card + invertMedia on edit', async () => {
+      const richHeaderUrl = 'https://az.mzdyl.xyz/richHeader/key/123?hash=abc&v=3'
+      fakeClient.getMessages.mockResolvedValueOnce([
+        tgMessage({
+          text: '好了',
+          media: null,
+          raw: {
+            invertMedia: true,
+            media: {
+              _: 'messageMediaWebPage',
+              forceSmallMedia: true,
+              forceLargeMedia: false,
+              webpage: { _: 'webPageEmpty', url: richHeaderUrl },
+            },
+          },
+        }),
+      ])
+      dbMocks.query.message.findFirst.mockResolvedValueOnce({
+        id: 53,
+        tgChatId: BigInt(-10088),
+        tgMsgId: BigInt(TG_MSG_ID),
+        seq: 4910,
+        qqChatType: 'group',
+        nick: '葛冰冰',
+      })
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '4910', chatId: '-10088', chatType: 'group' })
+
+      expect(fakeClient.editMessage).toHaveBeenCalledTimes(1)
+      expect(fakeClient.editMessage).toHaveBeenCalledWith({
+        chatId: -10088,
+        message: TG_MSG_ID,
+        text: {
+          text: '好了 此消息已删除',
+          entities: [{ _: 'messageEntityStrike', offset: 0, length: 2 }],
+        },
+        media: {
+          type: 'webpage',
+          url: richHeaderUrl,
+          size: 'small',
+          required: false,
+        },
+        invertMedia: true,
+      })
+    })
+
+    it('falls back to plain text with un-struck sender nick when preserving Rich Header fails', async () => {
+      const richHeaderUrl = 'https://az.mzdyl.xyz/richHeader/key/123?hash=abc&v=3'
+      fakeClient.getMessages.mockResolvedValueOnce([
+        tgMessage({
+          text: '好了',
+          media: null,
+          raw: {
+            invertMedia: true,
+            media: {
+              _: 'messageMediaWebPage',
+              forceSmallMedia: true,
+              forceLargeMedia: false,
+              webpage: { _: 'webPageEmpty', url: richHeaderUrl },
+            },
+          },
+        }),
+      ])
+      fakeClient.editMessage
+        .mockRejectedValueOnce(new Error('400 WEBPAGE_CURL_FAILED'))
+        .mockResolvedValueOnce({ id: TG_MSG_ID })
+      dbMocks.query.message.findFirst.mockResolvedValueOnce({
+        id: 54,
+        tgChatId: BigInt(-10088),
+        tgMsgId: BigInt(TG_MSG_ID),
+        seq: 4911,
+        qqChatType: 'group',
+        nick: '葛冰冰',
+      })
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '4911', chatId: '-10088', chatType: 'group' })
+
+      expect(fakeClient.editMessage).toHaveBeenCalledTimes(2)
+      expect(fakeClient.editMessage.mock.calls[1][0]).toEqual({
+        chatId: -10088,
+        message: TG_MSG_ID,
+        text: {
+          text: '葛冰冰: 好了 此消息已删除',
+          entities: [{ _: 'messageEntityStrike', offset: 5, length: 2 }],
+        },
+      })
+    })
+
+    it('adds sender nick for plain group recalls without duplicating headers or prefixing private DMs', async () => {
+      dbMocks.query.message.findFirst
+        .mockResolvedValueOnce({
+          id: 55,
+          tgChatId: BigInt(-10088),
+          tgMsgId: BigInt(501),
+          seq: 4920,
+          qqChatType: 'group',
+          nick: '葛冰冰',
+        })
+        .mockResolvedValueOnce({
+          id: 56,
+          tgChatId: BigInt(-10088),
+          tgMsgId: BigInt(502),
+          seq: 4921,
+          qqChatType: 'group',
+          nick: '葛冰冰',
+        })
+        .mockResolvedValueOnce({
+          id: 57,
+          tgChatId: BigInt(-10088),
+          tgMsgId: BigInt(503),
+          seq: 4922,
+          qqChatType: 'group',
+          nick: '葛冰冰',
+        })
+        .mockResolvedValueOnce({
+          id: 58,
+          tgChatId: BigInt(-10089),
+          tgMsgId: BigInt(504),
+          seq: 4923,
+          qqChatType: 'private',
+          nick: '槿～辰',
+        })
+
+      fakeClient.getMessages
+        .mockResolvedValueOnce([tgMessage({ id: 501, text: '好了' })])
+        .mockResolvedValueOnce([tgMessage({ id: 502, text: '🔴葛冰冰:\n好了' })])
+        .mockResolvedValueOnce([tgMessage({ id: 503, text: '葛冰冰真棒' })])
+        .mockResolvedValueOnce([tgMessage({ id: 504, text: '私聊测试' })])
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '4920', chatId: '-10088', chatType: 'group' })
+      await recallHandler?.({ messageId: '4921', chatId: '-10088', chatType: 'group' })
+      await recallHandler?.({ messageId: '4922', chatId: '-10088', chatType: 'group' })
+      await recallHandler?.({ messageId: '4923', chatId: '-10089', chatType: 'private' })
+
+      expect(fakeClient.editMessage.mock.calls[0][0].text).toEqual({
+        text: '葛冰冰: 好了 此消息已删除',
+        entities: [{ _: 'messageEntityStrike', offset: 5, length: 2 }],
+      })
+      expect(fakeClient.editMessage.mock.calls[1][0].text).toEqual({
+        text: '🔴葛冰冰:\n好了 此消息已删除',
+        entities: [{ _: 'messageEntityStrike', offset: 0, length: 9 }],
+      })
+      expect(fakeClient.editMessage.mock.calls[2][0].text).toEqual({
+        text: '葛冰冰: 葛冰冰真棒 此消息已删除',
+        entities: [{ _: 'messageEntityStrike', offset: 5, length: 5 }],
+      })
+      expect(fakeClient.editMessage.mock.calls[3][0].text).toEqual({
+        text: '私聊测试 此消息已删除',
+        entities: [{ _: 'messageEntityStrike', offset: 0, length: 4 }],
+      })
+    })
+
+    it('keeps raw webPageEmpty Rich Header bubble untouched while still tombstoning user link or photo companion bubbles', async () => {
+      const richHeaderUrl = 'https://az.mzdyl.xyz/richHeader/key/123?hash=abc&v=3'
+      // Case 1: Rich Header + photo
+      dbMocks.query.message.findMany.mockResolvedValueOnce([
+        { id: 60, tgChatId: BigInt(-10088), tgMsgId: BigInt(602), seq: 4930, brief: '[图片]' },
+        { id: 59, tgChatId: BigInt(-10088), tgMsgId: BigInt(601), seq: 4930, brief: '[发送了图片]', nick: 'Alice' },
+      ])
+      fakeClient.getMessages
+        .mockResolvedValueOnce([tgMessage({ id: 602, text: '', media: { type: 'photo' } })])
+        .mockResolvedValueOnce([tgMessage({
+          id: 601,
+          text: '[发送了图片]',
+          media: null,
+          raw: {
+            invertMedia: true,
+            media: {
+              _: 'messageMediaWebPage',
+              forceSmallMedia: true,
+              webpage: { _: 'webPageEmpty', url: richHeaderUrl },
+            },
+          },
+        })])
+
+      // Case 2: Rich Header + normal user link bubble (must NOT skip the user link bubble)
+      dbMocks.query.message.findMany.mockResolvedValueOnce([
+        { id: 62, tgChatId: BigInt(-10088), tgMsgId: BigInt(604), seq: 4931, qqChatType: 'group', nick: 'Alice' },
+        { id: 61, tgChatId: BigInt(-10088), tgMsgId: BigInt(603), seq: 4931, brief: '[发送了链接]', nick: 'Alice' },
+      ])
+      fakeClient.getMessages
+        .mockResolvedValueOnce([tgMessage({
+          id: 604,
+          text: '看这个 https://example.com',
+          media: { type: 'webpage', url: 'https://example.com', size: 'large' },
+        })])
+        .mockResolvedValueOnce([tgMessage({
+          id: 603,
+          text: '[发送了链接]',
+          media: null,
+          raw: {
+            invertMedia: true,
+            media: {
+              _: 'messageMediaWebPage',
+              forceSmallMedia: true,
+              webpage: { _: 'webPageEmpty', url: richHeaderUrl },
+            },
+          },
+        })])
+
+      await plugin.install(ctx)
+      await recallHandler?.({ messageId: '4930', chatId: '-10088', chatType: 'group' })
+      await recallHandler?.({ messageId: '4931', chatId: '-10088', chatType: 'group' })
+
+      expect(fakeClient.editMessage).toHaveBeenCalledTimes(2)
+      expect(fakeClient.editMessage.mock.calls[0][0]).toEqual({
+        chatId: -10088,
+        message: 602,
+        text: '🗑️ 对方已撤回',
+      })
+      expect(fakeClient.editMessage.mock.calls[1][0]).toEqual({
+        chatId: -10088,
+        message: 604,
+        text: {
+          text: '看这个 https://example.com 此消息已删除',
+          entities: [{ _: 'messageEntityStrike', offset: 0, length: 23 }],
+        },
+        media: {
+          type: 'webpage',
+          url: 'https://example.com',
+          size: 'large',
+          required: false,
+        },
+        invertMedia: true,
+      })
+      expect(fakeChat.sendMessage).not.toHaveBeenCalled()
     })
   })
 })

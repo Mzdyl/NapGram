@@ -31,7 +31,7 @@ export default class TelegramChat {
   }
 
   public async editMessage(
-    messageIdOrParams: number | { chatId?: number | string | bigint, message: number, text: any },
+    messageIdOrParams: number | { chatId?: number | string | bigint, message: number, text: any, media?: any, invertMedia?: boolean },
     text?: any,
   ) {
     if (messageIdOrParams && typeof messageIdOrParams === 'object' && 'message' in messageIdOrParams) {
@@ -39,6 +39,8 @@ export default class TelegramChat {
         chatId: (messageIdOrParams.chatId ?? this.id) as any,
         message: messageIdOrParams.message,
         text: messageIdOrParams.text,
+        ...(messageIdOrParams.media !== undefined ? { media: messageIdOrParams.media } : {}),
+        ...(messageIdOrParams.invertMedia !== undefined ? { invertMedia: messageIdOrParams.invertMedia } : {}),
       })
     }
     return await this.client.editMessage({

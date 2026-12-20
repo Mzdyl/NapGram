@@ -699,11 +699,13 @@ export default class Telegram {
     return await this.client.getMessages(chatId as any, messageIds as any)
   }
 
-  public async editMessage(params: { chatId: number | string, message: number, text: any }) {
+  public async editMessage(params: { chatId: number | string, message: number, text: any, media?: any, invertMedia?: boolean }) {
     return await this.client.editMessage({
       chatId: params.chatId as any,
       message: params.message,
       text: params.text,
+      ...(params.media !== undefined ? { media: params.media } : {}),
+      ...(params.invertMedia !== undefined ? { invertMedia: params.invertMedia } : {}),
     })
   }
 
