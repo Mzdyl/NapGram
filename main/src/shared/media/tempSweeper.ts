@@ -36,6 +36,15 @@ import { joinPath } from '../utils/path.js'
 /** 默认 TTL：6 小时。比「一条消息的完整生命周期」长得多，正常转发不会被它打断。 */
 export const TEMP_SWEEP_TTL_MS = 6 * 60 * 60 * 1000
 
+/**
+ * 表情/动图成品缓存（`qq-gif-*.mp4`、`qq-sticker-*.webp`）保留时长：14 天。
+ * 这类文件体积小（通常 6KB–300KB），保留更久可显著降低重复请求抖动的腾讯 CDN 的概率。
+ */
+export const STICKER_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000
+
+/** 需要更长保留期的成品缓存文件名前缀。 */
+const STICKER_CACHE_PREFIXES = ['qq-gif-', 'qq-sticker-'] as const
+
 /** 默认频率：每小时一次（启动那次清理在「启动完成」之后延迟 `TEMP_SWEEP_INITIAL_DELAY_MS` 才跑）。 */
 export const TEMP_SWEEP_INTERVAL_MS = 60 * 60 * 1000
 
@@ -71,6 +80,8 @@ export interface TempSweepOptions {
   dirs: Array<string | undefined | null>
   /** 超过这个年龄（毫秒）的普通文件删除。默认 6 小时。 */
   ttlMs?: number
+  /** `qq-gif-*` / `qq-sticker-*` 成品缓存的保留时长（毫秒）。默认 14 天。 */
+  stickerCacheTtlMs?: number
   /** 每批删除的文件数，到量就让出 IO。默认 200。 */
   batchSize?: number
   /** 批次之间让出的毫秒数，默认 50。 */
@@ -94,6 +105,8 @@ export interface TempSweepResult {
   bytes: number
   /** 因为还在宽限期内而保留的 `.part-*` 数量。 */
   stagingKept: number
+  /** 因为适用长 TTL（14 天）而保留的 `qq-gif-*` / `qq-sticker-*` 数量。 */
+  stickerKept: number
   /** 读/删失败的文件数。 */
   failed: number
   /** 这一趟花掉的毫秒数（用注入的时钟算，测试里可确定性为 0）。 */
@@ -108,6 +121,7 @@ const EMPTY_RESULT = (dirs: string[]): TempSweepResult => ({
   deleted: 0,
   bytes: 0,
   stagingKept: 0,
+  stickerKept: 0,
   failed: 0,
   elapsedMs: 0,
   truncated: false,
@@ -202,6 +216,7 @@ function positiveInt(value: number | undefined, fallback: number): number {
 export async function sweepTempDirs(options: TempSweepOptions): Promise<TempSweepResult> {
   const fileIO = options.fileIO ?? runtimeFileIO
   const ttlMs = options.ttlMs ?? TEMP_SWEEP_TTL_MS
+  const stickerCacheTtlMs = options.stickerCacheTtlMs ?? STICKER_CACHE_TTL_MS
   const stagingTtlMs = ttlMs * STAGING_GRACE_MULTIPLIER
   const clock = options.now ?? Date.now
   const now = clock()
@@ -261,10 +276,13 @@ export async function sweepTempDirs(options: TempSweepOptions): Promise<TempSwee
         continue
 
       const isStaging = name.includes(STAGING_MARKER)
-      const limit = isStaging ? stagingTtlMs : ttlMs
+      const isStickerCache = !isStaging && STICKER_CACHE_PREFIXES.some(prefix => name.startsWith(prefix))
+      const limit = isStaging ? stagingTtlMs : (isStickerCache ? stickerCacheTtlMs : ttlMs)
       if (age <= limit) {
         if (isStaging)
           result.stagingKept++
+        else if (isStickerCache)
+          result.stickerKept++
         continue
       }
 
@@ -342,6 +360,7 @@ export function startTempSweeper(options: StartTempSweeperOptions): TempSweeperH
     logger?.info?.(
       `[temp-sweeper] deleted ${result.deleted} file(s) / ${formatSweptBytes(result.bytes)} `
       + `in ${result.elapsedMs}ms (scanned=${result.scanned}, staging kept=${result.stagingKept}, `
+      + `${result.stickerKept > 0 ? `sticker kept=${result.stickerKept}, ` : ''}`
       + `failed=${result.failed}, dirs=${result.dirs.length}${result.truncated ? ', truncated=true' : ''})`,
     )
     return result

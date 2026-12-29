@@ -15,20 +15,27 @@
  *   3. 放弃 → 发可见占位文本 + `logger.warn`（绝不静默）
  */
 
+import { lookup as dnsLookup } from 'node:dns/promises'
+import http from 'node:http'
+import https from 'node:https'
 import { errorMessage } from './errors.js'
 import { withTimeout as withBudget } from './promise.js'
 import { truncateCodeUnits } from './text.js'
 
-/** 直连下载预算：10s（单次尝试上限 ~3.5s，遇到坏 CDN 节点/卡死连接可在预算内重试最多 3 次）。 */
+/** 直连下载预算：10s（单次尝试上限 3s，遇到坏 CDN 节点/卡死连接可在预算内切换 IP 重试最多 4 次）。 */
 export const QQ_MEDIA_DIRECT_TIMEOUT_MS = 10_000
 /** 视频直连预算：体积比图片大一个量级，给 20s（仍远小于原来的 30s × 4）。 */
 export const QQ_MEDIA_VIDEO_TIMEOUT_MS = 20_000
 /** NapCat `get_file` 预算：8s，且只调用 1 次（不再重试）。 */
 export const QQ_MEDIA_NAPCAT_TIMEOUT_MS = 8_000
-/** 单次直连尝试的最大超时上限（图片/语音）；遇到无响应节点时快速切换新连接而不是一次耗完总预算。 */
-const QQ_MEDIA_SINGLE_ATTEMPT_CAP_MS = 3_500
+/** 单次直连尝试的最大超时上限（图片/语音）；遇到无响应节点时快速切换新 IP/连接而不是一次耗完总预算。 */
+const QQ_MEDIA_SINGLE_ATTEMPT_CAP_MS = 3_000
 /** 允许在剩余预算内重试超时/瞬断的最少剩余毫秒数。 */
 const QQ_MEDIA_MIN_RETRY_REMAINING_MS = 800
+/** 故障 IP 冷却时间（2 分钟）：避免同域名后续请求反复撞死在同一个黑洞 CDN IP 上。 */
+const QQ_MEDIA_BAD_IP_COOLDOWN_MS = 120_000
+/** 跨域名重定向最大跳数。 */
+const QQ_MEDIA_MAX_REDIRECTS = 5
 /** HTTP 下载最大字节限制（60MB），防止大文件把 512MB 容器打进 OOM。 */
 export const QQ_MEDIA_MAX_DOWNLOAD_BYTES = 60 * 1024 * 1024
 /** Telegram MTProto 非会员单文件上传上限（4000 × 512KB = 2000MiB，仅磁盘流式上传可用）。 */
@@ -149,10 +156,25 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: st
   })
 }
 
+export interface PinnedMediaResponse {
+  ok: boolean
+  status: number
+  statusText: string
+  bytes?: Uint8Array
+}
+
 export interface FetchQqMediaOptions {
   timeoutMs?: number
   maxBytes?: number
   fetchImpl?: typeof fetch
+  /** 测试/高级场景可注入 IP 解析器（默认使用 `node:dns/promises` 查全部 IPv4）。 */
+  resolveIpsImpl?: (hostname: string) => Promise<string[]>
+  /** 测试/高级场景可注入按 IP 直连的请求实现（默认使用 `node:https`/`node:http` 保留 SNI + Host）。 */
+  pinnedFetchImpl?: (
+    url: string,
+    ip: string,
+    init: { timeoutMs: number, headers?: Record<string, string>, maxBytes: number },
+  ) => Promise<PinnedMediaResponse>
   logger?: MediaFetchLogger
   /** 便于日志定位（qqMsgId 之类）。 */
   label?: string
@@ -261,6 +283,264 @@ function isRetryableMediaError(error: unknown): boolean {
   return isRetryableTimeoutError(error)
 }
 
+const BAD_IP_EXPIRY = new Map<string, number>()
+
+function badIpKey(hostname: string, ip: string): string {
+  return `${hostname.toLowerCase()}|${ip}`
+}
+
+function pruneBadIpCache(now: number): void {
+  for (const [key, expiresAt] of BAD_IP_EXPIRY) {
+    if (expiresAt <= now)
+      BAD_IP_EXPIRY.delete(key)
+  }
+}
+
+function hasRecentBadIp(hostname: string, now: number = Date.now()): boolean {
+  pruneBadIpCache(now)
+  const prefix = `${hostname.toLowerCase()}|`
+  for (const key of BAD_IP_EXPIRY.keys()) {
+    if (key.startsWith(prefix))
+      return true
+  }
+  return false
+}
+
+function isBadIp(hostname: string, ip: string, now: number = Date.now()): boolean {
+  const key = badIpKey(hostname, ip)
+  const expiresAt = BAD_IP_EXPIRY.get(key)
+  if (expiresAt === undefined)
+    return false
+  if (expiresAt <= now) {
+    BAD_IP_EXPIRY.delete(key)
+    return false
+  }
+  return true
+}
+
+function markBadIp(hostname: string, ip: string, now: number = Date.now()): void {
+  pruneBadIpCache(now)
+  BAD_IP_EXPIRY.set(badIpKey(hostname, ip), now + QQ_MEDIA_BAD_IP_COOLDOWN_MS)
+}
+
+function clearBadIp(hostname: string, ip: string): void {
+  BAD_IP_EXPIRY.delete(badIpKey(hostname, ip))
+}
+
+/** 清空坏 IP 冷却缓存（测试用）。 */
+export function resetQqMediaBadIpCache(): void {
+  BAD_IP_EXPIRY.clear()
+}
+
+async function defaultResolveHostIpv4s(hostname: string): Promise<string[]> {
+  try {
+    const records = await dnsLookup(hostname, { all: true, family: 4 })
+    const seen = new Set<string>()
+    for (const record of records) {
+      const addr = record?.address?.trim()
+      if (addr)
+        seen.add(addr)
+    }
+    return [...seen]
+  }
+  catch {
+    return []
+  }
+}
+
+function createTimeoutError(message: string): Error {
+  const err: any = new Error(message)
+  err.name = 'TimeoutError'
+  return err
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+}
+
+function isIpLiteral(hostname: string): boolean {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')
+}
+
+function pickNextPinnedIp(
+  hostname: string,
+  ips: string[],
+  triedIps: Set<string>,
+): string | undefined {
+  if (ips.length === 0)
+    return undefined
+  const now = Date.now()
+  const untriedHealthy = ips.filter(ip => !triedIps.has(ip) && !isBadIp(hostname, ip, now))
+  if (untriedHealthy.length > 0)
+    return untriedHealthy[0]
+  const untried = ips.filter(ip => !triedIps.has(ip))
+  if (untried.length > 0)
+    return untried[0]
+  return undefined
+}
+
+/**
+ * 固定连接某个 IPv4 发起 HTTP(S) GET，保留原始 `Host` 头与 TLS SNI（`servername`），
+ * 不关闭证书校验，避免 Bun 进程内 DNS 缓存导致所有重试都打到同一个坏 CDN 节点。
+ */
+async function defaultPinnedFetch(
+  rawUrl: string,
+  ip: string,
+  init: { timeoutMs: number, headers?: Record<string, string>, maxBytes: number },
+  redirectsLeft: number = QQ_MEDIA_MAX_REDIRECTS,
+): Promise<PinnedMediaResponse> {
+  const parsed = new URL(rawUrl)
+  const isHttps = parsed.protocol === 'https:'
+  if (!isHttps && parsed.protocol !== 'http:') {
+    throw new MediaFetchError(`unsupported media protocol: ${parsed.protocol}`, { url: rawUrl })
+  }
+
+  const deadlineAt = Date.now() + init.timeoutMs
+  const transport = isHttps ? https : http
+  const port = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80)
+
+  const outcome = await new Promise<
+    | { kind: 'response', response: PinnedMediaResponse }
+    | { kind: 'redirect', location: string }
+  >((resolve, reject) => {
+    let settled = false
+    const finishResolve = (value: { kind: 'response', response: PinnedMediaResponse } | { kind: 'redirect', location: string }) => {
+      if (settled)
+        return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const finishReject = (err: unknown) => {
+      if (settled)
+        return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    }
+
+    const req = transport.request({
+      hostname: ip,
+      port,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'GET',
+      agent: false,
+      ...(isHttps ? { servername: parsed.hostname } : {}),
+      headers: {
+        ...init.headers,
+        Host: parsed.host,
+      },
+    }, (res) => {
+      const status = res.statusCode ?? 0
+      const statusText = res.statusMessage ?? ''
+      const locationHeader = res.headers.location
+
+      if (isRedirectStatus(status) && locationHeader && redirectsLeft > 0) {
+        const nextUrl = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
+        res.resume()
+        if (nextUrl) {
+          finishResolve({ kind: 'redirect', location: nextUrl })
+          return
+        }
+      }
+
+      if (status < 200 || status >= 300) {
+        res.resume()
+        finishResolve({
+          kind: 'response',
+          response: { ok: false, status, statusText },
+        })
+        return
+      }
+
+      const rawLength = res.headers['content-length']
+      const lengthValue = Array.isArray(rawLength) ? rawLength[0] : rawLength
+      if (lengthValue !== undefined && lengthValue !== '') {
+        const declared = Number(lengthValue)
+        if (Number.isFinite(declared) && declared > init.maxBytes) {
+          res.destroy()
+          finishReject(new Error(`Download exceeds max size (${declared} > ${init.maxBytes} bytes)`))
+          return
+        }
+      }
+
+      const chunks: Buffer[] = []
+      let total = 0
+      res.on('data', (chunk: Buffer | Uint8Array | string) => {
+        if (settled)
+          return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.byteLength
+        if (total > init.maxBytes) {
+          res.destroy()
+          finishReject(new Error(`Download exceeds max size (> ${init.maxBytes} bytes)`))
+          return
+        }
+        chunks.push(buf)
+      })
+      res.on('end', () => {
+        const merged = Buffer.concat(chunks, total)
+        finishResolve({
+          kind: 'response',
+          response: {
+            ok: true,
+            status,
+            statusText,
+            bytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
+          },
+        })
+      })
+      res.on('error', finishReject)
+      res.on('aborted', () => {
+        finishReject(createTimeoutError(`pinned fetch(${truncateCodeUnits(rawUrl, 80)}) aborted via ${ip}`))
+      })
+    })
+
+    const timer = setTimeout(() => {
+      const timeoutErr = createTimeoutError(`pinned fetch(${truncateCodeUnits(rawUrl, 80)}) timed out after ${init.timeoutMs}ms via ${ip}`)
+      req.destroy(timeoutErr)
+      finishReject(timeoutErr)
+    }, init.timeoutMs)
+
+    req.on('error', finishReject)
+    req.end()
+  })
+
+  if (outcome.kind === 'response')
+    return outcome.response
+
+  const nextUrl = new URL(outcome.location, rawUrl)
+  if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+    throw new MediaFetchError(`unsupported redirect protocol: ${nextUrl.protocol}`, { url: rawUrl })
+  }
+  const remainingMs = Math.max(1, deadlineAt - Date.now())
+  if (nextUrl.hostname.toLowerCase() === parsed.hostname.toLowerCase()) {
+    return await defaultPinnedFetch(nextUrl.toString(), ip, { ...init, timeoutMs: remainingMs }, redirectsLeft - 1)
+  }
+
+  // 跨域名跳转（例如 gxh.vip.qq.com → p.qpic.cn）交回 fetch 在剩余预算内跟随
+  const redirectRes = await withTimeout(
+    Promise.resolve(fetch(nextUrl.toString(), {
+      signal: AbortSignal.timeout(remainingMs),
+      cache: 'no-store',
+      ...(init.headers ? { headers: init.headers } : {}),
+    })),
+    remainingMs,
+    `redirect(${truncateCodeUnits(nextUrl.toString(), 80)})`,
+  )
+  if (!redirectRes.ok) {
+    void redirectRes.body?.cancel?.().catch?.(() => {})
+    return { ok: false, status: redirectRes.status, statusText: redirectRes.statusText }
+  }
+  const readBudgetMs = Math.max(1, deadlineAt - Date.now())
+  const bytes = await withTimeout(
+    readResponseBytesWithLimit(redirectRes, init.maxBytes),
+    readBudgetMs,
+    `readBody(${truncateCodeUnits(nextUrl.toString(), 80)})`,
+  )
+  return { ok: true, status: redirectRes.status, statusText: redirectRes.statusText, bytes }
+}
+
 function computeAttemptTimeoutMs(totalBudgetMs: number, remainingMs: number, hasMoreRetries: boolean): number {
   if (!hasMoreRetries || remainingMs <= QQ_MEDIA_MIN_RETRY_REMAINING_MS || totalBudgetMs < 2_000)
     return Math.max(1, remainingMs)
@@ -273,7 +553,8 @@ function computeAttemptTimeoutMs(totalBudgetMs: number, remainingMs: number, has
 /**
  * 直连下载媒体字节。
  * - 403/401 时补一次 QQ Referer + UA 重试；
- * - 瞬时网络断开（ECONNRESET 等）或命中黑洞/卡死 CDN 节点超时时，在总预算内截断单次等待并重开连接重试；
+ * - 瞬时网络断开（ECONNRESET 等）或命中黑洞/卡死 CDN 节点超时时，在总预算内截断单次等待，
+ *   并解析全部 IPv4 轮换直连（保留 Host + TLS SNI）避开 Bun 进程内 DNS 缓存导致的死节点重试；
  * - 商城表情 `raw300.gif` 返回 404 时，在同预算内回退 `300x300.png` → `200x200.png`。
  */
 export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions = {}): Promise<Uint8Array> {
@@ -284,23 +565,45 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
   const timeoutMs = options.timeoutMs ?? QQ_MEDIA_DIRECT_TIMEOUT_MS
   const maxBytes = options.maxBytes ?? QQ_MEDIA_MAX_DOWNLOAD_BYTES
   const fetchImpl = options.fetchImpl ?? fetch
+  const allowIpRotation = !options.fetchImpl || Boolean(options.pinnedFetchImpl)
+  const resolveIps = options.resolveIpsImpl ?? defaultResolveHostIpv4s
+  const pinnedFetch = options.pinnedFetchImpl ?? defaultPinnedFetch
   const startedAt = Date.now()
   const deadlineAt = startedAt + timeoutMs
   const label = options.label ? ` ${options.label}` : ''
   const candidates = expandQqMediaCandidateUrls(url)
+  const resolvedIpsByHost = new Map<string, string[]>()
 
   let lastError: unknown
+  let lastIp: string | undefined
   let attempt = 0
+
+  const getHostIps = async (hostname: string): Promise<string[]> => {
+    const key = hostname.toLowerCase()
+    const cached = resolvedIpsByHost.get(key)
+    if (cached)
+      return cached
+    if (isIpLiteral(hostname)) {
+      resolvedIpsByHost.set(key, [])
+      return []
+    }
+    const ips = await resolveIps(hostname)
+    resolvedIpsByHost.set(key, ips)
+    return ips
+  }
 
   for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
     if (cIdx > 0 && Date.now() >= deadlineAt)
       break
 
     const candidateUrl = candidates[cIdx]!
-    let response: Response | undefined
+    const candidateHost = hostOf(candidateUrl) ?? ''
+    const triedIps = new Set<string>()
+    let lastStatus: number | undefined
     let emptyBody = false
     let authRetried = false
-    const maxNetworkAttempts = timeoutMs >= 2_000 ? 3 : 2
+    let forcePinned = allowIpRotation && Boolean(candidateHost) && hasRecentBadIp(candidateHost)
+    const maxNetworkAttempts = timeoutMs >= 2_000 ? 4 : 2
 
     for (let netAttempt = 0; netAttempt < maxNetworkAttempts; netAttempt++) {
       const remainingMs = deadlineAt - Date.now()
@@ -312,8 +615,67 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
       const attemptDeadlineAt = Date.now() + attemptTimeoutMs
       const headers = authRetried ? QQ_MEDIA_HEADERS : undefined
 
+      let pinnedIp: string | undefined
+      if (forcePinned && allowIpRotation && candidateHost) {
+        const ips = await getHostIps(candidateHost)
+        pinnedIp = pickNextPinnedIp(candidateHost, ips, triedIps)
+        if (pinnedIp)
+          triedIps.add(pinnedIp)
+      }
+
       attempt += 1
-      response = undefined
+      lastStatus = undefined
+      lastIp = pinnedIp
+
+      if (pinnedIp) {
+        let pinnedRes: PinnedMediaResponse
+        try {
+          pinnedRes = await pinnedFetch(candidateUrl, pinnedIp, {
+            timeoutMs: attemptTimeoutMs,
+            maxBytes,
+            ...(headers ? { headers } : {}),
+          })
+        }
+        catch (error) {
+          lastError = error
+          const retryable = isRetryableMediaError(error)
+          if (retryable && candidateHost)
+            markBadIp(candidateHost, pinnedIp)
+          const leftAfterErr = deadlineAt - Date.now()
+          if (hasMoreRetries && retryable && leftAfterErr >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
+            options.logger?.debug?.(
+              `[qq-media] attempt ${attempt} retryable error${label} via ${pinnedIp} (${leftAfterErr}ms left): ${errorMessage(error)}`,
+            )
+            continue
+          }
+          break
+        }
+
+        lastStatus = pinnedRes.status
+        if (pinnedRes.ok) {
+          clearBadIp(candidateHost, pinnedIp)
+          const buffer = pinnedRes.bytes ?? new Uint8Array()
+          if (buffer.length > 0) {
+            options.logger?.debug?.(
+              `[qq-media] recovered download${label} (attempt=${attempt}, ip=${pinnedIp}): ${truncateCodeUnits(candidateUrl, 160)} (${buffer.length} bytes in ${Date.now() - startedAt}ms)`,
+            )
+            return buffer
+          }
+          emptyBody = true
+          lastError = new Error('direct download returned empty body')
+          break
+        }
+
+        lastError = new Error(`Download failed: ${pinnedRes.status} ${pinnedRes.statusText}`)
+        if ((pinnedRes.status === 401 || pinnedRes.status === 403) && !authRetried) {
+          authRetried = true
+          triedIps.delete(pinnedIp)
+          continue
+        }
+        break
+      }
+
+      let response: Response | undefined
       try {
         // AbortSignal.timeout 负责真正中断请求；withTimeout 兜住「fetch 不认 signal」的实现，
         // 单次尝试设上限，避免命中少数无响应 CDN IP 时把整段预算全部卡死。
@@ -329,8 +691,11 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
       }
       catch (error) {
         lastError = error
+        const retryable = isRetryableMediaError(error)
+        if (retryable && allowIpRotation && candidateHost)
+          forcePinned = true
         const leftAfterErr = deadlineAt - Date.now()
-        if (hasMoreRetries && isRetryableMediaError(error) && leftAfterErr >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
+        if (hasMoreRetries && retryable && leftAfterErr >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
           options.logger?.debug?.(
             `[qq-media] attempt ${attempt} retryable error${label} (${leftAfterErr}ms left): ${errorMessage(error)}`,
           )
@@ -339,6 +704,7 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
         break
       }
 
+      lastStatus = response.status
       if (response.ok) {
         let buffer: Uint8Array
         try {
@@ -360,14 +726,17 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
             },
           )
           lastError = readErr
+          const retryable = isRetryableMediaError(error)
+          if (retryable && allowIpRotation && candidateHost)
+            forcePinned = true
           const leftAfterRead = deadlineAt - Date.now()
-          if (hasMoreRetries && isRetryableMediaError(error) && leftAfterRead >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
+          if (hasMoreRetries && retryable && leftAfterRead >= QQ_MEDIA_MIN_RETRY_REMAINING_MS) {
             options.logger?.debug?.(
               `[qq-media] body read stalled on attempt ${attempt}${label} (${leftAfterRead}ms left), retrying fresh connection: ${errorMessage(error)}`,
             )
             continue
           }
-          throw readErr
+          break
         }
 
         if (buffer.length > 0) {
@@ -394,15 +763,16 @@ export async function fetchQqMedia(rawUrl: string, options: FetchQqMediaOptions 
     }
 
     const canFallback = cIdx + 1 < candidates.length
-      && (response?.status === 404 || emptyBody)
+      && (lastStatus === 404 || emptyBody)
       && Date.now() < deadlineAt
     if (!canFallback)
       break
   }
 
   const elapsedMs = Date.now() - startedAt
+  const ipSuffix = lastIp ? `, lastIp=${lastIp}` : ''
   options.logger?.warn?.(
-    `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)): ${truncateCodeUnits(url, 160)} — ${errorMessage(lastError)}`,
+    `[qq-media] direct download failed${label} after ${elapsedMs}ms (${attempt} attempt(s)${ipSuffix}): ${truncateCodeUnits(url, 160)} — ${errorMessage(lastError)}`,
   )
   throw new MediaFetchError(
     `direct download failed after ${elapsedMs}ms: ${truncateCodeUnits(url, 160)} (${errorMessage(lastError)})`,

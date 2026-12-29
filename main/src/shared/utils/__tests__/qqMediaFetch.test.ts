@@ -1,5 +1,9 @@
-import { describe, expect, it, mock } from 'bun:test'
-import { expandQqMediaCandidateUrls, fetchQqMedia, MediaFetchError } from '../qqMediaFetch.js'
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { expandQqMediaCandidateUrls, fetchQqMedia, MediaFetchError, resetQqMediaBadIpCache } from '../qqMediaFetch.js'
+
+afterEach(() => {
+  resetQqMediaBadIpCache()
+})
 
 describe('qqMediaFetch', () => {
   it('expands gxh.vip.qq.com raw300.gif market face URLs to PNG fallbacks and leaves other URLs untouched', () => {
@@ -148,4 +152,72 @@ describe('qqMediaFetch', () => {
     expect(calls).toBe(3)
     expect(result).toEqual(gifBytes)
   }, 12_000)
+
+  it('rotates across resolved IPv4 addresses on timeout, cools down bad IPs, and logs warn on readBody exhaustion', async () => {
+    const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+    const fetchCalls: string[] = []
+    const pinnedCalls: string[] = []
+    const fetchImpl = mock(async (input: any) => {
+      fetchCalls.push(String(input))
+      const err: any = new Error('The operation timed out.')
+      err.name = 'TimeoutError'
+      throw err
+    })
+    const resolveIpsImpl = mock(async () => ['123.6.105.116', '61.241.148.138'])
+    const pinnedFetchImpl = mock(async (_url: string, ip: string) => {
+      pinnedCalls.push(ip)
+      if (ip === '123.6.105.116') {
+        const err: any = new Error('pinned timeout')
+        err.name = 'TimeoutError'
+        throw err
+      }
+      return { ok: true, status: 200, statusText: 'OK', bytes: gifBytes }
+    })
+
+    const mface = 'https://gxh.vip.qq.com/club/item/parcel/item/0f/0f15181cacf58ed95f3b3da9f765622a/raw300.gif'
+    const first = await fetchQqMedia(mface, {
+      fetchImpl: fetchImpl as any,
+      resolveIpsImpl,
+      pinnedFetchImpl,
+    })
+    expect(first).toEqual(gifBytes)
+    expect(fetchCalls).toHaveLength(1)
+    expect(pinnedCalls).toEqual(['123.6.105.116', '61.241.148.138'])
+
+    // 第二次请求应跳过冷却中的坏 IP，也不再走可能命中 DNS 缓存的 fetchImpl
+    fetchCalls.length = 0
+    pinnedCalls.length = 0
+    const second = await fetchQqMedia(mface, {
+      fetchImpl: fetchImpl as any,
+      resolveIpsImpl,
+      pinnedFetchImpl,
+    })
+    expect(second).toEqual(gifBytes)
+    expect(fetchCalls).toHaveLength(0)
+    expect(pinnedCalls).toEqual(['61.241.148.138'])
+
+    // readBody 超时耗尽时也必须打 warn 日志（不能静默跳过）
+    const warn = mock()
+    const fetchStalled = mock(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: () => new Promise(() => {}),
+          cancel: mock().mockResolvedValue(undefined),
+          releaseLock: () => {},
+        }),
+        cancel: mock().mockResolvedValue(undefined),
+      },
+    }))
+    await expect(fetchQqMedia('https://multimedia.nt.qq.com.cn/stalled.png', {
+      fetchImpl: fetchStalled as any,
+      timeoutMs: 30,
+      logger: { warn },
+    })).rejects.toBeInstanceOf(MediaFetchError)
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0]?.[0] ?? '')).toContain('direct download failed')
+  })
 })

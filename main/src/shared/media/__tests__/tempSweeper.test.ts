@@ -4,6 +4,7 @@ import {
   formatSweptBytes,
   isTempSweeperRunning,
   startTempSweeper,
+  STICKER_CACHE_TTL_MS,
   sweepTempDirs,
   TEMP_SWEEP_BATCH_DELAY_MS,
   TEMP_SWEEP_BATCH_SIZE,
@@ -82,9 +83,31 @@ function fakeFileIO(initial: Record<string, FakeEntry>) {
 const quietLogger = () => ({ debug: mock(), info: mock(), warn: mock(), error: mock() })
 
 describe('sweepTempDirs（按 mtime 的 TTL 清理）', () => {
-  it('默认 TTL 是 6 小时、默认频率是 1 小时', () => {
+  it('默认 TTL 是 6 小时、默认频率是 1 小时、表情缓存 TTL 是 14 天', () => {
     expect(TEMP_SWEEP_TTL_MS).toBe(6 * HOUR)
     expect(TEMP_SWEEP_INTERVAL_MS).toBe(HOUR)
+    expect(STICKER_CACHE_TTL_MS).toBe(14 * 24 * HOUR)
+  })
+
+  it('qq-gif-* / qq-sticker-* 成品缓存保留 14 天，普通临时文件仍按 6 小时清理', async () => {
+    const now = Date.now()
+    const io = fakeFileIO({
+      '/cache/qq-gif-abc.mp4': { size: 6000, mtimeMs: now - 3 * 24 * HOUR },
+      '/cache/qq-sticker-def.webp': { size: 2000, mtimeMs: now - 13 * 24 * HOUR },
+      '/cache/qq-gif-expired.mp4': { size: 5000, mtimeMs: now - 15 * 24 * HOUR },
+      '/cache/qq-sticker-stale.webp.part-123': { size: 100, mtimeMs: now - 13 * HOUR },
+      '/cache/tmp-other.bin': { size: 4096, mtimeMs: now - 7 * HOUR },
+    })
+
+    const result = await sweepTempDirs({ dirs: ['/cache'], fileIO: io, now: () => now })
+
+    expect(io.entries.has('/cache/qq-gif-abc.mp4')).toBe(true)
+    expect(io.entries.has('/cache/qq-sticker-def.webp')).toBe(true)
+    expect(io.entries.has('/cache/qq-gif-expired.mp4')).toBe(false)
+    expect(io.entries.has('/cache/qq-sticker-stale.webp.part-123')).toBe(false)
+    expect(io.entries.has('/cache/tmp-other.bin')).toBe(false)
+    expect(result.stickerKept).toBe(2)
+    expect(result.deleted).toBe(3)
   })
 
   it('① 超过 TTL 的老文件被删掉，删除字节数计入结果', async () => {
